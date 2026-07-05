@@ -15,11 +15,28 @@ function notFound(res, headers = {}) {
   sendJson(res, 404, { error: "Not Found" }, headers);
 }
 
-function parseBody(req) {
+const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+function parseBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
+    let size = 0;
+    let rejected = false;
+    req.on("data", (chunk) => {
+      if (rejected) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        rejected = true;
+        chunks.length = 0;
+        const error = new Error("请求体过大");
+        error.statusCode = 413;
+        reject(error);
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on("end", () => {
+      if (rejected) return;
       if (!chunks.length) {
         resolve({});
         return;
@@ -31,7 +48,9 @@ function parseBody(req) {
         reject(new Error("Invalid JSON body"));
       }
     });
-    req.on("error", reject);
+    req.on("error", (error) => {
+      if (!rejected) reject(error);
+    });
   });
 }
 

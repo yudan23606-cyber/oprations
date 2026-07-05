@@ -1,5 +1,5 @@
 const crypto = require("node:crypto");
-const { hashPassword, id, readDatabase, transaction } = require("./db");
+const { hashPassword, id, isLegacyHash, readDatabase, transaction, verifyPassword } = require("./db");
 
 function createToken(user) {
   const token = `tok_${crypto.randomBytes(24).toString("hex")}`;
@@ -13,8 +13,14 @@ function createToken(user) {
 function login(phone, password) {
   const db = readDatabase();
   const user = db.users.find((item) => item.phone === phone && item.status === "启用");
-  if (!user || user.passwordHash !== hashPassword(password)) {
+  if (!user || !verifyPassword(password, user.passwordHash)) {
     return null;
+  }
+  if (isLegacyHash(user.passwordHash)) {
+    transaction((nextDb) => {
+      const target = nextDb.users.find((item) => item.id === user.id);
+      if (target) target.passwordHash = hashPassword(password);
+    });
   }
   const session = createToken(user);
   return { user: publicUser(user), ...session };

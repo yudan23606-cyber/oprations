@@ -1,0 +1,155 @@
+{
+  "meta": {
+    "version": 1,
+    "createdAt": "2026-07-05T08:30:58.270Z",
+    "updatedAt": "2026-07-05T08:30:58.270Z"
+  },
+  "users": [
+    {
+      "id": "user_6f84c3e6832c43e3b6",
+      "name": "超级管理员",
+      "phone": "admin",
+      "passwordHash": "scrypt$<16-byte-salt-hex>$<64-byte-hash-hex>",
+      "role": "超级管理员",
+      "status": "启用",
+      "createdAt": "2026-07-05T08:30:58.270Z"
+    }
+  ],
+  "sessions": [],
+  "projects": [
+    {
+      "id": "project_76978030e86349039c",
+      "name": "AI 面试陪练",
+      "type": "教育",
+      "description": "结构化模拟面试、回答分析和复盘训练计划。",
+      "targetUsers": "国央企银行、考公考编、考研复试、校招面试用户",
+      "businessGoal": "咨询",
+      "businessGoals": [
+        "增加关注",
+        "咨询",
+        "留资",
+        "成交/订单"
+      ],
+      "stageFocus": "咨询",
+      "brandTone": "专业、克制、鼓励、可执行",
+      "forbiddenWords": "包过、保证录取、必上岸、官方指定、内部渠道",
+      "ownerId": "user_6f84c3e6832c43e3b6",
+      "status": "运营中",
+      "createdAt": "2026-07-05T08:30:58.270Z"
+    }
+  ],
+  "projectMembers": [
+    {
+      "id": "pm_ad25837a834042f4a3",
+      "projectId": "project_76978030e86349039c",
+      "userId": "user_6f84c3e6832c43e3b6",
+      "role": "项目负责人",
+      "permissions": [
+        "project:admin",
+        "content:review",
+        "model:use"
+      ],
+      "createdAt": "2026-07-05T08:30:58.270Z"
+    }
+  ],
+  "knowledgeBase": [
+    {
+      "id": "kb_35a7c455c38d4b098c",
+      "projectId": "project_76978030e86349039c",
+      "category": "风险规则",
+      "title": "内容禁区",
+      "content": "不得承诺包过、保证录取、内部渠道、官方合作；不能虚构价格和服务规则。",
+      "version": 1,
+      "status": "启用",
+      "updatedAt": "2026-07-05T08:30:58.270Z"
+    }
+  ],
+  "topics": [],
+  "contentItems": [],
+  "assets": [],
+  "templates": [],
+  "workflows": [],
+  "workflowRuns": [],
+  "modelRoutes": [
+    {
+      "id": "route_99330648e132486bbd",
+      "taskType": "选题生成",
+      "modelName": "mock-topic-planner",
+      "provider": "mock",
+      "policy": "标准",
+      "unitCost": 0.012,
+      "status": "启用"
+    },
+    {
+      "id": "route_3384ecd4341842e7b1",
+      "taskType": "文案生成",
+      "modelName": "mock-copywriter",
+      "provider": "mock",
+      "policy": "标准",
+      "unitCost": 0.012,
+      "status": "启用"
+    },
+    {
+      "id": "route_5d0d089daf494d0c8d",
+      "taskType": "风险审核",
+      "modelName": "mock-risk-auditor",
+      "provider": "mock",
+      "policy": "严格",
+      "unitCost": 0.008,
+      "status": "启用"
+    },
+    {
+      "id": "route_76623b1d7ed049478e",
+      "taskType": "数据复盘",
+      "modelName": "mock-analyst",
+      "provider": "mock",
+      "policy": "标准",
+      "unitCost": 0.018,
+      "status": "启用"
+    }
+  ],
+  "settings": {
+    "apiMode": "mock",
+    "activeProvider": "mock",
+    "providers": {
+      "mock": {
+        "enabled": true,
+        "label": "内置 Mock",
+        "baseUrl": "",
+        "keyEnv": "",
+        "maskedKey": "无需配置"
+      },
+      "openai": {
+        "enabled": false,
+        "label": "OpenAI",
+        "baseUrl": "https://api.openai.com/v1",
+        "keyEnv": "OPENAI_API_KEY",
+        "maskedKey": ""
+      },
+      "deepseek": {
+        "enabled": false,
+        "label": "DeepSeek",
+        "baseUrl": "https://api.deepseek.com",
+        "keyEnv": "DEEPSEEK_API_KEY",
+        "maskedKey": ""
+      },
+      "doubao": {
+        "enabled": false,
+        "label": "豆包",
+        "baseUrl": "",
+        "keyEnv": "DOUBAO_API_KEY",
+        "maskedKey": ""
+      }
+    },
+    "featureFlags": {
+      "markdownImport": true,
+      "realAiGateway": false,
+      "auditLog": true,
+      "requireHumanReview": true,
+      "userManagement": true
+    }
+  },
+  "aiCostLogs": [],
+  "leads": [],
+  "auditLogs": []
+}

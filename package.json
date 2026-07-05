@@ -2,6 +2,7 @@
   "scripts": {
     "start": "python3 -m http.server 5174",
     "server": "node server/index.js",
+    "migrate": "node server/migrate.js",
     "api:smoke": "node server/smoke-test.js",
     "check": "node --check src/app.js && node --check server/index.js"
   }

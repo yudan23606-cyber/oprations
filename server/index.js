@@ -1,11 +1,14 @@
 const http = require("node:http");
 const { config } = require("./config");
 const { createCorsHeaders, notFound, parseBody, sendJson, sendNoContent } = require("./http");
-const { id, readDatabase, transaction } = require("./db");
+const { id, readDatabase, transaction, verifyPassword } = require("./db");
 const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, updateUser } = require("./auth");
 const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
 const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
+const rateLimit = require("./rateLimit");
+
+const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 
 const server = http.createServer(async (req, res) => {
   const cors = createCorsHeaders(config.corsOrigin);
@@ -17,7 +20,8 @@ const server = http.createServer(async (req, res) => {
   try {
     await route(req, res, cors);
   } catch (error) {
-    sendJson(res, 500, { error: error.message || "Internal Server Error" }, cors);
+    const status = error.statusCode || 500;
+    sendJson(res, status, { error: error.message || "Internal Server Error" }, cors);
   }
 });
 
@@ -41,13 +45,20 @@ async function route(req, res, cors) {
   }
 
   if (req.method === "POST" && pathname === "/api/auth/login") {
+    const ip = req.socket.remoteAddress || "unknown";
+    if (rateLimit.isRateLimited(ip)) {
+      sendJson(res, 429, { error: "登录尝试过多，请 15 分钟后再试" }, cors);
+      return;
+    }
     const body = await parseBody(req);
     const result = login(body.phone, body.password);
     if (!result) {
+      rateLimit.recordFailure(ip);
       sendJson(res, 401, { error: "手机号或密码错误" }, cors);
       return;
     }
-    auditLog({ userId: result.user.id, action: "login", resourceType: "session", ip: req.socket.remoteAddress });
+    rateLimit.recordSuccess(ip);
+    auditLog({ userId: result.user.id, action: "login", resourceType: "session", ip });
     sendJson(res, 200, result, cors);
     return;
   }
@@ -219,7 +230,7 @@ async function route(req, res, cors) {
 }
 
 async function routeKnowledgeFileImport(req, res, cors, user) {
-  const body = await parseBody(req);
+  const body = await parseBody(req, IMPORT_MAX_BODY_BYTES);
   const projectId = required(body.projectId, "projectId");
   const filename = required(body.filename, "filename");
   const category = body.category || "文件导入";
@@ -700,7 +711,6 @@ function sendBackendHome(res, headers = {}) {
       <section>
         <h1>运营中台后端 API 正在运行</h1>
         <p>这是后端接口服务，不是完整网页工作台。正式操作页面请打开前端地址 <code>http://127.0.0.1:5174/</code>，然后点击“连接后端”。</p>
-        <p>默认账号：<code>admin</code>，默认密码：<code>admin123</code>。</p>
         <div class="grid">
           <a href="/api/health">查看健康检查</a>
           <a href="http://127.0.0.1:5174/">打开前端工作台</a>
@@ -774,8 +784,8 @@ function sendAdminPage(res, headers = {}) {
       <section id="loginPanel">
         <h2>登录</h2>
         <form id="loginForm">
-          <label>账号<input name="phone" value="admin" required /></label>
-          <label>密码<input name="password" value="admin123" type="password" required /></label>
+          <label>账号<input name="phone" placeholder="admin" required /></label>
+          <label>密码<input name="password" type="password" required /></label>
           <button class="primary wide" type="submit">登录管理员后台</button>
         </form>
       </section>
@@ -935,7 +945,15 @@ function required(value, name) {
   return String(value).trim();
 }
 
+function warnIfDefaultAdminPassword() {
+  const db = readDatabase();
+  const admin = db.users.find((item) => item.phone === "admin");
+  if (admin && verifyPassword("admin123", admin.passwordHash)) {
+    console.warn("\n⚠️  警告：超级管理员账号 admin 仍在使用默认密码 admin123，请立即登录后修改密码！\n");
+  }
+}
+
 server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
-  console.log("Default login: phone=admin password=admin123");
+  warnIfDefaultAdminPassword();
 });

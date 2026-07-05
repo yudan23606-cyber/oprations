@@ -116,7 +116,27 @@ function id(prefix) {
 }
 
 function hashPassword(password) {
-  return fallbackHash(password);
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password), salt, 64);
+  return `scrypt$${salt.toString("hex")}$${hash.toString("hex")}`;
+}
+
+function isLegacyHash(storedHash) {
+  return typeof storedHash === "string" && !storedHash.startsWith("scrypt$");
+}
+
+function verifyPassword(password, storedHash) {
+  if (typeof storedHash !== "string") return false;
+  if (storedHash.startsWith("scrypt$")) {
+    const [, saltHex, hashHex] = storedHash.split("$");
+    if (!saltHex || !hashHex) return false;
+    const salt = Buffer.from(saltHex, "hex");
+    const expected = Buffer.from(hashHex, "hex");
+    const actual = crypto.scryptSync(String(password), salt, 64);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  }
+  // 旧版无盐 SHA-256 哈希，验证成功后由调用方升级为 scrypt。
+  return fallbackHash(password) === storedHash;
 }
 
 function normalizeDatabase(db) {
@@ -159,5 +179,8 @@ module.exports = {
   writeDatabase,
   transaction,
   hashPassword,
+  verifyPassword,
+  isLegacyHash,
+  defaultDatabase,
   defaultSettings
 };

@@ -7,7 +7,6 @@ loadEnvFile(rootDir);
 const config = {
   port: Number(process.env.PORT || 8787),
   dataDir: process.env.DATA_DIR || path.join(rootDir, "server", "data"),
-  jwtSecret: process.env.JWT_SECRET || "dev-secret-change-me",
   aiProvider: process.env.AI_PROVIDER || "mock",
   aiApiKey: process.env.AI_API_KEY || "",
   openaiApiKey: process.env.OPENAI_API_KEY || process.env.AI_API_KEY || "",
@@ -17,7 +16,7 @@ const config = {
   deepseekModel: process.env.DEEPSEEK_MODEL || "deepseek-chat",
   doubaoModel: process.env.DOUBAO_MODEL || "doubao-seed-1-6",
   auditEnabled: process.env.AUDIT_ENABLED !== "false",
-  corsOrigin: process.env.CORS_ORIGIN || "*"
+  corsOrigin: process.env.CORS_ORIGIN || "http://127.0.0.1:5174"
 };
 
 module.exports = { config };
