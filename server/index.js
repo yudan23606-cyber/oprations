@@ -10,6 +10,7 @@ const { assessContentRisk } = require("./risk");
 const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
+const scheduler = require("./scheduler");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -110,6 +111,9 @@ async function route(req, res, cors) {
       workflowRuns: db.workflowRuns.filter(inScope),
       aiCostLogs: db.aiCostLogs.filter(inScope),
       leads: db.leads.filter(inScope),
+      metricSnapshots: db.metricSnapshots.filter(inScope),
+      publishRecords: db.publishRecords.filter(inScope),
+      retroReports: db.retroReports.filter(inScope),
       auditLogs: scopedAuditLogs(user, db).slice(0, 200),
       modelRoutes: db.modelRoutes,
       templates: db.templates,
@@ -158,13 +162,13 @@ async function route(req, res, cors) {
     return;
   }
 
-  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows)$/);
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics)$/);
   if (projectMatch) {
     await routeProjectCollection(req, res, cors, user, projectMatch[1], projectMatch[2]);
     return;
   }
 
-  const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows)\/([^/]+)$/);
+  const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics)\/([^/]+)$/);
   if (projectItemMatch) {
     await routeProjectItem(req, res, cors, user, projectItemMatch[1], projectItemMatch[2], projectItemMatch[3]);
     return;
@@ -492,7 +496,8 @@ async function routeProjectCollection(req, res, cors, user, projectId, collectio
     leads: "leads",
     assets: "assets",
     costs: "aiCostLogs",
-    workflows: "workflows"
+    workflows: "workflows",
+    metrics: "metricSnapshots"
   };
   const dbKey = map[collection];
   if (!dbKey) {
@@ -603,7 +608,7 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
   }
 
   const job = jobs.createJob({
-    type: "workflow.run",
+    type: workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
     projectId: workflow.projectId,
     payload: { workflowId, platforms: body.platforms, userId: user.id, reviewerName: user.name }
   });
@@ -777,6 +782,20 @@ function routeReviewQueue(req, res, cors, user, url) {
     });
   });
 
+  db.retroReports.filter((item) => item.status === "待审核" && inScope(item.projectId)).forEach((item) => {
+    cards.push({
+      id: item.id,
+      kind: "retro",
+      projectId: item.projectId,
+      projectName: projectName(item.projectId),
+      title: `数据复盘报告（近 ${item.snapshotCount || 0} 条数据）`,
+      preview: item.summary || "",
+      risk: {},
+      source: item.source || "real",
+      createdAt: item.createdAt
+    });
+  });
+
   cards.sort((a, b) => reviewRiskWeight(a) - reviewRiskWeight(b) || new Date(b.createdAt) - new Date(a.createdAt));
 
   sendJson(res, 200, { cards }, cors);
@@ -785,11 +804,18 @@ function routeReviewQueue(req, res, cors, user, url) {
 function findReviewRecord(db, kind, itemId) {
   if (kind === "topic") return db.topics.find((item) => item.id === itemId) || null;
   if (kind === "content" || kind === "publish") return db.contentItems.find((item) => item.id === itemId) || null;
+  if (kind === "retro") return db.retroReports.find((item) => item.id === itemId) || null;
   return null;
 }
 
+function reviewCollectionKey(kind) {
+  if (kind === "topic") return "topics";
+  if (kind === "retro") return "retroReports";
+  return "contentItems";
+}
+
 async function routeReviewDecision(req, res, cors, user, kind, itemId) {
-  if (!["topic", "content", "publish"].includes(kind)) {
+  if (!["topic", "content", "publish", "retro"].includes(kind)) {
     notFound(res, cors);
     return;
   }
@@ -820,19 +846,61 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
     return;
   }
 
-  const collectionKey = kind === "topic" ? "topics" : "contentItems";
+  const collectionKey = reviewCollectionKey(kind);
 
   if (decision === "approve") {
     if ((kind === "content" || kind === "publish") && record.source === "mock") {
       sendJson(res, 400, { error: "演示数据（Mock）不可标记为审核通过" }, cors);
       return;
     }
+
+    if (kind === "retro") {
+      const newTopics = (record.nextTopics || []).map((suggestion) => ({
+        id: id("topic"),
+        projectId: record.projectId,
+        title: String(suggestion).slice(0, 120),
+        targetUser: "",
+        goal: "咨询",
+        platform: "小红书",
+        painPoint: "",
+        hook: "",
+        cta: "",
+        priority: "中",
+        status: "备选",
+        source: "real",
+        fromRetroReportId: record.id,
+        createdAt: new Date().toISOString()
+      }));
+      const updated = transaction((nextDb) => {
+        const row = nextDb.retroReports.find((item) => item.id === itemId);
+        if (!row) return null;
+        row.status = "已确认";
+        row.updatedAt = new Date().toISOString();
+        newTopics.forEach((topicItem) => nextDb.topics.unshift(topicItem));
+        return row;
+      });
+      auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { newTopicIds: newTopics.map((item) => item.id) }, ip: req.socket.remoteAddress });
+      sendJson(res, 200, { item: updated, newTopicIds: newTopics.map((item) => item.id) }, cors);
+      return;
+    }
+
     const nextStatus = kind === "topic" ? "使用中" : kind === "content" ? "审核通过" : "已发布";
     const updated = transaction((nextDb) => {
       const row = nextDb[collectionKey].find((item) => item.id === itemId);
       if (!row) return null;
       row.status = nextStatus;
       row.updatedAt = new Date().toISOString();
+      if (kind === "publish") {
+        nextDb.publishRecords.unshift({
+          id: id("publish"),
+          projectId: row.projectId,
+          contentId: row.id,
+          platform: row.platform,
+          publishedAt: new Date().toISOString(),
+          method: "manual",
+          externalUrl: ""
+        });
+      }
       return row;
     });
     auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { kind }, ip: req.socket.remoteAddress });
@@ -879,8 +947,9 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
       row.updatedAt = new Date().toISOString();
     }
   });
+  const reviseJobType = kind === "topic" ? "topic.revise" : kind === "retro" ? "retro.revise" : "content.revise";
   const job = jobs.createJob({
-    type: kind === "topic" ? "topic.revise" : "content.revise",
+    type: reviseJobType,
     projectId: record.projectId,
     payload: { originalId: itemId, note, userId: user.id, userName: user.name }
   });
@@ -972,6 +1041,73 @@ jobs.registerHandler("content.revise", async (job) => {
   return { newContentId: newContent.id };
 });
 
+function buildRetroInput(workflowId, note) {
+  const db = readDatabase();
+  const workflow = db.workflows.find((item) => item.id === workflowId);
+  if (!workflow) throw new Error("工作流不存在");
+  const project = db.projects.find((item) => item.id === workflow.projectId);
+  const sinceDate = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const snapshots = db.metricSnapshots.filter((item) => item.projectId === workflow.projectId && item.date >= sinceDate);
+  const publishedContent = db.contentItems
+    .filter((item) => item.projectId === workflow.projectId && item.status === "已发布")
+    .map((item) => ({ id: item.id, title: item.title, platform: item.platform }));
+  return { workflow, project, snapshots, publishedContent, note };
+}
+
+async function runRetroAnalysis({ workflow, project, snapshots, publishedContent, note }) {
+  const ai = await buildModelResult({
+    taskType: "数据复盘",
+    input: { project, snapshots, publishedContent, note: note || "" }
+  });
+  const report = {
+    id: id("retro"),
+    projectId: workflow.projectId,
+    workflowId: workflow.id,
+    summary: ai.output.summary || "",
+    nextTopics: ai.output.nextTopics || [],
+    stopDoing: ai.output.stopDoing || [],
+    snapshotCount: snapshots.length,
+    source: ai.source,
+    status: "待审核",
+    createdAt: new Date().toISOString()
+  };
+  return [report, ai];
+}
+
+jobs.registerHandler("retro.run", async (job) => {
+  const { workflowId } = job.payload;
+  const context = buildRetroInput(workflowId, "");
+  const [report, ai] = await runRetroAnalysis(context);
+  transaction((nextDb) => {
+    nextDb.retroReports.unshift(report);
+    nextDb.aiCostLogs.unshift(costLogFromResult(context.workflow.projectId, ai));
+    const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
+    if (nextWorkflow) {
+      nextWorkflow.status = "已完成";
+      nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({ ...step, status: "完成" }));
+      nextWorkflow.auditSummary = "已生成数据复盘报告，等待人工审核。";
+      nextWorkflow.updatedAt = new Date().toISOString();
+    }
+  });
+  return { reportId: report.id };
+});
+
+jobs.registerHandler("retro.revise", async (job) => {
+  const { originalId, note } = job.payload;
+  const db = readDatabase();
+  const original = db.retroReports.find((item) => item.id === originalId);
+  if (!original) throw new Error("原复盘报告不存在");
+  const context = buildRetroInput(original.workflowId, note);
+  const [report, ai] = await runRetroAnalysis(context);
+  report.revisionOf = originalId;
+  report.revisionNote = note;
+  transaction((nextDb) => {
+    nextDb.retroReports.unshift(report);
+    nextDb.aiCostLogs.unshift(costLogFromResult(context.workflow.projectId, ai));
+  });
+  return { newReportId: report.id };
+});
+
 async function routeUsers(req, res, cors, user) {
   if (req.method === "GET") {
     const users = readDatabase().users.map(publicUser);
@@ -1057,16 +1193,35 @@ function createCollectionItem(collection, projectId, body, user) {
       id: id("workflow"),
       projectId,
       name: required(body.name, "name"),
+      type: body.type === "数据复盘" ? "数据复盘" : "内容生成",
       trigger: body.trigger || "手动运行",
       topicCount: Number(body.topicCount || 3),
       targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"],
       steps: ["生成选题", "多平台内容", "视频脚本", "封面方案", "风险审核", "通知审核"].map((name) => ({ name, status: "等待" })),
       status: "待运行",
+      ownerId: user.id,
       generatedTopicIds: [],
       generatedContentIds: [],
       auditSummary: "",
       createdAt: now,
       updatedAt: now
+    };
+  }
+  if (collection === "metrics") {
+    return {
+      id: id("metric"),
+      projectId,
+      contentId: body.contentId || "",
+      platform: body.platform || "小红书",
+      date: body.date || now.slice(0, 10),
+      metrics: {
+        views: Number(body.views || body.metrics?.views || 0),
+        likes: Number(body.likes || body.metrics?.likes || 0),
+        comments: Number(body.comments || body.metrics?.comments || 0),
+        leads: Number(body.leads || body.metrics?.leads || 0)
+      },
+      source: "manual",
+      createdAt: now
     };
   }
   throw new Error("Unsupported collection");
@@ -1080,7 +1235,8 @@ function collectionToDbKey(collection) {
     leads: "leads",
     assets: "assets",
     costs: "aiCostLogs",
-    workflows: "workflows"
+    workflows: "workflows",
+    metrics: "metricSnapshots"
   }[collection];
 }
 
@@ -1092,7 +1248,8 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "trigger", "topicCount", "targetPlatforms", "status"]
+    workflows: ["name", "type", "trigger", "topicCount", "targetPlatforms", "status"],
+    metrics: ["platform", "date", "metrics"]
   }[collection] || [];
   updateFields(row, body, fields);
 }
@@ -1373,4 +1530,5 @@ server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
   jobs.resumeStaleJobs();
+  scheduler.start();
 });
