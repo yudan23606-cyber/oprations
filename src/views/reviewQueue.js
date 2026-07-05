@@ -1,5 +1,5 @@
 import { esc, formatDateTime, riskTag, $ } from "../render.js";
-import { api, canReview, ui } from "../store.js";
+import { api, canReview, currentProject, ui } from "../store.js";
 
 const KIND_LABEL = { topic: "选题审核", content: "内容审核", publish: "发布确认", retro: "复盘审核" };
 
@@ -9,31 +9,35 @@ let keyboardBound = false;
 let pendingReviseId = null;
 
 export async function renderReviewQueue(root) {
+  const project = currentProject();
+  if (!project) {
+    root.innerHTML = `<div class="empty-state">还没有可访问的项目，请先在“项目空间”或后台新建项目。</div>`;
+    return;
+  }
   root.innerHTML = `<div class="loading">正在加载审核队列…</div>`;
   let data;
   try {
-    data = await api.get("/api/review-queue");
+    // 各项目相互隔离：审核队列只显示当前所选项目的待审内容。
+    data = await api.get(`/api/review-queue?projectId=${encodeURIComponent(project.id)}`);
   } catch (error) {
     root.innerHTML = `<div class="empty-state">加载审核队列失败：${esc(error.message)}</div>`;
     return;
   }
   cards = data.cards || [];
   if (selectedIndex >= cards.length) selectedIndex = Math.max(0, cards.length - 1);
-  renderCards(root);
+  renderCards(root, project);
   bindKeyboard(root);
 }
 
-function renderCards(root) {
+function renderCards(root, project) {
   const total = cards.length;
   const highRisk = cards.filter((card) => card.risk?.level === "高风险").length;
-  const byProject = new Map();
-  cards.forEach((card) => byProject.set(card.projectName, (byProject.get(card.projectName) || 0) + 1));
 
   root.innerHTML = `
     <div class="review-summary">
+      <article class="metric"><span>当前项目</span><strong class="small">${esc(project.name)}</strong></article>
       <article class="metric"><span>今日待审</span><strong>${total}</strong></article>
       <article class="metric"><span>高风险</span><strong>${highRisk}</strong></article>
-      <article class="metric"><span>涉及项目</span><strong>${byProject.size}</strong></article>
       <article class="metric muted-metric"><span>快捷键</span><strong class="small">J/K 移动 · A 通过 · R 打回 · X 拒绝</strong></article>
     </div>
     <div class="review-stream" id="reviewStream">

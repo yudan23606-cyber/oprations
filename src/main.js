@@ -87,6 +87,10 @@ function renderCurrentView() {
   view.render(root);
 }
 
+// Views mutate state.projects (e.g. deleting a project) then ask the shell
+// to redraw the project selector, nav, and current view.
+document.addEventListener("ops:refresh", renderShell);
+
 async function boot() {
   if (!hasToken()) {
     showLogin();

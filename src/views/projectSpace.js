@@ -1,5 +1,5 @@
 import { esc, $all } from "../render.js";
-import { api, currentProject, session, state } from "../store.js";
+import { api, currentProject, isSuperAdmin, session, setCurrentProject, state } from "../store.js";
 
 const TABS = [
   ["overview", "概览"],
@@ -70,8 +70,31 @@ function renderOverview(root, project) {
         <h3>禁止表达</h3>
         <p class="muted">${esc(project.forbiddenWords || "未设置")}</p>
       </div>
+      ${isSuperAdmin() ? `
+      <div class="row" style="border-top:1px solid var(--line); padding-top:14px">
+        <div>
+          <h3>危险操作</h3>
+          <p class="small muted">删除项目会连同其选题、内容、数据、成员一并清除，不可恢复。</p>
+        </div>
+        <button class="danger" type="button" id="deleteProjectBtn">删除该项目</button>
+      </div>` : ""}
     </section>
   `;
+
+  const deleteBtn = root.querySelector("#deleteProjectBtn");
+  if (deleteBtn) {
+    deleteBtn.addEventListener("click", async () => {
+      if (!confirm(`确认删除项目「${project.name}」及其全部数据？此操作不可恢复。`)) return;
+      try {
+        await api.delete(`/api/projects/${project.id}`);
+        state.projects = state.projects.filter((item) => item.id !== project.id);
+        setCurrentProject(state.projects[0]?.id || null);
+        document.dispatchEvent(new CustomEvent("ops:refresh"));
+      } catch (error) {
+        alert(`删除失败：${error.message}`);
+      }
+    });
+  }
 }
 
 function renderKnowledge(root, project) {
