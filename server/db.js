@@ -1,0 +1,163 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { config } = require("./config");
+
+const dbPath = path.join(config.dataDir, "ops-platform-db.json");
+
+function defaultDatabase() {
+  const now = new Date().toISOString();
+  const adminId = id("user");
+  const projectId = id("project");
+  return {
+    meta: { version: 1, createdAt: now, updatedAt: now },
+    users: [
+      {
+        id: adminId,
+        name: "超级管理员",
+        phone: "admin",
+        passwordHash: hashPassword("admin123"),
+        role: "超级管理员",
+        status: "启用",
+        createdAt: now
+      }
+    ],
+    sessions: [],
+    projects: [
+      {
+        id: projectId,
+        name: "AI 面试陪练",
+        type: "教育",
+        description: "结构化模拟面试、回答分析和复盘训练计划。",
+        targetUsers: "国央企银行、考公考编、考研复试、校招面试用户",
+        businessGoal: "咨询",
+        businessGoals: ["增加关注", "咨询", "留资", "成交/订单"],
+        stageFocus: "咨询",
+        brandTone: "专业、克制、鼓励、可执行",
+        forbiddenWords: "包过、保证录取、必上岸、官方指定、内部渠道",
+        ownerId: adminId,
+        status: "运营中",
+        createdAt: now
+      }
+    ],
+    projectMembers: [
+      { id: id("pm"), projectId, userId: adminId, role: "项目负责人", permissions: ["project:admin", "content:review", "model:use"], createdAt: now }
+    ],
+    knowledgeBase: [
+      { id: id("kb"), projectId, category: "风险规则", title: "内容禁区", content: "不得承诺包过、保证录取、内部渠道、官方合作；不能虚构价格和服务规则。", version: 1, status: "启用", updatedAt: now }
+    ],
+    topics: [],
+    contentItems: [],
+    assets: [],
+    templates: [],
+    workflows: [],
+    workflowRuns: [],
+    modelRoutes: [
+      { id: id("route"), taskType: "选题生成", modelName: "mock-topic-planner", provider: "mock", policy: "标准", unitCost: 0.012, status: "启用" },
+      { id: id("route"), taskType: "文案生成", modelName: "mock-copywriter", provider: "mock", policy: "标准", unitCost: 0.012, status: "启用" },
+      { id: id("route"), taskType: "风险审核", modelName: "mock-risk-auditor", provider: "mock", policy: "严格", unitCost: 0.008, status: "启用" },
+      { id: id("route"), taskType: "数据复盘", modelName: "mock-analyst", provider: "mock", policy: "标准", unitCost: 0.018, status: "启用" }
+    ],
+    settings: defaultSettings(),
+    aiCostLogs: [],
+    leads: [],
+    auditLogs: []
+  };
+}
+
+function defaultSettings() {
+  return {
+    apiMode: "mock",
+    activeProvider: "mock",
+    providers: {
+      mock: { enabled: true, label: "内置 Mock", baseUrl: "", keyEnv: "", maskedKey: "无需配置" },
+      openai: { enabled: false, label: "OpenAI", baseUrl: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", maskedKey: "" },
+      deepseek: { enabled: false, label: "DeepSeek", baseUrl: "https://api.deepseek.com", keyEnv: "DEEPSEEK_API_KEY", maskedKey: "" },
+      doubao: { enabled: false, label: "豆包", baseUrl: "", keyEnv: "DOUBAO_API_KEY", maskedKey: "" }
+    },
+    featureFlags: {
+      markdownImport: true,
+      realAiGateway: false,
+      auditLog: true,
+      requireHumanReview: true,
+      userManagement: true
+    }
+  };
+}
+
+function ensureDatabase() {
+  fs.mkdirSync(config.dataDir, { recursive: true });
+  if (!fs.existsSync(dbPath)) {
+    writeDatabase(defaultDatabase());
+  }
+}
+
+function readDatabase() {
+  ensureDatabase();
+  return normalizeDatabase(JSON.parse(fs.readFileSync(dbPath, "utf8")));
+}
+
+function writeDatabase(db) {
+  fs.mkdirSync(config.dataDir, { recursive: true });
+  db.meta ||= {};
+  db.meta.updatedAt = new Date().toISOString();
+  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+}
+
+function transaction(mutator) {
+  const db = readDatabase();
+  const result = mutator(db);
+  writeDatabase(db);
+  return result;
+}
+
+function id(prefix) {
+  return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 18)}`;
+}
+
+function hashPassword(password) {
+  return fallbackHash(password);
+}
+
+function normalizeDatabase(db) {
+  db.settings ||= defaultSettings();
+  const defaults = defaultSettings();
+  db.settings.providers = {
+    ...defaults.providers,
+    ...(db.settings.providers || {})
+  };
+  Object.keys(defaults.providers).forEach((key) => {
+    db.settings.providers[key] = { ...defaults.providers[key], ...(db.settings.providers[key] || {}) };
+  });
+  db.settings.featureFlags ||= defaultSettings().featureFlags;
+  db.templates ||= [];
+  db.workflows ||= [];
+  db.workflowRuns ||= [];
+  db.assets ||= [];
+  db.leads ||= [];
+  db.auditLogs ||= [];
+  db.aiCostLogs ||= [];
+  db.projects.forEach((project) => {
+    project.businessGoals = Array.isArray(project.businessGoals) && project.businessGoals.length
+      ? project.businessGoals
+      : String(project.businessGoal || "咨询").split(/[、,，/]/).map((item) => item.trim()).filter(Boolean);
+    if (!project.businessGoals.length) project.businessGoals = ["咨询"];
+    project.stageFocus ||= project.businessGoals[0] || project.businessGoal || "咨询";
+    project.businessGoal = project.stageFocus;
+  });
+  return db;
+}
+
+function fallbackHash(value) {
+  return require("node:crypto").createHash("sha256").update(String(value)).digest("hex");
+}
+
+module.exports = {
+  dbPath,
+  id,
+  readDatabase,
+  writeDatabase,
+  transaction,
+  hashPassword,
+  defaultSettings
+};

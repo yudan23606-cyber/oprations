@@ -1,0 +1,941 @@
+const http = require("node:http");
+const { config } = require("./config");
+const { createCorsHeaders, notFound, parseBody, sendJson, sendNoContent } = require("./http");
+const { id, readDatabase, transaction } = require("./db");
+const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, updateUser } = require("./auth");
+const { auditLog } = require("./audit");
+const { extractDocxText } = require("./docx");
+const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
+
+const server = http.createServer(async (req, res) => {
+  const cors = createCorsHeaders(config.corsOrigin);
+  if (req.method === "OPTIONS") {
+    sendNoContent(res, cors);
+    return;
+  }
+
+  try {
+    await route(req, res, cors);
+  } catch (error) {
+    sendJson(res, 500, { error: error.message || "Internal Server Error" }, cors);
+  }
+});
+
+async function route(req, res, cors) {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const pathname = url.pathname;
+
+  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/") {
+    sendBackendHome(res, cors);
+    return;
+  }
+
+  if ((req.method === "GET" || req.method === "HEAD") && (pathname === "/admin" || pathname === "/admin/")) {
+    sendAdminPage(res, cors);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/health") {
+    sendJson(res, 200, { ok: true, service: "multi-project-ai-ops-api", time: new Date().toISOString() }, cors);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/auth/login") {
+    const body = await parseBody(req);
+    const result = login(body.phone, body.password);
+    if (!result) {
+      sendJson(res, 401, { error: "手机号或密码错误" }, cors);
+      return;
+    }
+    auditLog({ userId: result.user.id, action: "login", resourceType: "session", ip: req.socket.remoteAddress });
+    sendJson(res, 200, result, cors);
+    return;
+  }
+
+  const user = requireAuth(req, res, (response, status, payload) => sendJson(response, status, payload, cors));
+  if (!user) return;
+
+  if (req.method === "GET" && pathname === "/api/me") {
+    sendJson(res, 200, { user }, cors);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/auth/logout") {
+    logout(tokenFromRequest(req));
+    auditLog({ userId: user.id, action: "logout", resourceType: "session", ip: req.socket.remoteAddress });
+    sendJson(res, 200, { ok: true }, cors);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/bootstrap") {
+    const db = readDatabase();
+    sendJson(res, 200, {
+      user,
+      projects: db.projects,
+      users: db.users.map(publicUser),
+      projectMembers: db.projectMembers,
+      knowledgeBase: db.knowledgeBase,
+      topics: db.topics,
+      contentItems: db.contentItems,
+      assets: db.assets,
+      workflows: db.workflows,
+      workflowRuns: db.workflowRuns,
+      aiCostLogs: db.aiCostLogs,
+      leads: db.leads,
+      auditLogs: db.auditLogs.slice(0, 200),
+      modelRoutes: db.modelRoutes,
+      templates: db.templates,
+      settings: publicSettings(db.settings)
+    }, cors);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/projects") {
+    sendJson(res, 200, { projects: readDatabase().projects }, cors);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/projects") {
+    const body = await parseBody(req);
+    const project = transaction((db) => {
+      const item = {
+        id: id("project"),
+        name: required(body.name, "name"),
+        type: body.type || "服务平台",
+        description: body.description || "",
+        targetUsers: body.targetUsers || "",
+        businessGoal: body.stageFocus || body.businessGoal || "咨询",
+        businessGoals: Array.isArray(body.businessGoals) && body.businessGoals.length ? body.businessGoals : [body.stageFocus || body.businessGoal || "咨询"],
+        stageFocus: body.stageFocus || body.businessGoal || "咨询",
+        brandTone: body.brandTone || "专业、真实、克制",
+        forbiddenWords: body.forbiddenWords || "包过、保证、最低价、官方指定",
+        ownerId: user.id,
+        status: body.status || "筹备中",
+        createdAt: new Date().toISOString()
+      };
+      db.projects.unshift(item);
+      db.projectMembers.unshift({ id: id("pm"), projectId: item.id, userId: user.id, role: "项目负责人", permissions: ["project:admin"], createdAt: new Date().toISOString() });
+      return item;
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: "project", resourceId: project.id, projectId: project.id, detail: { name: project.name }, ip: req.socket.remoteAddress });
+    sendJson(res, 201, { project }, cors);
+    return;
+  }
+
+  const projectDetailMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+  if (projectDetailMatch) {
+    await routeProjectDetail(req, res, cors, user, projectDetailMatch[1]);
+    return;
+  }
+
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows)$/);
+  if (projectMatch) {
+    await routeProjectCollection(req, res, cors, user, projectMatch[1], projectMatch[2]);
+    return;
+  }
+
+  const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows)\/([^/]+)$/);
+  if (projectItemMatch) {
+    await routeProjectItem(req, res, cors, user, projectItemMatch[1], projectItemMatch[2], projectItemMatch[3]);
+    return;
+  }
+
+  const workflowRunMatch = pathname.match(/^\/api\/workflows\/([^/]+)\/run$/);
+  if (workflowRunMatch && req.method === "POST") {
+    await routeWorkflowRun(req, res, cors, user, workflowRunMatch[1]);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/ai/generate") {
+    const body = await parseBody(req);
+    const result = await runModel({
+      projectId: required(body.projectId, "projectId"),
+      taskType: body.taskType || "文案生成",
+      input: body.input || {}
+    });
+    auditLog({ userId: user.id, action: "ai.generate", resourceType: "model", projectId: body.projectId, detail: { taskType: body.taskType, usage: result.usage } });
+    sendJson(res, 200, result, cors);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/ai/topics") {
+    await routeAiTopics(req, res, cors, user);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/import/knowledge-file") {
+    await routeKnowledgeFileImport(req, res, cors, user);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/model-routes") {
+    sendJson(res, 200, { modelRoutes: readDatabase().modelRoutes }, cors);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/model-routes") {
+    const body = await parseBody(req);
+    const routeItem = transaction((db) => {
+      const item = {
+        id: id("route"),
+        taskType: required(body.taskType, "taskType"),
+        modelName: required(body.modelName, "modelName"),
+        provider: body.provider || "mock",
+        policy: body.policy || "标准",
+        unitCost: Number(body.unitCost || 0.01),
+        status: body.status || "启用"
+      };
+      db.modelRoutes.unshift(item);
+      return item;
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: "modelRoute", resourceId: routeItem.id, detail: routeItem });
+    sendJson(res, 201, { modelRoute: routeItem }, cors);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/audit-logs") {
+    const db = readDatabase();
+    sendJson(res, 200, { auditLogs: db.auditLogs.slice(0, 200) }, cors);
+    return;
+  }
+
+  if (pathname === "/api/users") {
+    await routeUsers(req, res, cors, user);
+    return;
+  }
+
+  if (pathname === "/api/admin/settings") {
+    await routeAdminSettings(req, res, cors, user);
+    return;
+  }
+
+  const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+  if (userMatch) {
+    await routeUserDetail(req, res, cors, user, userMatch[1]);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeKnowledgeFileImport(req, res, cors, user) {
+  const body = await parseBody(req);
+  const projectId = required(body.projectId, "projectId");
+  const filename = required(body.filename, "filename");
+  const category = body.category || "文件导入";
+  const title = body.title || filename.replace(/\.[^.]+$/, "");
+  const extension = filename.split(".").pop().toLowerCase();
+  let content = "";
+
+  if (extension === "docx") {
+    const buffer = Buffer.from(required(body.contentBase64, "contentBase64"), "base64");
+    content = extractDocxText(buffer);
+  } else if (extension === "md" || extension === "txt") {
+    if (body.contentText) {
+      content = String(body.contentText);
+    } else {
+      content = Buffer.from(required(body.contentBase64, "contentBase64"), "base64").toString("utf8");
+    }
+  } else {
+    sendJson(res, 400, { error: "仅支持 .docx、.md、.txt 文件" }, cors);
+    return;
+  }
+
+  if (!content.trim()) {
+    sendJson(res, 400, { error: "文件内容为空，无法导入知识库" }, cors);
+    return;
+  }
+
+  const item = transaction((db) => {
+    const created = {
+      id: id("kb"),
+      projectId,
+      category,
+      title,
+      content: content.trim(),
+      version: 1,
+      status: "启用",
+      sourceType: "file",
+      sourceFileName: filename,
+      updatedAt: new Date().toISOString()
+    };
+    db.knowledgeBase.unshift(created);
+    return created;
+  });
+  auditLog({ userId: user.id, action: "import", resourceType: "knowledge", resourceId: item.id, projectId, detail: { filename, category }, ip: req.socket.remoteAddress });
+  sendJson(res, 201, { item }, cors);
+}
+
+async function routeAiTopics(req, res, cors, user) {
+  const body = await parseBody(req);
+  const projectId = required(body.projectId, "projectId");
+  const db = readDatabase();
+  const project = db.projects.find((item) => item.id === projectId);
+  if (!project) {
+    notFound(res, cors);
+    return;
+  }
+  const knowledge = db.knowledgeBase.filter((item) => item.projectId === projectId);
+  const result = await runModel({
+    projectId,
+    taskType: "选题生成",
+    input: {
+      project,
+      knowledge,
+      count: Number(body.count || 3),
+      trigger: body.trigger || "",
+      stageFocus: project.stageFocus || project.businessGoal || "咨询",
+      goals: project.businessGoals || [project.businessGoal || "咨询"]
+    }
+  });
+  const topics = normalizeAiTopics(result.output?.topics || [], projectId).slice(0, Number(body.count || 3));
+  const savedTopics = transaction((nextDb) => {
+    topics.forEach((item) => nextDb.topics.unshift(item));
+    return topics;
+  });
+  auditLog({ userId: user.id, action: "ai.topics", resourceType: "topic", projectId, detail: { count: savedTopics.length, route: result.route }, ip: req.socket.remoteAddress });
+  sendJson(res, 200, { topics: savedTopics, ai: result }, cors);
+}
+
+function normalizeAiTopics(topics, projectId) {
+  return topics.map((item) => ({
+    id: id("topic"),
+    projectId,
+    title: required(item.title || "AI 生成选题", "title"),
+    targetUser: item.targetUser || item.target_user || "",
+    goal: item.goal || "咨询",
+    platform: item.platform || "小红书",
+    painPoint: item.painPoint || item.pain_point || "",
+    hook: item.hook || "",
+    cta: item.cta || item.callToAction || "",
+    priority: item.priority || "中",
+    status: item.status || "备选",
+    createdAt: new Date().toISOString()
+  }));
+}
+
+async function routeAdminSettings(req, res, cors, user) {
+  if (req.method === "GET") {
+    sendJson(res, 200, { settings: publicSettings(readDatabase().settings) }, cors);
+    return;
+  }
+
+  if (req.method === "PATCH") {
+    const body = await parseBody(req);
+    const settings = transaction((db) => {
+      db.settings ||= {};
+      if (body.apiMode !== undefined) db.settings.apiMode = String(body.apiMode);
+      if (body.activeProvider !== undefined) db.settings.activeProvider = String(body.activeProvider);
+      if (body.providers && typeof body.providers === "object") {
+        db.settings.providers = { ...(db.settings.providers || {}), ...body.providers };
+      }
+      if (body.featureFlags && typeof body.featureFlags === "object") {
+        db.settings.featureFlags = { ...(db.settings.featureFlags || {}), ...body.featureFlags };
+      }
+      return db.settings;
+    });
+    auditLog({ userId: user.id, action: "update", resourceType: "adminSettings", detail: body, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { settings: publicSettings(settings) }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+function publicSettings(settings = {}) {
+  const next = JSON.parse(JSON.stringify(settings));
+  next.providers ||= {};
+  Object.entries(next.providers).forEach(([key, provider]) => {
+    const configured = providerKeyConfigured(key);
+    provider.keyConfigured = configured;
+    provider.maskedKey = key === "mock" ? "无需配置" : configured ? "已通过环境变量配置" : "未配置";
+  });
+  return next;
+}
+
+function providerKeyConfigured(provider) {
+  if (provider === "mock") return true;
+  if (provider === "openai") return Boolean(config.openaiApiKey);
+  if (provider === "deepseek") return Boolean(config.deepseekApiKey);
+  if (provider === "doubao") return Boolean(config.doubaoApiKey);
+  return Boolean(config.aiApiKey);
+}
+
+async function routeProjectDetail(req, res, cors, user, projectId) {
+  if (req.method === "GET") {
+    const project = readDatabase().projects.find((item) => item.id === projectId);
+    if (!project) {
+      notFound(res, cors);
+      return;
+    }
+    sendJson(res, 200, { project }, cors);
+    return;
+  }
+
+  if (req.method === "PATCH") {
+    const body = await parseBody(req);
+    const project = transaction((db) => {
+      const item = db.projects.find((projectItem) => projectItem.id === projectId);
+      if (!item) return null;
+      updateFields(item, body, ["name", "type", "description", "targetUsers", "businessGoal", "businessGoals", "stageFocus", "brandTone", "forbiddenWords", "status"]);
+      item.updatedAt = new Date().toISOString();
+      return item;
+    });
+    if (!project) {
+      notFound(res, cors);
+      return;
+    }
+    auditLog({ userId: user.id, action: "update", resourceType: "project", resourceId: projectId, projectId, detail: body, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { project }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeProjectCollection(req, res, cors, user, projectId, collection) {
+  const map = {
+    knowledge: "knowledgeBase",
+    topics: "topics",
+    contents: "contentItems",
+    leads: "leads",
+    assets: "assets",
+    costs: "aiCostLogs",
+    workflows: "workflows"
+  };
+  const dbKey = map[collection];
+  if (!dbKey) {
+    notFound(res, cors);
+    return;
+  }
+
+  if (req.method === "GET") {
+    const rows = readDatabase()[dbKey].filter((item) => item.projectId === projectId);
+    sendJson(res, 200, { [collection]: rows }, cors);
+    return;
+  }
+
+  if (req.method === "POST") {
+    const body = await parseBody(req);
+    const item = transaction((db) => {
+      const created = createCollectionItem(collection, projectId, body, user);
+      db[dbKey].unshift(created);
+      return created;
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: collection, resourceId: item.id, projectId, detail: item });
+    sendJson(res, 201, { item }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeProjectItem(req, res, cors, user, projectId, collection, itemId) {
+  const dbKey = collectionToDbKey(collection);
+  if (!dbKey) {
+    notFound(res, cors);
+    return;
+  }
+
+  if (req.method === "PATCH") {
+    const body = await parseBody(req);
+    const item = transaction((db) => {
+      const row = db[dbKey].find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
+      if (!row) return null;
+      patchCollectionItem(collection, row, body);
+      row.updatedAt = new Date().toISOString();
+      return row;
+    });
+    if (!item) {
+      notFound(res, cors);
+      return;
+    }
+    auditLog({ userId: user.id, action: "update", resourceType: collection, resourceId: itemId, projectId, detail: body, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { item }, cors);
+    return;
+  }
+
+  if (req.method === "DELETE") {
+    const deleted = transaction((db) => {
+      const before = db[dbKey].length;
+      db[dbKey] = db[dbKey].filter((row) => !(row.id === itemId && row.projectId === projectId));
+      return db[dbKey].length < before;
+    });
+    if (!deleted) {
+      notFound(res, cors);
+      return;
+    }
+    auditLog({ userId: user.id, action: "delete", resourceType: collection, resourceId: itemId, projectId, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { ok: true }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeWorkflowRun(req, res, cors, user, workflowId) {
+  const body = await parseBody(req);
+  const db = readDatabase();
+  const workflow = db.workflows.find((item) => item.id === workflowId);
+  if (!workflow) {
+    notFound(res, cors);
+    return;
+  }
+  const project = db.projects.find((item) => item.id === workflow.projectId);
+  const topics = db.topics
+    .filter((item) => item.projectId === workflow.projectId && item.status !== "已删除")
+    .sort((a, b) => Number(b.status === "使用中") - Number(a.status === "使用中"))
+    .slice(0, Number(workflow.topicCount || 3));
+  const platforms = workflow.targetPlatforms?.length ? workflow.targetPlatforms : body.platforms || ["小红书", "抖音", "视频号"];
+  const generated = [];
+
+  for (const topicItem of topics) {
+    for (const platform of platforms) {
+      const ai = await buildModelResult({
+        taskType: "文案生成",
+        input: { project, topic: topicItem, platform }
+      });
+      generated.push({
+        ai,
+        content: {
+          id: id("content"),
+          projectId: workflow.projectId,
+          topicId: topicItem.id,
+          platform,
+          contentType: platform === "公众号" ? "长文" : "图文 / 短视频",
+          title: ai.output.title || `${platform}：${topicItem.title}`,
+          body: ai.output.body || "",
+          script: ai.output.script || "",
+          coverText: ai.output.coverPrompt || ai.output.coverText || "",
+          status: "待审核",
+          reviewer: user.name,
+          createdAt: new Date().toISOString()
+        }
+      });
+    }
+  }
+
+  const run = transaction((nextDb) => {
+    const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
+    const generatedContentIds = [];
+    generated.forEach(({ ai, content }) => {
+      nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
+      nextDb.contentItems.unshift(content);
+      generatedContentIds.push(content.id);
+    });
+
+    nextWorkflow.status = "已完成";
+    nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({ ...step, status: "完成" }));
+    nextWorkflow.generatedContentIds = generatedContentIds;
+    nextWorkflow.auditSummary = `已生成 ${generatedContentIds.length} 条内容，等待人工审核。`;
+    nextWorkflow.updatedAt = new Date().toISOString();
+
+    const workflowRun = {
+      id: id("run"),
+      workflowId,
+      projectId: workflow.projectId,
+      status: "已完成",
+      generatedContentIds,
+      summary: nextWorkflow.auditSummary,
+      createdAt: new Date().toISOString()
+    };
+    nextDb.workflowRuns.unshift(workflowRun);
+    return workflowRun;
+  });
+  auditLog({ userId: user.id, action: "workflow.run", resourceType: "workflow", resourceId: workflowId, projectId: run.projectId, detail: run, ip: req.socket.remoteAddress });
+  sendJson(res, 200, { run }, cors);
+}
+
+async function routeUsers(req, res, cors, user) {
+  if (req.method === "GET") {
+    const users = readDatabase().users.map(publicUser);
+    sendJson(res, 200, { users }, cors);
+    return;
+  }
+
+  if (req.method === "POST") {
+    const body = await parseBody(req);
+    const created = createUser({
+      name: required(body.name, "name"),
+      phone: required(body.phone, "phone"),
+      password: required(body.password, "password"),
+      role: body.role || "运营人员",
+      status: body.status || "启用"
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: "user", resourceId: created.id, detail: { phone: created.phone, role: created.role }, ip: req.socket.remoteAddress });
+    sendJson(res, 201, { user: created }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeUserDetail(req, res, cors, user, userId) {
+  if (req.method === "PATCH") {
+    const body = await parseBody(req);
+    const updated = updateUser(userId, body);
+    if (!updated) {
+      notFound(res, cors);
+      return;
+    }
+    auditLog({ userId: user.id, action: "update", resourceType: "user", resourceId: userId, detail: { role: body.role, status: body.status }, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { user: updated }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+function createCollectionItem(collection, projectId, body, user) {
+  const now = new Date().toISOString();
+  if (collection === "knowledge") {
+    return { id: id("kb"), projectId, category: body.category || "项目介绍", title: required(body.title, "title"), content: required(body.content, "content"), version: 1, status: "启用", updatedAt: now };
+  }
+  if (collection === "topics") {
+    return { id: id("topic"), projectId, title: required(body.title, "title"), targetUser: body.targetUser || "", goal: body.goal || "咨询", platform: body.platform || "小红书", painPoint: body.painPoint || "", hook: body.hook || "", cta: body.cta || "", priority: body.priority || "中", status: body.status || "备选", createdAt: now };
+  }
+  if (collection === "contents") {
+    return {
+      id: id("content"),
+      projectId,
+      topicId: body.topicId || "",
+      workflowId: body.workflowId || "",
+      platform: body.platform || "小红书",
+      contentType: body.contentType || "图文笔记",
+      agent: body.agent || "",
+      focus: body.focus || "",
+      title: required(body.title, "title"),
+      body: body.body || "",
+      script: body.script || "",
+      coverText: body.coverText || "",
+      storyboard: body.storyboard || "",
+      coverPrompt: body.coverPrompt || "",
+      risk: body.risk || { level: "待审核", summary: "已进入人工审核队列", hits: [], checks: [] },
+      status: body.status || "待审核",
+      reviewer: body.reviewer || user.name,
+      createdAt: now
+    };
+  }
+  if (collection === "leads") {
+    return { id: id("lead"), projectId, sourcePlatform: body.sourcePlatform || "", leadType: body.leadType || "个人", demand: required(body.demand, "demand"), contact: body.contact || "", status: body.status || "新线索", owner: body.owner || user.name, notes: body.notes || "", createdAt: now };
+  }
+  if (collection === "assets") {
+    return { id: id("asset"), projectId, assetType: body.assetType || "文档", title: required(body.title, "title"), category: body.category || "项目素材", usageRight: body.usageRight || "内部使用", isPublic: Boolean(body.isPublic), tags: body.tags || "", uploadedBy: user.name, createdAt: now };
+  }
+  if (collection === "costs") {
+    return { id: id("cost"), projectId, taskType: body.taskType || "手动记录", modelName: body.modelName || "unknown", tokens: Number(body.tokens || 0), cost: Number(body.cost || 0), createdAt: now };
+  }
+  if (collection === "workflows") {
+    return {
+      id: id("workflow"),
+      projectId,
+      name: required(body.name, "name"),
+      trigger: body.trigger || "手动运行",
+      topicCount: Number(body.topicCount || 3),
+      targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"],
+      steps: ["生成选题", "多平台内容", "视频脚本", "封面方案", "风险审核", "通知审核"].map((name) => ({ name, status: "等待" })),
+      status: "待运行",
+      generatedTopicIds: [],
+      generatedContentIds: [],
+      auditSummary: "",
+      createdAt: now,
+      updatedAt: now
+    };
+  }
+  throw new Error("Unsupported collection");
+}
+
+function collectionToDbKey(collection) {
+  return {
+    knowledge: "knowledgeBase",
+    topics: "topics",
+    contents: "contentItems",
+    leads: "leads",
+    assets: "assets",
+    costs: "aiCostLogs",
+    workflows: "workflows"
+  }[collection];
+}
+
+function patchCollectionItem(collection, row, body) {
+  const fields = {
+    knowledge: ["category", "title", "content", "version", "status"],
+    topics: ["title", "targetUser", "goal", "platform", "painPoint", "hook", "cta", "priority", "status"],
+    contents: ["platform", "contentType", "agent", "focus", "title", "body", "script", "coverText", "storyboard", "coverPrompt", "risk", "status", "reviewer"],
+    leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
+    assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
+    costs: ["taskType", "modelName", "tokens", "cost"],
+    workflows: ["name", "trigger", "topicCount", "targetPlatforms", "status"]
+  }[collection] || [];
+  updateFields(row, body, fields);
+}
+
+function updateFields(target, source, fields) {
+  fields.forEach((field) => {
+    if (source[field] !== undefined) target[field] = source[field];
+  });
+}
+
+function sendBackendHome(res, headers = {}) {
+  const html = `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>运营中台后端 API</title>
+    <style>
+      body { margin: 0; background: #f5f7fa; color: #182029; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+      main { max-width: 880px; margin: 56px auto; padding: 0 24px; }
+      section { background: #fff; border: 1px solid #dde5ea; border-radius: 10px; padding: 28px; box-shadow: 0 14px 40px rgba(32, 45, 57, 0.08); }
+      h1 { margin: 0 0 10px; font-size: 28px; }
+      p { color: #687484; line-height: 1.7; }
+      .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 22px; }
+      a { display: block; border-radius: 8px; padding: 14px; background: #e8f2f0; color: #075f58; text-decoration: none; font-weight: 700; }
+      code { background: #f1f4f7; border-radius: 6px; padding: 3px 6px; }
+      @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } main { margin: 24px auto; } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section>
+        <h1>运营中台后端 API 正在运行</h1>
+        <p>这是后端接口服务，不是完整网页工作台。正式操作页面请打开前端地址 <code>http://127.0.0.1:5174/</code>，然后点击“连接后端”。</p>
+        <p>默认账号：<code>admin</code>，默认密码：<code>admin123</code>。</p>
+        <div class="grid">
+          <a href="/api/health">查看健康检查</a>
+          <a href="http://127.0.0.1:5174/">打开前端工作台</a>
+          <a href="/admin">打开管理员后台</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>`;
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...headers });
+  res.end(html);
+}
+
+function sendAdminPage(res, headers = {}) {
+  const html = `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>管理员后台</title>
+    <style>
+      :root { --bg:#f5f7fa; --panel:#fff; --text:#182029; --muted:#687484; --line:#dde5ea; --accent:#087f74; --danger:#b23b3b; --gold:#b7822d; }
+      * { box-sizing: border-box; }
+      body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
+      header { position:sticky; top:0; z-index:2; background:#111a22; color:#fff; padding:18px 28px; display:flex; justify-content:space-between; align-items:center; gap:16px; }
+      header p { margin:4px 0 0; color:#9fb0bd; }
+      main { padding:24px; max-width:1280px; margin:0 auto; }
+      .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; align-items:start; }
+      .cards { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
+      section,.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px; box-shadow:0 14px 40px rgba(32,45,57,.07); }
+      h1,h2,h3,p { margin:0; }
+      h1 { font-size:24px; }
+      h2 { font-size:18px; margin-bottom:14px; }
+      .muted,.small { color:var(--muted); }
+      .small { font-size:13px; }
+      form { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+      label { display:grid; gap:6px; font-size:13px; color:var(--muted); }
+      input,select { width:100%; border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:inherit; color:var(--text); background:#fff; }
+      button { border:0; border-radius:8px; min-height:40px; padding:10px 14px; font:inherit; cursor:pointer; }
+      .primary { background:var(--accent); color:#fff; }
+      .ghost { background:#f1f4f7; color:var(--text); }
+      .danger { background:#fae8e8; color:var(--danger); }
+      .wide { grid-column:1/-1; }
+      .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+      .tag { display:inline-flex; border-radius:999px; padding:5px 9px; background:#f1f4f7; color:var(--muted); font-size:12px; }
+      .tag.green { color:#075f58; background:#e8f2f0; }
+      .tag.gold { color:#8a5b16; background:#fff4dc; }
+      .tag.red { color:var(--danger); background:#fae8e8; }
+      table { width:100%; border-collapse:collapse; font-size:14px; }
+      th,td { border-bottom:1px solid var(--line); padding:10px; text-align:left; vertical-align:top; }
+      th { color:var(--muted); font-weight:600; }
+      .hidden { display:none !important; }
+      .stack { display:grid; gap:12px; }
+      .toolbar { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+      @media (max-width:900px){ header,.row,.toolbar{align-items:flex-start; flex-direction:column;} .grid,.cards,form{grid-template-columns:1fr;} }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>管理员后台</h1>
+        <p>后端独立管理页 · 用户、API 开关、模型路由、审计日志</p>
+      </div>
+      <div class="row">
+        <span id="status" class="tag gold">未登录</span>
+        <a style="color:#fff" href="/">后端首页</a>
+        <a style="color:#fff" href="http://127.0.0.1:5174/">前端工作台</a>
+      </div>
+    </header>
+    <main>
+      <section id="loginPanel">
+        <h2>登录</h2>
+        <form id="loginForm">
+          <label>账号<input name="phone" value="admin" required /></label>
+          <label>密码<input name="password" value="admin123" type="password" required /></label>
+          <button class="primary wide" type="submit">登录管理员后台</button>
+        </form>
+      </section>
+
+      <div id="adminPanel" class="hidden">
+        <div class="cards">
+          <div class="card"><p class="small">项目</p><h2 id="projectCount">0</h2></div>
+          <div class="card"><p class="small">用户</p><h2 id="userCount">0</h2></div>
+          <div class="card"><p class="small">模型路由</p><h2 id="routeCount">0</h2></div>
+          <div class="card"><p class="small">审计日志</p><h2 id="auditCount">0</h2></div>
+        </div>
+
+        <div class="grid">
+          <section>
+            <div class="toolbar"><h2>用户管理</h2><button class="ghost" id="refreshBtn" type="button">刷新</button></div>
+            <form id="userForm">
+              <label>姓名<input name="name" required placeholder="运营同学" /></label>
+              <label>账号/手机号<input name="phone" required placeholder="operator01" /></label>
+              <label>初始密码<input name="password" required value="123456" /></label>
+              <label>角色<select name="role"><option>运营人员</option><option>项目负责人</option><option>审核人员</option><option>超级管理员</option></select></label>
+              <button class="primary wide" type="submit">创建账号</button>
+            </form>
+            <div style="overflow:auto; margin-top:14px"><table><thead><tr><th>姓名</th><th>账号</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody id="usersBody"></tbody></table></div>
+          </section>
+
+          <section>
+            <h2>API 与模型开关</h2>
+            <form id="settingsForm">
+              <label>API 模式<select name="apiMode"><option value="mock">Mock 调试</option><option value="real">真实 AI</option></select></label>
+              <label>当前供应商<select name="activeProvider"><option value="mock">内置 Mock</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option></select></label>
+              <label>OpenAI Base URL<input name="openaiBaseUrl" /></label>
+              <label>DeepSeek Base URL<input name="deepseekBaseUrl" /></label>
+              <div class="wide stack">
+                <p class="small">API Key 不在网页保存。请在启动后端前通过环境变量配置：OpenAI 用 <code>OPENAI_API_KEY</code>，DeepSeek 用 <code>DEEPSEEK_API_KEY</code>，豆包用 <code>DOUBAO_API_KEY</code>。</p>
+                <div id="keyStatus"></div>
+              </div>
+              <label><input name="markdownImport" type="checkbox" /> 允许 Markdown 导入</label>
+              <label><input name="realAiGateway" type="checkbox" /> 启用真实 AI 网关</label>
+              <label><input name="auditLog" type="checkbox" /> 启用审计日志</label>
+              <label><input name="requireHumanReview" type="checkbox" /> 内容必须人工审核</label>
+              <button class="primary wide" type="submit">保存开关</button>
+            </form>
+          </section>
+        </div>
+
+        <div class="grid" style="margin-top:16px">
+          <section>
+            <h2>模型路由</h2>
+            <div style="overflow:auto"><table><thead><tr><th>任务</th><th>模型</th><th>供应商</th><th>策略</th><th>成本</th></tr></thead><tbody id="routesBody"></tbody></table></div>
+          </section>
+          <section>
+            <h2>审计日志</h2>
+            <div style="overflow:auto; max-height:420px"><table><thead><tr><th>时间</th><th>动作</th><th>资源</th><th>用户</th></tr></thead><tbody id="auditsBody"></tbody></table></div>
+          </section>
+        </div>
+      </div>
+    </main>
+    <script>
+      var token = localStorage.getItem("opsAdminToken") || "";
+      var state = {};
+      function el(id){ return document.getElementById(id); }
+      function esc(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]; }); }
+      async function api(path, options){
+        options = options || {};
+        var res = await fetch(path, { method: options.method || "GET", headers: Object.assign({ "Content-Type":"application/json" }, token ? { Authorization:"Bearer " + token } : {}), body: options.body ? JSON.stringify(options.body) : undefined });
+        var data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        return data;
+      }
+      async function load(){
+        var data = await api("/api/bootstrap");
+        state = data;
+        el("loginPanel").classList.add("hidden");
+        el("adminPanel").classList.remove("hidden");
+        el("status").textContent = "已登录：" + data.user.name;
+        el("status").className = "tag green";
+        render();
+      }
+      function render(){
+        el("projectCount").textContent = (state.projects || []).length;
+        el("userCount").textContent = (state.users || []).length;
+        el("routeCount").textContent = (state.modelRoutes || []).length;
+        el("auditCount").textContent = (state.auditLogs || []).length;
+        el("usersBody").innerHTML = (state.users || []).map(function(u){
+          return "<tr><td>"+esc(u.name)+"</td><td>"+esc(u.phone)+"</td><td>"+esc(u.role)+"</td><td><span class='tag "+(u.status==="启用"?"green":"red")+"'>"+esc(u.status)+"</span></td><td><button class='ghost' onclick='toggleUser(\\\""+u.id+"\\\",\\\""+(u.status==="启用"?"停用":"启用")+"\\\")'>"+(u.status==="启用"?"停用":"启用")+"</button></td></tr>";
+        }).join("");
+        el("routesBody").innerHTML = (state.modelRoutes || []).map(function(r){
+          return "<tr><td>"+esc(r.taskType)+"</td><td>"+esc(r.modelName)+"</td><td>"+esc(r.provider || (state.settings && state.settings.activeProvider) || "mock")+"</td><td>"+esc(r.policy)+"</td><td>¥"+Number(r.unitCost || 0).toFixed(3)+"</td></tr>";
+        }).join("");
+        el("auditsBody").innerHTML = (state.auditLogs || []).map(function(a){
+          return "<tr><td>"+esc(a.createdAt)+"</td><td>"+esc(a.action)+"</td><td>"+esc(a.resourceType)+"</td><td>"+esc(a.userId)+"</td></tr>";
+        }).join("");
+        var s = state.settings || {};
+        var p = s.providers || {};
+        var f = s.featureFlags || {};
+        var form = el("settingsForm");
+        form.apiMode.value = s.apiMode || "mock";
+        form.activeProvider.value = s.activeProvider || "mock";
+        form.openaiBaseUrl.value = (p.openai && p.openai.baseUrl) || "";
+        form.deepseekBaseUrl.value = (p.deepseek && p.deepseek.baseUrl) || "";
+        el("keyStatus").innerHTML = ["mock","openai","deepseek","doubao"].map(function(key){
+          var provider = p[key] || {};
+          var ok = !!provider.keyConfigured;
+          return "<p class='small'><span class='tag "+(ok ? "green" : "red")+"'>"+(ok ? "已配置" : "未配置")+"</span> "+esc(provider.label || key)+" · "+esc(provider.keyEnv || "无需 API Key")+" · "+esc(provider.maskedKey || "")+"</p>";
+        }).join("");
+        form.markdownImport.checked = f.markdownImport !== false;
+        form.realAiGateway.checked = !!f.realAiGateway;
+        form.auditLog.checked = f.auditLog !== false;
+        form.requireHumanReview.checked = f.requireHumanReview !== false;
+      }
+      el("loginForm").addEventListener("submit", async function(e){
+        e.preventDefault();
+        var form = e.currentTarget;
+        try {
+          var data = await api("/api/auth/login", { method:"POST", body:{ phone:form.phone.value, password:form.password.value } });
+          token = data.token;
+          localStorage.setItem("opsAdminToken", token);
+          await load();
+        } catch (err) { alert("登录失败：" + err.message); }
+      });
+      el("refreshBtn").addEventListener("click", load);
+      el("userForm").addEventListener("submit", async function(e){
+        e.preventDefault();
+        var form = e.currentTarget;
+        try {
+          await api("/api/users", { method:"POST", body:{ name:form.name.value, phone:form.phone.value, password:form.password.value, role:form.role.value } });
+          form.reset();
+          await load();
+        } catch (err) { alert("创建失败：" + err.message); }
+      });
+      el("settingsForm").addEventListener("submit", async function(e){
+        e.preventDefault();
+        var form = e.currentTarget;
+        try {
+          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, requireHumanReview:form.requireHumanReview.checked, userManagement:true } } });
+          await load();
+          alert("已保存");
+        } catch (err) { alert("保存失败：" + err.message); }
+      });
+      async function toggleUser(id, status){
+        try { await api("/api/users/" + id, { method:"PATCH", body:{ status:status } }); await load(); }
+        catch (err) { alert("更新失败：" + err.message); }
+      }
+      window.toggleUser = toggleUser;
+      if (token) load().catch(function(){ localStorage.removeItem("opsAdminToken"); token = ""; });
+    </script>
+  </body>
+</html>`;
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...headers });
+  res.end(html);
+}
+
+function required(value, name) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    throw new Error(`Missing required field: ${name}`);
+  }
+  return String(value).trim();
+}
+
+server.listen(config.port, () => {
+  console.log(`API server listening on http://127.0.0.1:${config.port}`);
+  console.log("Default login: phone=admin password=admin123");
+});

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>多项目 AI 运营中台</title>
+    <link rel="stylesheet" href="src/styles.css" />
+  </head>
+  <body>
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AI</div>
+        <div>
+          <strong>运营中台</strong>
+          <span>Multi Project Ops</span>
+        </div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-footer">
+        <span>项目隔离</span>
+        <strong>能力共用</strong>
+      </div>
+    </aside>
+
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">多项目 / 多账号 / 多平台 / 多角色</p>
+          <h1 id="viewTitle">工作台</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="api-status" id="apiStatus">离线模式</span>
+          <button class="secondary" id="connectApiBtn" type="button">连接后端</button>
+          <button class="ghost hidden" id="logoutApiBtn" type="button">退出</button>
+          <select id="projectSelect" aria-label="选择项目"></select>
+          <button class="primary" id="createProjectBtn" type="button">新建项目</button>
+        </div>
+      </header>
+
+      <section class="project-strip" id="projectStrip"></section>
+
+      <section class="view active" id="dashboardView"></section>
+      <section class="view" id="projectsView"></section>
+      <section class="view" id="knowledgeView"></section>
+      <section class="view" id="topicsView"></section>
+      <section class="view" id="generatorView"></section>
+      <section class="view" id="workflowView"></section>
+      <section class="view" id="reviewView"></section>
+      <section class="view" id="calendarView"></section>
+      <section class="view" id="metricsView"></section>
+      <section class="view" id="leadsView"></section>
+      <section class="view" id="assetsView"></section>
+      <section class="view" id="templatesView"></section>
+      <section class="view" id="permissionsView"></section>
+      <section class="view" id="modelsView"></section>
+      <section class="view" id="costsView"></section>
+      <section class="view" id="notificationsView"></section>
+      <section class="view" id="agentsView"></section>
+    </main>
+
+    <dialog id="projectDialog">
+      <form class="modal" id="projectForm">
+        <div class="modal-head">
+          <h2>新建项目空间</h2>
+          <button class="icon-btn" value="cancel" type="button" id="closeProjectBtn" aria-label="关闭">×</button>
+        </div>
+        <label>
+          项目名称
+          <input name="name" required placeholder="例如：AI 面试陪练项目" />
+        </label>
+        <label>
+          项目类型
+          <select name="type">
+            <option>教育</option>
+            <option>本地生活</option>
+            <option>服务平台</option>
+            <option>企业服务</option>
+            <option>个人 IP</option>
+          </select>
+        </label>
+        <label>
+          目标客户
+          <input name="targetUsers" required placeholder="例如：考公、考研复试、校招面试用户" />
+        </label>
+        <fieldset class="field-group">
+          <legend>长期经营目标</legend>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="增加关注" checked /> 增加关注</label>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="咨询" checked /> 咨询</label>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="留资" checked /> 留资</label>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="预约" /> 预约</label>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="成交/订单" checked /> 成交/订单</label>
+          <label class="checkline"><input type="checkbox" name="businessGoals" value="入驻/合作" /> 入驻/合作</label>
+        </fieldset>
+        <label>
+          当前阶段重点
+          <select name="stageFocus">
+            <option>增加关注</option>
+            <option selected>咨询</option>
+            <option>留资</option>
+            <option>预约</option>
+            <option>成交/订单</option>
+            <option>入驻/合作</option>
+          </select>
+        </label>
+        <label>
+          品牌语气
+          <input name="brandTone" value="专业、亲切、真实、克制" />
+        </label>
+        <label>
+          禁止表达
+          <textarea name="forbiddenWords" rows="3">包过、保证成交、最低价、官方指定、必然成功</textarea>
+        </label>
+        <button class="primary full" value="default" type="submit">创建项目</button>
+      </form>
+    </dialog>
+
+    <dialog id="loginDialog">
+      <form class="modal" id="loginForm">
+        <div class="modal-head">
+          <h2>连接后端服务</h2>
+          <button class="icon-btn" value="cancel" type="button" id="closeLoginBtn" aria-label="关闭">×</button>
+        </div>
+        <label>
+          账号
+          <input name="phone" required value="admin" />
+        </label>
+        <label>
+          密码
+          <input name="password" required type="password" value="admin123" />
+        </label>
+        <p class="small">连接后会从后端数据库读取项目、内容、工作流、成本和审计日志。</p>
+        <button class="primary full" type="submit">登录并同步数据</button>
+      </form>
+    </dialog>
+
+    <script src="src/api.js"></script>
+    <script src="src/app.js"></script>
+  </body>
+</html>
