@@ -7,56 +7,61 @@
     <link rel="stylesheet" href="src/styles.css" />
   </head>
   <body>
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">AI</div>
-        <div>
-          <strong>运营中台</strong>
-          <span>Multi Project Ops</span>
+    <div id="loginScreen" class="login-screen">
+      <form class="login-card" id="loginForm">
+        <div class="brand">
+          <div class="brand-mark">AI</div>
+          <div>
+            <strong>运营中台</strong>
+            <span>Multi Project Ops</span>
+          </div>
         </div>
-      </div>
-      <nav class="nav" id="nav"></nav>
-      <div class="sidebar-footer">
-        <span>项目隔离</span>
-        <strong>能力共用</strong>
-      </div>
-    </aside>
+        <p id="loginError" class="login-error hidden"></p>
+        <label>
+          账号
+          <input name="phone" required autocomplete="username" />
+        </label>
+        <label>
+          密码
+          <input name="password" required type="password" autocomplete="current-password" />
+        </label>
+        <button class="primary full" type="submit">登录</button>
+        <p class="small muted">未登录不显示任何业务数据；登录后直接进入审核队列。</p>
+      </form>
+    </div>
 
-    <main class="shell">
-      <header class="topbar">
-        <div>
-          <p class="eyebrow">多项目 / 多账号 / 多平台 / 多角色</p>
-          <h1 id="viewTitle">工作台</h1>
+    <div id="appShell" class="hidden">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">AI</div>
+          <div>
+            <strong>运营中台</strong>
+            <span>Multi Project Ops</span>
+          </div>
         </div>
-        <div class="topbar-actions">
-          <span class="api-status" id="apiStatus">离线模式</span>
-          <button class="secondary" id="connectApiBtn" type="button">连接后端</button>
-          <button class="ghost hidden" id="logoutApiBtn" type="button">退出</button>
-          <select id="projectSelect" aria-label="选择项目"></select>
-          <button class="primary" id="createProjectBtn" type="button">新建项目</button>
+        <nav class="nav" id="nav"></nav>
+        <div class="sidebar-footer">
+          <span id="sidebarUser">未登录</span>
+          <button class="ghost small" id="logoutBtn" type="button">退出登录</button>
         </div>
-      </header>
+      </aside>
 
-      <section class="project-strip" id="projectStrip"></section>
+      <main class="shell">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">多项目 / 多账号 / 多平台 / 多角色</p>
+            <h1 id="viewTitle">审核队列</h1>
+          </div>
+          <div class="topbar-actions">
+            <span class="api-status" id="apiStatus"></span>
+            <select id="projectSelect" aria-label="选择项目"></select>
+            <button class="primary" id="createProjectBtn" type="button">新建项目</button>
+          </div>
+        </header>
 
-      <section class="view active" id="dashboardView"></section>
-      <section class="view" id="projectsView"></section>
-      <section class="view" id="knowledgeView"></section>
-      <section class="view" id="topicsView"></section>
-      <section class="view" id="generatorView"></section>
-      <section class="view" id="workflowView"></section>
-      <section class="view" id="reviewView"></section>
-      <section class="view" id="calendarView"></section>
-      <section class="view" id="metricsView"></section>
-      <section class="view" id="leadsView"></section>
-      <section class="view" id="assetsView"></section>
-      <section class="view" id="templatesView"></section>
-      <section class="view" id="permissionsView"></section>
-      <section class="view" id="modelsView"></section>
-      <section class="view" id="costsView"></section>
-      <section class="view" id="notificationsView"></section>
-      <section class="view" id="agentsView"></section>
-    </main>
+        <section id="viewRoot"></section>
+      </main>
+    </div>
 
     <dialog id="projectDialog">
       <form class="modal" id="projectForm">
@@ -114,26 +119,20 @@
       </form>
     </dialog>
 
-    <dialog id="loginDialog">
-      <form class="modal" id="loginForm">
+    <dialog id="reviseDialog">
+      <form class="modal" id="reviseForm">
         <div class="modal-head">
-          <h2>连接后端服务</h2>
-          <button class="icon-btn" value="cancel" type="button" id="closeLoginBtn" aria-label="关闭">×</button>
+          <h2>打回并填写修改意见</h2>
+          <button class="icon-btn" value="cancel" type="button" id="closeReviseBtn" aria-label="关闭">×</button>
         </div>
         <label>
-          账号
-          <input name="phone" required value="admin" />
+          修改意见（必填，AI 将据此重新生成）
+          <input name="note" required placeholder="例如：语气再软一点，去掉绝对化表达" />
         </label>
-        <label>
-          密码
-          <input name="password" required type="password" value="admin123" />
-        </label>
-        <p class="small">连接后会从后端数据库读取项目、内容、工作流、成本和审计日志。</p>
-        <button class="primary full" type="submit">登录并同步数据</button>
+        <button class="primary full" type="submit">提交并重新生成</button>
       </form>
     </dialog>
 
-    <script src="src/api.js"></script>
-    <script src="src/app.js"></script>
+    <script type="module" src="src/main.js"></script>
   </body>
 </html>

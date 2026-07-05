@@ -4,6 +4,6 @@
     "server": "node server/index.js",
     "migrate": "node server/migrate.js",
     "api:smoke": "node server/smoke-test.js",
-    "check": "node --check src/app.js && node --check server/index.js"
+    "check": "for f in src/*.js src/views/*.js server/*.js; do node --check \"$f\" || exit 1; done"
   }
 }

@@ -1,0 +1,254 @@
+import { esc, $all } from "../render.js";
+import { api, currentProject, session, state } from "../store.js";
+
+const TABS = [
+  ["overview", "概览"],
+  ["knowledge", "知识库"],
+  ["topics", "选题"],
+  ["leads", "客户线索"],
+  ["assets", "素材库"]
+];
+
+let activeTab = "overview";
+
+export function renderProjectSpace(root) {
+  const project = currentProject();
+  if (!project) {
+    root.innerHTML = `<div class="empty-state">还没有可访问的项目，请先新建项目。</div>`;
+    return;
+  }
+
+  root.innerHTML = `
+    <div class="tabs" id="projectTabs">
+      ${TABS.map(([id, label]) => `<button type="button" class="tab ${id === activeTab ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
+    </div>
+    <div id="projectTabRoot"></div>
+  `;
+
+  $all("[data-tab]", root).forEach((btn) => btn.addEventListener("click", () => {
+    activeTab = btn.dataset.tab;
+    renderProjectSpace(root);
+  }));
+
+  const tabRoot = root.querySelector("#projectTabRoot");
+  if (activeTab === "overview") renderOverview(tabRoot, project);
+  else if (activeTab === "knowledge") renderKnowledge(tabRoot, project);
+  else if (activeTab === "topics") renderTopics(tabRoot, project);
+  else if (activeTab === "leads") renderLeads(tabRoot, project);
+  else if (activeTab === "assets") renderAssets(tabRoot, project);
+}
+
+function byProject(items, project) {
+  return items.filter((item) => item.projectId === project.id);
+}
+
+function renderOverview(root, project) {
+  const knowledge = byProject(state.knowledgeBase, project);
+  const topics = byProject(state.topics, project).filter((item) => item.status !== "已删除" && item.status !== "已拒绝");
+  const contents = byProject(state.contentItems, project);
+  const workflows = byProject(state.workflows, project);
+  const cost = byProject(state.aiCostLogs, project).reduce((sum, item) => sum + Number(item.cost || 0), 0);
+
+  root.innerHTML = `
+    <section class="card stack">
+      <div class="row">
+        <div>
+          <h2>${esc(project.name)}</h2>
+          <p class="muted">${esc(project.description || "暂无项目介绍")}</p>
+        </div>
+        <span class="tag ${project.status === "运营中" ? "green" : "gold"}">${esc(project.status)}</span>
+      </div>
+      <div class="three-col">
+        <div class="metric"><span>知识条目</span><strong>${knowledge.length}</strong></div>
+        <div class="metric"><span>选题数量</span><strong>${topics.length}</strong></div>
+        <div class="metric"><span>内容总数</span><strong>${contents.length}</strong></div>
+        <div class="metric"><span>工作流</span><strong>${workflows.length}</strong></div>
+        <div class="metric"><span>AI 成本</span><strong>¥${cost.toFixed(2)}</strong></div>
+        <div class="metric"><span>阶段重点</span><strong>${esc(project.stageFocus || project.businessGoal || "咨询")}</strong></div>
+      </div>
+      <div class="panel">
+        <h3>禁止表达</h3>
+        <p class="muted">${esc(project.forbiddenWords || "未设置")}</p>
+      </div>
+    </section>
+  `;
+}
+
+function renderKnowledge(root, project) {
+  const items = byProject(state.knowledgeBase, project);
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <h2>新增知识条目</h2>
+        <form class="form-grid" id="knowledgeForm">
+          <label>分类<select name="category">${["项目介绍", "产品服务", "价格体系", "用户画像", "服务流程", "常见问题", "风险规则", "案例资料", "内容禁区"].map((item) => `<option>${item}</option>`).join("")}</select></label>
+          <label>标题<input name="title" required placeholder="例如：服务流程" /></label>
+          <label class="wide">内容<textarea name="content" required placeholder="项目资料、价格、规则或禁区"></textarea></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>保存知识库</button>
+        </form>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>知识库</h2><span class="tag blue">${items.length} 条</span></div>
+        <div class="list">
+          ${items.length ? items.map((item) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag">${esc(item.category)}</span></div>
+              <p class="muted">${esc(item.content)}</p>
+            </article>
+          `).join("") : `<div class="empty">暂无知识条目。</div>`}
+        </div>
+      </section>
+    </div>
+  `;
+
+  root.querySelector("#knowledgeForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post(`/api/projects/${project.id}/knowledge`, data);
+      state.knowledgeBase.unshift(response.item);
+      form.reset();
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+}
+
+function renderTopics(root, project) {
+  const items = byProject(state.topics, project).filter((item) => item.status !== "已删除");
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <div class="row"><h2>新增选题</h2><button class="secondary" type="button" id="aiTopicsBtn" ${session.connected ? "" : "disabled"}>AI 生成 3 个选题</button></div>
+        <form class="form-grid" id="topicForm">
+          <label class="wide">选题标题<input name="title" required /></label>
+          <label>目标用户<input name="targetUser" required /></label>
+          <label class="wide">用户痛点<input name="painPoint" required /></label>
+          <label class="wide">开头钩子<input name="hook" required /></label>
+          <label class="wide">转化引导<input name="cta" required /></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>加入选题库（进入审核队列）</button>
+        </form>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>选题库</h2><span class="tag blue">${items.length} 条</span></div>
+        <div class="list">
+          ${items.length ? items.map((item) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag ${item.status === "使用中" ? "green" : "gold"}">${esc(item.status)}</span></div>
+              <p class="muted">${esc(item.hook)}</p>
+              <p class="small">痛点：${esc(item.painPoint)}</p>
+            </article>
+          `).join("") : `<div class="empty">暂无选题，新建选题会自动进入审核队列。</div>`}
+        </div>
+      </section>
+    </div>
+  `;
+
+  root.querySelector("#topicForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post(`/api/projects/${project.id}/topics`, data);
+      state.topics.unshift(response.item);
+      form.reset();
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+
+  root.querySelector("#aiTopicsBtn")?.addEventListener("click", async () => {
+    try {
+      const response = await api.post("/api/ai/topics", { projectId: project.id, count: 3 });
+      response.topics.forEach((item) => state.topics.unshift(item));
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`生成失败：${error.message}`);
+    }
+  });
+}
+
+function renderLeads(root, project) {
+  const items = byProject(state.leads, project);
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <h2>新增客户线索</h2>
+        <form class="form-grid" id="leadForm">
+          <label>来源平台<input name="sourcePlatform" placeholder="小红书 / 抖音…" /></label>
+          <label class="wide">客户需求<input name="demand" required /></label>
+          <label>联系方式<input name="contact" /></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>保存线索</button>
+        </form>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>线索列表</h2><span class="tag blue">${items.length} 条</span></div>
+        <div class="list">
+          ${items.length ? items.map((item) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(item.demand)}</h3><span class="tag gold">${esc(item.status)}</span></div>
+              <p class="small">${esc(item.sourcePlatform)} · ${esc(item.contact || "未填写联系方式")}</p>
+            </article>
+          `).join("") : `<div class="empty">暂无线索。</div>`}
+        </div>
+      </section>
+    </div>
+  `;
+
+  root.querySelector("#leadForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post(`/api/projects/${project.id}/leads`, data);
+      state.leads.unshift(response.item);
+      form.reset();
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+}
+
+function renderAssets(root, project) {
+  const items = byProject(state.assets, project);
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <h2>新增素材</h2>
+        <form class="form-grid" id="assetForm">
+          <label class="wide">素材名称<input name="title" required /></label>
+          <label>使用权限<select name="usageRight"><option>公开可用</option><option>内部使用</option><option>需客户授权</option></select></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>保存素材记录</button>
+        </form>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>素材库</h2><span class="tag blue">${items.length} 条</span></div>
+        <div class="list">
+          ${items.length ? items.map((item) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag">${esc(item.usageRight)}</span></div>
+            </article>
+          `).join("") : `<div class="empty">暂无素材。</div>`}
+        </div>
+      </section>
+    </div>
+  `;
+
+  root.querySelector("#assetForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post(`/api/projects/${project.id}/assets`, data);
+      state.assets.unshift(response.item);
+      form.reset();
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+}

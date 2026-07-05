@@ -1,0 +1,97 @@
+import { esc, formatDateTime } from "../render.js";
+import { api, currentProject, pollJob, state } from "../store.js";
+
+export function renderMetrics(root) {
+  const project = currentProject();
+  if (!project) {
+    root.innerHTML = `<div class="empty-state">请先选择一个项目。</div>`;
+    return;
+  }
+  const snapshots = state.metricSnapshots.filter((item) => item.projectId === project.id);
+  const reports = state.retroReports.filter((item) => item.projectId === project.id);
+
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <h2>手动录入数据</h2>
+        <form class="form-grid" id="metricForm">
+          <label>平台<select name="platform"><option>小红书</option><option>抖音</option><option>视频号</option><option>公众号</option></select></label>
+          <label>日期<input name="date" type="date" value="${new Date().toISOString().slice(0, 10)}" /></label>
+          <label>曝光<input name="views" type="number" min="0" value="0" /></label>
+          <label>点赞<input name="likes" type="number" min="0" value="0" /></label>
+          <label>评论<input name="comments" type="number" min="0" value="0" /></label>
+          <label>线索<input name="leads" type="number" min="0" value="0" /></label>
+          <button class="primary wide" type="submit">保存数据</button>
+        </form>
+        <button class="secondary wide" type="button" id="runRetroBtn" style="margin-top:12px">运行数据复盘（近 14 天）</button>
+        <div id="retroProgress"></div>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>近期数据快照</h2><span class="tag blue">${snapshots.length} 条</span></div>
+        <table class="table">
+          <thead><tr><th>平台</th><th>日期</th><th>曝光</th><th>点赞</th><th>评论</th><th>线索</th></tr></thead>
+          <tbody>
+            ${snapshots.length ? snapshots.slice(0, 20).map((item) => `
+              <tr><td>${esc(item.platform)}</td><td>${esc(item.date)}</td><td>${item.metrics.views}</td><td>${item.metrics.likes}</td><td>${item.metrics.comments}</td><td>${item.metrics.leads}</td></tr>
+            `).join("") : `<tr><td colspan="6" class="empty">还没有数据。</td></tr>`}
+          </tbody>
+        </table>
+      </section>
+    </div>
+    <section class="table-card" style="margin-top:14px">
+      <h2>复盘报告</h2>
+      <div class="list">
+        ${reports.length ? reports.map((item) => `
+          <article class="list-item">
+            <div class="item-top"><h3>复盘报告</h3><span class="tag ${item.status === "已确认" ? "green" : item.status === "已拒绝" ? "red" : "gold"}">${esc(item.status)}</span></div>
+            <p class="muted">${esc(item.summary)}</p>
+            <p class="small">建议选题：${esc((item.nextTopics || []).join("、") || "无")}</p>
+            <p class="small">${esc(formatDateTime(item.createdAt))}</p>
+          </article>
+        `).join("") : `<div class="empty">还没有复盘报告，运行一次数据复盘即可生成，报告会进入审核队列。</div>`}
+      </div>
+    </section>
+  `;
+
+  root.querySelector("#metricForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post(`/api/projects/${project.id}/metrics`, data);
+      state.metricSnapshots.unshift(response.item);
+      form.reset();
+      renderMetrics(root);
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+
+  root.querySelector("#runRetroBtn").addEventListener("click", () => runRetro(project, root));
+}
+
+async function runRetro(project, root) {
+  const progressEl = root.querySelector("#retroProgress");
+  try {
+    const created = await api.post(`/api/projects/${project.id}/workflows`, {
+      name: `数据复盘 ${new Date().toLocaleDateString("zh-CN")}`,
+      type: "数据复盘"
+    });
+    state.workflows.unshift(created.item);
+    const run = await api.post(`/api/workflows/${created.item.id}/run`, {});
+    progressEl.innerHTML = `<p class="muted">复盘任务已排队…</p>`;
+    const job = await pollJob(run.jobId, {
+      onProgress: () => { progressEl.innerHTML = `<p class="muted">正在分析数据…</p>`; }
+    });
+    if (job.status === "成功") {
+      progressEl.innerHTML = `<p class="tag green">复盘完成，报告已进入审核队列。</p>`;
+      const bootstrap = await api.get("/api/bootstrap");
+      state.retroReports = bootstrap.retroReports || [];
+      renderMetrics(root);
+    } else {
+      progressEl.innerHTML = `<p class="tag red">复盘失败：${job.error || "未知错误"}</p>`;
+    }
+  } catch (error) {
+    progressEl.innerHTML = `<p class="tag red">运行失败：${error.message}</p>`;
+  }
+}

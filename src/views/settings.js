@@ -1,0 +1,112 @@
+import { esc, formatDateTime } from "../render.js";
+import { api, isSuperAdmin, state } from "../store.js";
+
+export function renderSettings(root) {
+  if (!isSuperAdmin()) {
+    root.innerHTML = `
+      <section class="card stack">
+        <h2>系统设置</h2>
+        <p class="muted">只有超级管理员可以查看和修改系统设置、用户和模型路由。</p>
+      </section>
+    `;
+    return;
+  }
+
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <div class="toolbar"><h2>用户管理</h2></div>
+        <form class="form-grid" id="userForm">
+          <label>姓名<input name="name" required /></label>
+          <label>账号<input name="phone" required /></label>
+          <label>初始密码<input name="password" required value="123456" /></label>
+          <label>角色<select name="role"><option>运营人员</option><option>审核人员</option><option>超级管理员</option></select></label>
+          <button class="primary wide" type="submit">创建账号</button>
+        </form>
+        <div class="list" style="margin-top:12px" id="usersList"></div>
+      </section>
+      <section class="card stack">
+        <h2>API 与模型开关</h2>
+        <form class="form-grid" id="settingsForm">
+          <label>API 模式<select name="apiMode"><option value="mock">Mock 调试</option><option value="real">真实 AI</option></select></label>
+          <label>当前供应商<select name="activeProvider"><option value="mock">内置 Mock</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option></select></label>
+          <button class="primary wide" type="submit">保存开关</button>
+        </form>
+      </section>
+    </div>
+    <div class="two-col" style="margin-top:14px">
+      <section class="table-card">
+        <h2>模型路由</h2>
+        <table class="table">
+          <thead><tr><th>任务</th><th>模型</th><th>供应商</th><th>成本</th></tr></thead>
+          <tbody>${state.modelRoutes.map((item) => `<tr><td>${esc(item.taskType)}</td><td>${esc(item.modelName)}</td><td>${esc(item.provider)}</td><td>¥${Number(item.unitCost || 0).toFixed(3)}</td></tr>`).join("")}</tbody>
+        </table>
+      </section>
+      <section class="table-card">
+        <h2>审计日志（最近 50 条）</h2>
+        <table class="table">
+          <thead><tr><th>时间</th><th>动作</th><th>资源</th></tr></thead>
+          <tbody>${state.auditLogs.slice(0, 50).map((item) => `<tr><td>${esc(formatDateTime(item.createdAt))}</td><td>${esc(item.action)}</td><td>${esc(item.resourceType)}</td></tr>`).join("")}</tbody>
+        </table>
+      </section>
+    </div>
+  `;
+
+  renderUsersList(root);
+
+  const settingsForm = root.querySelector("#settingsForm");
+  settingsForm.apiMode.value = state.settings.apiMode || "mock";
+  settingsForm.activeProvider.value = state.settings.activeProvider || "mock";
+  settingsForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    try {
+      const response = await api.patch("/api/admin/settings", data);
+      state.settings = response.settings;
+      alert("已保存");
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+
+  root.querySelector("#userForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const response = await api.post("/api/users", data);
+      state.users.unshift(response.user);
+      form.reset();
+      renderUsersList(root);
+    } catch (error) {
+      alert(`创建失败：${error.message}`);
+    }
+  });
+}
+
+function renderUsersList(root) {
+  const list = root.querySelector("#usersList");
+  list.innerHTML = state.users.map((item) => `
+    <article class="list-item">
+      <div class="item-top">
+        <h3>${esc(item.name)} <span class="small muted">${esc(item.phone)}</span></h3>
+        <span class="tag ${item.status === "启用" ? "green" : "red"}">${esc(item.status)}</span>
+      </div>
+      <div class="row">
+        <p class="small">角色：${esc(item.role)}</p>
+        <button class="ghost small" type="button" data-toggle="${esc(item.id)}" data-status="${item.status === "启用" ? "停用" : "启用"}">${item.status === "启用" ? "停用" : "启用"}</button>
+      </div>
+    </article>
+  `).join("");
+
+  list.querySelectorAll("[data-toggle]").forEach((btn) => btn.addEventListener("click", async () => {
+    try {
+      const response = await api.patch(`/api/users/${btn.dataset.toggle}`, { status: btn.dataset.status });
+      const index = state.users.findIndex((item) => item.id === response.user.id);
+      if (index >= 0) state.users[index] = response.user;
+      renderUsersList(root);
+    } catch (error) {
+      alert(`更新失败：${error.message}`);
+    }
+  }));
+}

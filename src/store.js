@@ -1,0 +1,173 @@
+const API_BASE = "http://127.0.0.1:8787";
+const TOKEN_KEY = "opsPlatform:token";
+const UI_KEY = "opsPlatform:ui";
+
+export const state = {
+  user: null,
+  projects: [],
+  projectMembers: [],
+  users: [],
+  knowledgeBase: [],
+  topics: [],
+  contentItems: [],
+  assets: [],
+  workflows: [],
+  workflowRuns: [],
+  aiCostLogs: [],
+  leads: [],
+  metricSnapshots: [],
+  publishRecords: [],
+  retroReports: [],
+  auditLogs: [],
+  modelRoutes: [],
+  templates: [],
+  settings: {}
+};
+
+export const session = {
+  connected: false,
+  offline: false,
+  error: ""
+};
+
+function loadUiPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(UI_KEY));
+    return { view: "review", projectId: null, ...(saved || {}) };
+  } catch {
+    return { view: "review", projectId: null };
+  }
+}
+
+export const ui = loadUiPrefs();
+
+export function saveUiPrefs() {
+  localStorage.setItem(UI_KEY, JSON.stringify(ui));
+}
+
+function token() {
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+function setToken(value) {
+  if (value) localStorage.setItem(TOKEN_KEY, value);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function hasToken() {
+  return Boolean(token());
+}
+
+async function request(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token() ? { Authorization: `Bearer ${token()}` } : {}),
+        ...(options.headers || {})
+      }
+    });
+  } catch {
+    session.offline = true;
+    throw new Error("无法连接后端服务，请确认后端已启动");
+  }
+  session.offline = false;
+  const text = await response.text();
+  const payload = text ? JSON.parse(text) : {};
+  if (!response.ok) {
+    if (response.status === 401) {
+      setToken("");
+      session.connected = false;
+    }
+    throw new Error(payload.error || `${response.status} ${response.statusText}`);
+  }
+  return payload;
+}
+
+export async function login(phone, password) {
+  const payload = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ phone, password }) });
+  setToken(payload.token);
+  return payload;
+}
+
+export async function logout() {
+  try {
+    if (token()) await request("/api/auth/logout", { method: "POST" });
+  } finally {
+    setToken("");
+    session.connected = false;
+  }
+}
+
+export async function loadBootstrap() {
+  const payload = await request("/api/bootstrap");
+  Object.assign(state, {
+    user: payload.user,
+    projects: payload.projects || [],
+    projectMembers: payload.projectMembers || [],
+    users: payload.users || [],
+    knowledgeBase: payload.knowledgeBase || [],
+    topics: payload.topics || [],
+    contentItems: payload.contentItems || [],
+    assets: payload.assets || [],
+    workflows: payload.workflows || [],
+    workflowRuns: payload.workflowRuns || [],
+    aiCostLogs: payload.aiCostLogs || [],
+    leads: payload.leads || [],
+    metricSnapshots: payload.metricSnapshots || [],
+    publishRecords: payload.publishRecords || [],
+    retroReports: payload.retroReports || [],
+    auditLogs: payload.auditLogs || [],
+    modelRoutes: payload.modelRoutes || [],
+    templates: payload.templates || [],
+    settings: payload.settings || {}
+  });
+  session.connected = true;
+  session.error = "";
+  if (!ui.projectId || !state.projects.some((item) => item.id === ui.projectId)) {
+    ui.projectId = state.projects[0]?.id || null;
+    saveUiPrefs();
+  }
+  return payload;
+}
+
+export function currentProject() {
+  return state.projects.find((item) => item.id === ui.projectId) || state.projects[0] || null;
+}
+
+export function setCurrentProject(projectId) {
+  ui.projectId = projectId;
+  saveUiPrefs();
+}
+
+export function hasRole(...roles) {
+  return Boolean(state.user) && roles.includes(state.user.role);
+}
+
+export function canReview() {
+  return hasRole("超级管理员", "审核人员");
+}
+
+export function isSuperAdmin() {
+  return hasRole("超级管理员");
+}
+
+export const api = {
+  get: (path) => request(path),
+  post: (path, body) => request(path, { method: "POST", body: JSON.stringify(body || {}) }),
+  patch: (path, body) => request(path, { method: "PATCH", body: JSON.stringify(body || {}) }),
+  delete: (path) => request(path, { method: "DELETE" })
+};
+
+export async function pollJob(jobId, { onProgress, intervalMs = 1500, timeoutMs = 120000 } = {}) {
+  const start = Date.now();
+  for (;;) {
+    const { job } = await api.get(`/api/jobs/${jobId}`);
+    if (onProgress) onProgress(job);
+    if (job.status === "成功" || job.status === "失败") return job;
+    if (Date.now() - start > timeoutMs) throw new Error("任务轮询超时");
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
