@@ -11,6 +11,7 @@ const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
 const scheduler = require("./scheduler");
+const gates = require("./gates");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -18,6 +19,47 @@ const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
 function forbidden(res, cors, user, action, resourceType, projectId, ip) {
   auditLog({ userId: user.id, action: "denied", resourceType, projectId: projectId || "", detail: { attempted: action }, ip: ip || "" });
   sendJson(res, 403, { error: "无权限执行该操作" }, cors);
+}
+
+function makePublishRecord(content) {
+  return {
+    id: id("publish"),
+    projectId: content.projectId,
+    contentId: content.id,
+    platform: content.platform,
+    publishedAt: new Date().toISOString(),
+    method: "manual",
+    externalUrl: ""
+  };
+}
+
+// 若内容已到达“审核通过”且发布环节关闭，则自动置为“已发布”，返回需要写入的发布记录。
+function applyPublishGate(settings, content) {
+  if (gates.shouldAutoPublish(settings, content)) {
+    content.status = "已发布";
+    return makePublishRecord(content);
+  }
+  return null;
+}
+
+// 复盘报告的建议选题转成新选题；新选题按选题环节开关决定初始状态。
+function retroTopicsFromReport(settings, report) {
+  return (report.nextTopics || []).map((suggestion) => ({
+    id: id("topic"),
+    projectId: report.projectId,
+    title: String(suggestion).slice(0, 120),
+    targetUser: "",
+    goal: "咨询",
+    platform: "小红书",
+    painPoint: "",
+    hook: "",
+    cta: "",
+    priority: "中",
+    status: gates.initialTopicStatus(settings),
+    source: "real",
+    fromRetroReportId: report.id,
+    createdAt: new Date().toISOString()
+  }));
 }
 
 function scopedAuditLogs(user, db) {
@@ -171,6 +213,18 @@ async function route(req, res, cors) {
   const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics)\/([^/]+)$/);
   if (projectItemMatch) {
     await routeProjectItem(req, res, cors, user, projectItemMatch[1], projectItemMatch[2], projectItemMatch[3]);
+    return;
+  }
+
+  const projectMembersMatch = pathname.match(/^\/api\/projects\/([^/]+)\/members$/);
+  if (projectMembersMatch) {
+    await routeProjectMembers(req, res, cors, user, projectMembersMatch[1]);
+    return;
+  }
+
+  const projectMemberItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/members\/([^/]+)$/);
+  if (projectMemberItemMatch && req.method === "DELETE") {
+    await routeProjectMemberDelete(req, res, cors, user, projectMemberItemMatch[1], projectMemberItemMatch[2]);
     return;
   }
 
@@ -377,7 +431,8 @@ async function routeAiTopics(req, res, cors, user) {
       goals: project.businessGoals || [project.businessGoal || "咨询"]
     }
   });
-  const topics = normalizeAiTopics(result.output?.topics || [], projectId, result.source).slice(0, Number(body.count || 3));
+  const topicStatus = gates.initialTopicStatus(db.settings);
+  const topics = normalizeAiTopics(result.output?.topics || [], projectId, result.source, topicStatus).slice(0, Number(body.count || 3));
   const savedTopics = transaction((nextDb) => {
     topics.forEach((item) => nextDb.topics.unshift(item));
     return topics;
@@ -386,7 +441,7 @@ async function routeAiTopics(req, res, cors, user) {
   sendJson(res, 200, { topics: savedTopics, ai: result }, cors);
 }
 
-function normalizeAiTopics(topics, projectId, source = "real") {
+function normalizeAiTopics(topics, projectId, source = "real", initialStatus = "备选") {
   return topics.map((item) => ({
     id: id("topic"),
     projectId,
@@ -398,7 +453,7 @@ function normalizeAiTopics(topics, projectId, source = "real") {
     hook: item.hook || "",
     cta: item.cta || item.callToAction || "",
     priority: item.priority || "中",
-    status: item.status || "备选",
+    status: initialStatus,
     source,
     createdAt: new Date().toISOString()
   }));
@@ -421,6 +476,10 @@ async function routeAdminSettings(req, res, cors, user) {
       }
       if (body.featureFlags && typeof body.featureFlags === "object") {
         db.settings.featureFlags = { ...(db.settings.featureFlags || {}), ...body.featureFlags };
+      }
+      if (body.autoMode !== undefined) db.settings.autoMode = body.autoMode === true || body.autoMode === "true";
+      if (body.reviewGates && typeof body.reviewGates === "object") {
+        db.settings.reviewGates = { ...(db.settings.reviewGates || {}), ...body.reviewGates };
       }
       return db.settings;
     });
@@ -485,7 +544,103 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
     return;
   }
 
+  if (req.method === "DELETE") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "project:delete", "project", projectId, req.socket.remoteAddress);
+      return;
+    }
+    const removed = transaction((db) => {
+      const before = db.projects.length;
+      db.projects = db.projects.filter((item) => item.id !== projectId);
+      if (db.projects.length === before) return false;
+      // 级联清理该项目下的全部数据。
+      db.projectMembers = db.projectMembers.filter((item) => item.projectId !== projectId);
+      ["knowledgeBase", "topics", "contentItems", "leads", "assets", "aiCostLogs", "workflows", "workflowRuns", "metricSnapshots", "publishRecords", "retroReports"].forEach((key) => {
+        db[key] = (db[key] || []).filter((item) => item.projectId !== projectId);
+      });
+      return true;
+    });
+    if (!removed) {
+      notFound(res, cors);
+      return;
+    }
+    auditLog({ userId: user.id, action: "delete", resourceType: "project", resourceId: projectId, projectId, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { ok: true }, cors);
+    return;
+  }
+
   notFound(res, cors);
+}
+
+async function routeProjectMembers(req, res, cors, user, projectId) {
+  const db = readDatabase();
+  const project = db.projects.find((item) => item.id === projectId);
+  if (!project) {
+    notFound(res, cors);
+    return;
+  }
+  // 成员管理仅超级管理员或该项目负责人可操作。
+  const isOwner = db.projectMembers.some((pm) => pm.projectId === projectId && pm.userId === user.id && pm.role === "项目负责人");
+  if (!requireRole(user, ROLES.SUPER_ADMIN) && !isOwner) {
+    forbidden(res, cors, user, "project:members", "projectMember", projectId, req.socket.remoteAddress);
+    return;
+  }
+
+  if (req.method === "GET") {
+    const members = db.projectMembers
+      .filter((pm) => pm.projectId === projectId)
+      .map((pm) => {
+        const member = db.users.find((u) => u.id === pm.userId);
+        return { ...pm, name: member?.name || "", phone: member?.phone || "" };
+      });
+    sendJson(res, 200, { members }, cors);
+    return;
+  }
+
+  if (req.method === "POST") {
+    const body = await parseBody(req);
+    const userId = required(body.userId, "userId");
+    const targetUser = db.users.find((u) => u.id === userId);
+    if (!targetUser) {
+      sendJson(res, 400, { error: "用户不存在" }, cors);
+      return;
+    }
+    const member = transaction((nextDb) => {
+      const existing = nextDb.projectMembers.find((pm) => pm.projectId === projectId && pm.userId === userId);
+      if (existing) {
+        if (body.role) existing.role = String(body.role);
+        return existing;
+      }
+      const created = { id: id("pm"), projectId, userId, role: body.role || "运营人员", permissions: [], createdAt: new Date().toISOString() };
+      nextDb.projectMembers.unshift(created);
+      return created;
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: "projectMember", resourceId: member.id, projectId, detail: { userId, role: member.role }, ip: req.socket.remoteAddress });
+    sendJson(res, 201, { member }, cors);
+    return;
+  }
+
+  notFound(res, cors);
+}
+
+async function routeProjectMemberDelete(req, res, cors, user, projectId, targetUserId) {
+  const db = readDatabase();
+  const isOwner = db.projectMembers.some((pm) => pm.projectId === projectId && pm.userId === user.id && pm.role === "项目负责人");
+  if (!requireRole(user, ROLES.SUPER_ADMIN) && !isOwner) {
+    forbidden(res, cors, user, "project:members", "projectMember", projectId, req.socket.remoteAddress);
+    return;
+  }
+  const removed = transaction((nextDb) => {
+    const before = nextDb.projectMembers.length;
+    nextDb.projectMembers = nextDb.projectMembers.filter((pm) => !(pm.projectId === projectId && pm.userId === targetUserId));
+    return nextDb.projectMembers.length < before;
+  });
+  if (!removed) {
+    notFound(res, cors);
+    return;
+  }
+  auditLog({ userId: user.id, action: "delete", resourceType: "projectMember", resourceId: targetUserId, projectId, ip: req.socket.remoteAddress });
+  sendJson(res, 200, { ok: true }, cors);
 }
 
 async function routeProjectCollection(req, res, cors, user, projectId, collection) {
@@ -520,6 +675,15 @@ async function routeProjectCollection(req, res, cors, user, projectId, collectio
     const body = await parseBody(req);
     const item = transaction((db) => {
       const created = createCollectionItem(collection, projectId, body, user);
+      // 手动新建的选题/内容也遵循环节审核开关。
+      if (collection === "topics" && created.status === "备选") {
+        created.status = gates.initialTopicStatus(db.settings);
+      }
+      if (collection === "contents") {
+        created.status = gates.initialContentStatus(db.settings, { riskLevel: created.risk?.level, source: created.source });
+        const publishRecord = applyPublishGate(db.settings, created);
+        if (publishRecord) db.publishRecords.unshift(publishRecord);
+      }
       db[dbKey].unshift(created);
       return created;
     });
@@ -676,10 +840,12 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
         const riskText = [content.title, content.body, content.script, content.coverText].filter(Boolean).join("\n");
         const { risk, modelResult: riskResult } = await assessContentRisk({ project, text: riskText });
         content.risk = risk;
-        content.status = risk.level === "高风险" ? "需修改" : "待审核";
 
         transaction((nextDb) => {
+          content.status = gates.initialContentStatus(nextDb.settings, { riskLevel: risk.level, source: content.source });
+          const publishRecord = applyPublishGate(nextDb.settings, content);
           nextDb.contentItems.unshift(content);
+          if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
           nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
           nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, riskResult));
         });
@@ -855,27 +1021,13 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
     }
 
     if (kind === "retro") {
-      const newTopics = (record.nextTopics || []).map((suggestion) => ({
-        id: id("topic"),
-        projectId: record.projectId,
-        title: String(suggestion).slice(0, 120),
-        targetUser: "",
-        goal: "咨询",
-        platform: "小红书",
-        painPoint: "",
-        hook: "",
-        cta: "",
-        priority: "中",
-        status: "备选",
-        source: "real",
-        fromRetroReportId: record.id,
-        createdAt: new Date().toISOString()
-      }));
+      let newTopics = [];
       const updated = transaction((nextDb) => {
         const row = nextDb.retroReports.find((item) => item.id === itemId);
         if (!row) return null;
         row.status = "已确认";
         row.updatedAt = new Date().toISOString();
+        newTopics = retroTopicsFromReport(nextDb.settings, row);
         newTopics.forEach((topicItem) => nextDb.topics.unshift(topicItem));
         return row;
       });
@@ -884,26 +1036,24 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
       return;
     }
 
-    const nextStatus = kind === "topic" ? "使用中" : kind === "content" ? "审核通过" : "已发布";
+    // topic -> 使用中；content -> 审核通过（若发布环节关闭则级联自动发布）；publish -> 已发布。
     const updated = transaction((nextDb) => {
       const row = nextDb[collectionKey].find((item) => item.id === itemId);
       if (!row) return null;
-      row.status = nextStatus;
-      row.updatedAt = new Date().toISOString();
-      if (kind === "publish") {
-        nextDb.publishRecords.unshift({
-          id: id("publish"),
-          projectId: row.projectId,
-          contentId: row.id,
-          platform: row.platform,
-          publishedAt: new Date().toISOString(),
-          method: "manual",
-          externalUrl: ""
-        });
+      if (kind === "topic") {
+        row.status = "使用中";
+      } else if (kind === "content") {
+        row.status = "审核通过";
+        const publishRecord = applyPublishGate(nextDb.settings, row);
+        if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
+      } else {
+        row.status = "已发布";
+        nextDb.publishRecords.unshift(makePublishRecord(row));
       }
+      row.updatedAt = new Date().toISOString();
       return row;
     });
-    auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { kind }, ip: req.socket.remoteAddress });
+    auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { kind, status: updated?.status }, ip: req.socket.remoteAddress });
     sendJson(res, 200, { item: updated }, cors);
     return;
   }
@@ -988,7 +1138,7 @@ jobs.registerHandler("topic.revise", async (job) => {
     hook: generated.hook || original.hook,
     cta: generated.cta || original.cta,
     priority: generated.priority || original.priority,
-    status: "备选",
+    status: gates.initialTopicStatus(db.settings),
     source: ai.source,
     revisionOf: originalId,
     revisionNote: note,
@@ -1027,14 +1177,16 @@ jobs.registerHandler("content.revise", async (job) => {
     coverText: ai.output.coverPrompt || ai.output.coverText || "",
     source: ai.source,
     risk,
-    status: risk.level === "高风险" ? "需修改" : "待审核",
+    status: gates.initialContentStatus(db.settings, { riskLevel: risk.level, source: ai.source }),
     revisionOf: originalId,
     revisionNote: note,
     reviewer: job.payload.userName || "",
     createdAt: new Date().toISOString()
   };
   transaction((nextDb) => {
+    const publishRecord = applyPublishGate(nextDb.settings, newContent);
     nextDb.contentItems.unshift(newContent);
+    if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
     nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, ai));
     nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, riskResult));
   });
@@ -1078,18 +1230,28 @@ jobs.registerHandler("retro.run", async (job) => {
   const { workflowId } = job.payload;
   const context = buildRetroInput(workflowId, "");
   const [report, ai] = await runRetroAnalysis(context);
-  transaction((nextDb) => {
+  const result = transaction((nextDb) => {
+    report.status = gates.initialRetroStatus(nextDb.settings);
+    // 复盘环节关闭时，报告自动确认并把建议选题转成新选题。
+    let autoTopics = [];
+    if (report.status === "已确认") {
+      autoTopics = retroTopicsFromReport(nextDb.settings, report);
+      autoTopics.forEach((topicItem) => nextDb.topics.unshift(topicItem));
+    }
     nextDb.retroReports.unshift(report);
     nextDb.aiCostLogs.unshift(costLogFromResult(context.workflow.projectId, ai));
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
     if (nextWorkflow) {
       nextWorkflow.status = "已完成";
       nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({ ...step, status: "完成" }));
-      nextWorkflow.auditSummary = "已生成数据复盘报告，等待人工审核。";
+      nextWorkflow.auditSummary = report.status === "已确认"
+        ? `已生成数据复盘报告并自动确认，新增 ${autoTopics.length} 个选题。`
+        : "已生成数据复盘报告，等待人工审核。";
       nextWorkflow.updatedAt = new Date().toISOString();
     }
+    return { newTopicIds: autoTopics.map((item) => item.id) };
   });
-  return { reportId: report.id };
+  return { reportId: report.id, ...result };
 });
 
 jobs.registerHandler("retro.revise", async (job) => {
@@ -1398,11 +1560,31 @@ function sendAdminPage(res, headers = {}) {
               <label><input name="markdownImport" type="checkbox" /> 允许 Markdown 导入</label>
               <label><input name="realAiGateway" type="checkbox" /> 启用真实 AI 网关</label>
               <label><input name="auditLog" type="checkbox" /> 启用审计日志</label>
-              <label><input name="requireHumanReview" type="checkbox" /> 内容必须人工审核</label>
+              <div class="wide" style="border-top:1px solid var(--line); margin-top:6px; padding-top:10px">
+                <p class="small" style="margin-bottom:8px"><strong>审核流转开关</strong>（关掉的环节 AI 产出后自动流转，不进审核队列；高风险内容始终强制人工）</p>
+                <label><input name="autoMode" type="checkbox" /> <strong>全自动模式</strong>（打开后所有环节自动流转）</label>
+                <label><input name="gateTopic" type="checkbox" /> 选题需人工审核</label>
+                <label><input name="gateContent" type="checkbox" /> 内容需人工审核</label>
+                <label><input name="gatePublish" type="checkbox" /> 发布需人工确认</label>
+                <label><input name="gateRetro" type="checkbox" /> 复盘需人工审核</label>
+              </div>
               <button class="primary wide" type="submit">保存开关</button>
             </form>
           </section>
         </div>
+
+        <section style="margin-top:16px">
+          <div class="toolbar"><h2>项目管理</h2><button class="ghost" id="refreshProjectsBtn" type="button">刷新</button></div>
+          <form id="projectForm">
+            <label>项目名称<input name="name" required placeholder="例如：AI 面试陪练" /></label>
+            <label>项目类型<input name="type" value="服务平台" /></label>
+            <label>目标客户<input name="targetUsers" placeholder="目标用户" /></label>
+            <label>阶段重点<input name="stageFocus" value="咨询" /></label>
+            <label class="wide">禁止表达<input name="forbiddenWords" value="包过、保证、最低价、官方指定" /></label>
+            <button class="primary wide" type="submit">新建项目</button>
+          </form>
+          <div style="overflow:auto; margin-top:14px"><table><thead><tr><th>项目</th><th>类型</th><th>状态</th><th>成员</th><th>操作</th></tr></thead><tbody id="projectsBody"></tbody></table></div>
+        </section>
 
         <div class="grid" style="margin-top:16px">
           <section>
@@ -1467,7 +1649,27 @@ function sendAdminPage(res, headers = {}) {
         form.markdownImport.checked = f.markdownImport !== false;
         form.realAiGateway.checked = !!f.realAiGateway;
         form.auditLog.checked = f.auditLog !== false;
-        form.requireHumanReview.checked = f.requireHumanReview !== false;
+        form.autoMode.checked = !!s.autoMode;
+        var g = s.reviewGates || {};
+        form.gateTopic.checked = g.topic !== false;
+        form.gateContent.checked = g.content !== false;
+        form.gatePublish.checked = g.publish !== false;
+        form.gateRetro.checked = g.retro !== false;
+        renderProjects();
+      }
+      function renderProjects(){
+        var users = state.users || [];
+        var members = state.projectMembers || [];
+        el("projectsBody").innerHTML = (state.projects || []).map(function(pr){
+          var pms = members.filter(function(m){ return m.projectId === pr.id; });
+          var names = pms.map(function(m){
+            var u = users.find(function(x){ return x.id === m.userId; });
+            return "<span class='tag'>"+esc(u ? u.name : m.userId)+" <a href='#' data-act='removeMember' data-id='"+esc(pr.id)+"' data-user='"+esc(m.userId)+"'>×</a></span>";
+          }).join(" ");
+          var opts = users.map(function(u){ return "<option value='"+esc(u.id)+"'>"+esc(u.name)+"</option>"; }).join("");
+          var addForm = "<div style='margin-top:6px'><select id='member-"+esc(pr.id)+"'>"+opts+"</select> <button class='ghost' data-act='addMember' data-id='"+esc(pr.id)+"'>加成员</button></div>";
+          return "<tr><td>"+esc(pr.name)+"</td><td>"+esc(pr.type)+"</td><td><span class='tag "+(pr.status==="运营中"?"green":"gold")+"'>"+esc(pr.status)+"</span></td><td>"+(names||"<span class='small'>无成员</span>")+addForm+"</td><td><button class='ghost' data-act='toggleProject' data-id='"+esc(pr.id)+"' data-status='"+(pr.status==="运营中"?"筹备中":"运营中")+"'>"+(pr.status==="运营中"?"停用":"启用")+"</button> <button class='danger' data-act='deleteProject' data-id='"+esc(pr.id)+"'>删除</button></td></tr>";
+        }).join("");
       }
       el("loginForm").addEventListener("submit", async function(e){
         e.preventDefault();
@@ -1493,10 +1695,32 @@ function sendAdminPage(res, headers = {}) {
         e.preventDefault();
         var form = e.currentTarget;
         try {
-          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, requireHumanReview:form.requireHumanReview.checked, userManagement:true } } });
+          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, userManagement:true }, autoMode:form.autoMode.checked, reviewGates:{ topic:form.gateTopic.checked, content:form.gateContent.checked, publish:form.gatePublish.checked, retro:form.gateRetro.checked } } });
           await load();
           alert("已保存");
         } catch (err) { alert("保存失败：" + err.message); }
+      });
+      el("refreshProjectsBtn").addEventListener("click", load);
+      el("projectForm").addEventListener("submit", async function(e){
+        e.preventDefault();
+        var form = e.currentTarget;
+        try {
+          await api("/api/projects", { method:"POST", body:{ name:form.name.value, type:form.type.value, targetUsers:form.targetUsers.value, stageFocus:form.stageFocus.value, forbiddenWords:form.forbiddenWords.value } });
+          form.reset();
+          await load();
+        } catch (err) { alert("新建项目失败：" + err.message); }
+      });
+      el("projectsBody").addEventListener("click", async function(e){
+        var btn = e.target.closest("[data-act]");
+        if (!btn) return;
+        e.preventDefault();
+        var act = btn.dataset.act, pid = btn.dataset.id;
+        try {
+          if (act === "toggleProject") { await api("/api/projects/" + pid, { method:"PATCH", body:{ status:btn.dataset.status } }); await load(); }
+          else if (act === "deleteProject") { if (confirm("确认删除该项目及其全部数据？此操作不可恢复。")) { await api("/api/projects/" + pid, { method:"DELETE" }); await load(); } }
+          else if (act === "addMember") { var sel = el("member-" + pid); if (sel && sel.value) { await api("/api/projects/" + pid + "/members", { method:"POST", body:{ userId:sel.value, role:"运营人员" } }); await load(); } }
+          else if (act === "removeMember") { await api("/api/projects/" + pid + "/members/" + btn.dataset.user, { method:"DELETE" }); await load(); }
+        } catch (err) { alert("操作失败：" + err.message); }
       });
       async function toggleUser(id, status){
         try { await api("/api/users/" + id, { method:"PATCH", body:{ status:status } }); await load(); }

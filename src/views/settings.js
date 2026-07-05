@@ -34,6 +34,18 @@ export function renderSettings(root) {
         </form>
       </section>
     </div>
+    <section class="card stack" style="margin-top:14px">
+      <div class="row"><h2>审核流转开关</h2><span class="tag gold">关掉的环节自动流转，不进审核队列</span></div>
+      <p class="muted small">打开某个环节的开关 = 该环节需要你人工审核（进入审核队列）；关掉 = AI 产出后自动流转到下一步。<strong>高风险内容始终强制人工审核</strong>，不受开关影响。</p>
+      <form class="gate-form" id="gateForm">
+        <label class="gate-row gate-master"><span><strong>全自动模式</strong><br /><span class="small muted">打开后所有环节自动流转，无需任何人工</span></span><input type="checkbox" name="autoMode" /></label>
+        <label class="gate-row"><span>选题审核</span><input type="checkbox" name="gateTopic" /></label>
+        <label class="gate-row"><span>内容审核</span><input type="checkbox" name="gateContent" /></label>
+        <label class="gate-row"><span>发布确认</span><input type="checkbox" name="gatePublish" /></label>
+        <label class="gate-row"><span>复盘审核</span><input type="checkbox" name="gateRetro" /></label>
+        <button class="primary" type="submit">保存审核开关</button>
+      </form>
+    </section>
     <div class="two-col" style="margin-top:14px">
       <section class="table-card">
         <h2>模型路由</h2>
@@ -64,6 +76,41 @@ export function renderSettings(root) {
       const response = await api.patch("/api/admin/settings", data);
       state.settings = response.settings;
       alert("已保存");
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
+
+  const gateForm = root.querySelector("#gateForm");
+  const gates = state.settings.reviewGates || {};
+  gateForm.autoMode.checked = state.settings.autoMode === true;
+  gateForm.gateTopic.checked = gates.topic !== false;
+  gateForm.gateContent.checked = gates.content !== false;
+  gateForm.gatePublish.checked = gates.publish !== false;
+  gateForm.gateRetro.checked = gates.retro !== false;
+  const syncGateDisabled = () => {
+    const auto = gateForm.autoMode.checked;
+    ["gateTopic", "gateContent", "gatePublish", "gateRetro"].forEach((name) => {
+      gateForm[name].disabled = auto;
+    });
+  };
+  syncGateDisabled();
+  gateForm.autoMode.addEventListener("change", syncGateDisabled);
+  gateForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    try {
+      const response = await api.patch("/api/admin/settings", {
+        autoMode: form.autoMode.checked,
+        reviewGates: {
+          topic: form.gateTopic.checked,
+          content: form.gateContent.checked,
+          publish: form.gatePublish.checked,
+          retro: form.gateRetro.checked
+        }
+      });
+      state.settings = response.settings;
+      alert("审核开关已保存");
     } catch (error) {
       alert(`保存失败：${error.message}`);
     }

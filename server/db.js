@@ -65,10 +65,19 @@ function defaultDatabase() {
   };
 }
 
+function defaultReviewGates() {
+  return { topic: true, content: true, publish: true, retro: true };
+}
+
 function defaultSettings() {
   return {
     apiMode: "mock",
     activeProvider: "mock",
+    // autoMode=false 即手动模式：AI 产出后停在各审核环节等待人工。
+    // autoMode=true 即全自动：所有环节自动流转（高风险内容仍强制人工）。
+    autoMode: false,
+    // 手动模式下，逐环节控制是否需要人工审核。
+    reviewGates: defaultReviewGates(),
     providers: {
       mock: { enabled: true, label: "内置 Mock", baseUrl: "", keyEnv: "", maskedKey: "无需配置" },
       openai: { enabled: false, label: "OpenAI", baseUrl: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", maskedKey: "" },
@@ -181,6 +190,8 @@ function normalizeDatabase(db) {
     db.settings.providers[key] = { ...defaults.providers[key], ...(db.settings.providers[key] || {}) };
   });
   db.settings.featureFlags ||= defaultSettings().featureFlags;
+  db.settings.autoMode = db.settings.autoMode === true;
+  db.settings.reviewGates = { ...defaultReviewGates(), ...(db.settings.reviewGates || {}) };
   db.templates ||= [];
   db.workflows ||= [];
   db.workflowRuns ||= [];
