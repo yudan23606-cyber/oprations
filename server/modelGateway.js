@@ -1,6 +1,9 @@
 const { config } = require("./config");
 const { id, readDatabase, transaction } = require("./db");
 
+const REQUEST_TIMEOUT_MS = 60 * 1000;
+const MAX_OUTPUT_TOKENS = 2000;
+
 function routeFor(taskType) {
   const db = readDatabase();
   const settings = db.settings || {};
@@ -34,25 +37,28 @@ async function buildModelResult({ taskType, input }) {
   const route = routeFor(taskType);
   const providerStatus = providerRuntimeStatus(route.provider);
   const prompt = typeof input === "string" ? input : JSON.stringify(input);
-  const tokens = estimateTokens(prompt);
+  const estimatedTokens = estimateTokens(prompt);
   let output;
   let runtime = providerStatus;
+  let actualTokens = null;
+  let source = "mock";
 
   if (providerStatus.mode === "real-ready") {
-    try {
-      output = await callRealModel({ route, taskType, input });
-      runtime = { ...providerStatus, message: "已调用真实模型" };
-    } catch (error) {
-      output = mockOutput(taskType, input);
-      runtime = { ...providerStatus, mode: "mock-fallback", message: `真实模型调用失败，已回退 Mock：${error.message}` };
-    }
+    // 真实模式下调用失败不再静默回退 Mock：直接抛错，由调用方（job）标记失败。
+    const real = await callRealModel({ route, taskType, input });
+    output = real.output;
+    actualTokens = real.usage?.total_tokens ?? null;
+    runtime = { ...providerStatus, message: "已调用真实模型" };
+    source = "real";
   } else {
     output = mockOutput(taskType, input);
   }
 
+  const tokens = actualTokens ?? estimatedTokens;
   const cost = Number(((tokens / 1000) * Number(route.unitCost || 0.01)).toFixed(4));
 
   return {
+    source,
     route: {
       taskType: route.taskType,
       modelName: route.modelName,
@@ -72,22 +78,36 @@ async function callRealModel({ route, taskType, input }) {
   if (!apiKey) throw new Error(`${provider} API Key 未配置`);
   if (!baseUrl) throw new Error(`${provider} Base URL 未配置`);
 
-  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model: route.modelName || defaultModelForProvider(provider),
-      temperature: taskType === "风险审核" ? 0.2 : 0.75,
-      messages: [
-        { role: "system", content: systemPromptForTask(taskType) },
-        { role: "user", content: userPromptForTask(taskType, input) }
-      ],
-      response_format: { type: "json_object" }
-    })
-  });
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: route.modelName || defaultModelForProvider(provider),
+        temperature: taskType === "风险审核" ? 0.2 : 0.75,
+        max_tokens: MAX_OUTPUT_TOKENS,
+        messages: [
+          { role: "system", content: systemPromptForTask(taskType) },
+          { role: "user", content: userPromptForTask(taskType, input) }
+        ],
+        response_format: { type: "json_object" }
+      }),
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error(`${provider} 模型调用超时（超过 ${REQUEST_TIMEOUT_MS / 1000} 秒）`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
 
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -95,7 +115,7 @@ async function callRealModel({ route, taskType, input }) {
   }
   const content = payload.choices?.[0]?.message?.content;
   if (!content) throw new Error("模型没有返回内容");
-  return parseJsonObject(content);
+  return { output: parseJsonObject(content), usage: payload.usage };
 }
 
 function systemPromptForTask(taskType) {

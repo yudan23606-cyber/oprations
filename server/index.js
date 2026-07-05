@@ -8,6 +8,7 @@ const { extractDocxText } = require("./docx");
 const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
 const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
+const jobs = require("./jobs");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -171,6 +172,21 @@ async function route(req, res, cors) {
   const workflowRunMatch = pathname.match(/^\/api\/workflows\/([^/]+)\/run$/);
   if (workflowRunMatch && req.method === "POST") {
     await routeWorkflowRun(req, res, cors, user, workflowRunMatch[1]);
+    return;
+  }
+
+  const jobDetailMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/);
+  if (jobDetailMatch && req.method === "GET") {
+    const job = jobs.getJob(jobDetailMatch[1]);
+    if (!job) {
+      notFound(res, cors);
+      return;
+    }
+    if (!canAccessProject(user, job.projectId, readDatabase())) {
+      forbidden(res, cors, user, "job:view", "job", job.projectId, req.socket.remoteAddress);
+      return;
+    }
+    sendJson(res, 200, { job }, cors);
     return;
   }
 
@@ -565,26 +581,63 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
     forbidden(res, cors, user, "workflow:run", "workflow", workflow.projectId, req.socket.remoteAddress);
     return;
   }
+
+  const job = jobs.createJob({
+    type: "workflow.run",
+    projectId: workflow.projectId,
+    payload: { workflowId, platforms: body.platforms, userId: user.id, reviewerName: user.name }
+  });
+
+  transaction((nextDb) => {
+    const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
+    if (nextWorkflow) {
+      nextWorkflow.status = "排队中";
+      nextWorkflow.jobId = job.id;
+      nextWorkflow.updatedAt = new Date().toISOString();
+    }
+  });
+
+  auditLog({ userId: user.id, action: "workflow.run.queue", resourceType: "workflow", resourceId: workflowId, projectId: workflow.projectId, detail: { jobId: job.id }, ip: req.socket.remoteAddress });
+  sendJson(res, 202, { jobId: job.id }, cors);
+}
+
+jobs.registerHandler("workflow.run", async (job, reportProgress) => {
+  const { workflowId } = job.payload;
+  const db = readDatabase();
+  const workflow = db.workflows.find((item) => item.id === workflowId);
+  if (!workflow) throw new Error("工作流不存在");
   const project = db.projects.find((item) => item.id === workflow.projectId);
   const topics = db.topics
     .filter((item) => item.projectId === workflow.projectId && item.status !== "已删除")
     .sort((a, b) => Number(b.status === "使用中") - Number(a.status === "使用中"))
     .slice(0, Number(workflow.topicCount || 3));
-  const platforms = workflow.targetPlatforms?.length ? workflow.targetPlatforms : body.platforms || ["小红书", "抖音", "视频号"];
-  const generated = [];
+  const platforms = workflow.targetPlatforms?.length ? workflow.targetPlatforms : job.payload.platforms || ["小红书", "抖音", "视频号"];
+  const total = topics.length * platforms.length;
+  let done = 0;
+  const failures = [];
+  const generatedContentIds = [];
+
+  transaction((nextDb) => {
+    const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
+    if (!nextWorkflow) return;
+    nextWorkflow.status = "执行中";
+    nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({
+      ...step,
+      status: step.name === "生成选题" ? "完成" : step.name === "通知审核" ? "等待" : "进行中"
+    }));
+    nextWorkflow.updatedAt = new Date().toISOString();
+  });
+  reportProgress({ done, total });
 
   for (const topicItem of topics) {
     for (const platform of platforms) {
-      const ai = await buildModelResult({
-        taskType: "文案生成",
-        input: { project, topic: topicItem, platform }
-      });
-      generated.push({
-        ai,
-        content: {
+      try {
+        const ai = await buildModelResult({ taskType: "文案生成", input: { project, topic: topicItem, platform } });
+        const content = {
           id: id("content"),
           projectId: workflow.projectId,
           topicId: topicItem.id,
+          workflowId,
           platform,
           contentType: platform === "公众号" ? "长文" : "图文 / 短视频",
           title: ai.output.title || `${platform}：${topicItem.title}`,
@@ -592,43 +645,54 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
           script: ai.output.script || "",
           coverText: ai.output.coverPrompt || ai.output.coverText || "",
           status: "待审核",
-          reviewer: user.name,
+          reviewer: job.payload.reviewerName || "",
           createdAt: new Date().toISOString()
-        }
-      });
+        };
+        transaction((nextDb) => {
+          nextDb.contentItems.unshift(content);
+          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
+        });
+        generatedContentIds.push(content.id);
+      } catch (error) {
+        failures.push({ topicId: topicItem.id, topicTitle: topicItem.title, platform, error: error.message });
+      }
+      done += 1;
+      reportProgress({ done, total });
     }
   }
 
+  const summary = `已生成 ${generatedContentIds.length} 条内容${failures.length ? `，${failures.length} 条失败` : ""}，等待人工审核。`;
+  const finalStatus = generatedContentIds.length ? "已完成" : "失败";
   const run = transaction((nextDb) => {
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
-    const generatedContentIds = [];
-    generated.forEach(({ ai, content }) => {
-      nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
-      nextDb.contentItems.unshift(content);
-      generatedContentIds.push(content.id);
-    });
-
-    nextWorkflow.status = "已完成";
+    nextWorkflow.status = finalStatus;
     nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({ ...step, status: "完成" }));
     nextWorkflow.generatedContentIds = generatedContentIds;
-    nextWorkflow.auditSummary = `已生成 ${generatedContentIds.length} 条内容，等待人工审核。`;
+    nextWorkflow.auditSummary = summary;
     nextWorkflow.updatedAt = new Date().toISOString();
 
     const workflowRun = {
       id: id("run"),
       workflowId,
       projectId: workflow.projectId,
-      status: "已完成",
+      status: finalStatus,
       generatedContentIds,
-      summary: nextWorkflow.auditSummary,
+      failures,
+      summary,
       createdAt: new Date().toISOString()
     };
     nextDb.workflowRuns.unshift(workflowRun);
     return workflowRun;
   });
-  auditLog({ userId: user.id, action: "workflow.run", resourceType: "workflow", resourceId: workflowId, projectId: run.projectId, detail: run, ip: req.socket.remoteAddress });
-  sendJson(res, 200, { run }, cors);
-}
+
+  auditLog({ userId: job.payload.userId, action: "workflow.run", resourceType: "workflow", resourceId: workflowId, projectId: workflow.projectId, detail: run });
+
+  if (!generatedContentIds.length && failures.length) {
+    throw new Error(`工作流全部失败：${failures[0].error}`);
+  }
+
+  return { generatedContentIds, failures, runId: run.id };
+});
 
 async function routeUsers(req, res, cors, user) {
   if (req.method === "GET") {
@@ -1029,4 +1093,5 @@ function warnIfDefaultAdminPassword() {
 server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
+  jobs.resumeStaleJobs();
 });

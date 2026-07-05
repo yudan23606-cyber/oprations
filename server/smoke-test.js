@@ -58,9 +58,17 @@ async function main() {
   });
   assert.ok(workflow.item.id);
 
-  const run = await request(`/api/workflows/${workflow.item.id}/run`, { method: "POST" });
-  assert.equal(run.run.status, "已完成");
-  assert.ok(run.run.generatedContentIds.length >= 2);
+  const queued = await request(`/api/workflows/${workflow.item.id}/run`, { method: "POST" });
+  assert.ok(queued.jobId);
+
+  let job = null;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    job = (await request(`/api/jobs/${queued.jobId}`)).job;
+    if (job.status === "成功" || job.status === "失败") break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.equal(job.status, "成功");
+  assert.ok(job.result.generatedContentIds.length >= 2);
 
   const ai = await request("/api/ai/generate", {
     method: "POST",
@@ -98,7 +106,7 @@ async function main() {
   console.log(JSON.stringify({
     ok: true,
     projectId,
-    generatedContent: run.run.generatedContentIds.length,
+    generatedContent: job.result.generatedContentIds.length,
     riskLevel: ai.output.riskLevel,
     auditLogs: audits.auditLogs.length
   }, null, 2));

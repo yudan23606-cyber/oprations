@@ -157,6 +157,7 @@ function normalizeDatabase(db) {
   db.leads ||= [];
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
+  db.jobs ||= [];
   db.projects.forEach((project) => {
     project.businessGoals = Array.isArray(project.businessGoals) && project.businessGoals.length
       ? project.businessGoals
