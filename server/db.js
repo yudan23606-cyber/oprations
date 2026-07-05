@@ -92,23 +92,54 @@ function ensureDatabase() {
   }
 }
 
+let cachedDb = null;
+
 function readDatabase() {
   ensureDatabase();
-  return normalizeDatabase(JSON.parse(fs.readFileSync(dbPath, "utf8")));
+  if (cachedDb) return cachedDb;
+  cachedDb = normalizeDatabase(JSON.parse(fs.readFileSync(dbPath, "utf8")));
+  return cachedDb;
 }
 
 function writeDatabase(db) {
+  normalizeDatabase(db);
   fs.mkdirSync(config.dataDir, { recursive: true });
   db.meta ||= {};
   db.meta.updatedAt = new Date().toISOString();
-  fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
+  const tmpPath = `${dbPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2));
+  fs.renameSync(tmpPath, dbPath);
+  cachedDb = db;
 }
 
 function transaction(mutator) {
   const db = readDatabase();
-  const result = mutator(db);
+  let result;
+  try {
+    result = mutator(db);
+  } catch (error) {
+    // Discard the cache so a partially-mutated in-memory object (from a
+    // mutator that threw midway) can't diverge from what's on disk.
+    cachedDb = null;
+    throw error;
+  }
   writeDatabase(db);
   return result;
+}
+
+function backupDatabase() {
+  if (!fs.existsSync(dbPath)) return;
+  const backupsDir = path.join(config.dataDir, "backups");
+  fs.mkdirSync(backupsDir, { recursive: true });
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  fs.copyFileSync(dbPath, path.join(backupsDir, `db-${timestamp}.json`));
+  const files = fs.readdirSync(backupsDir)
+    .filter((name) => name.startsWith("db-") && name.endsWith(".json"))
+    .sort();
+  const excess = files.length - 20;
+  if (excess > 0) {
+    files.slice(0, excess).forEach((name) => fs.unlinkSync(path.join(backupsDir, name)));
+  }
 }
 
 function id(prefix) {
@@ -182,6 +213,7 @@ module.exports = {
   readDatabase,
   writeDatabase,
   transaction,
+  backupDatabase,
   hashPassword,
   verifyPassword,
   isLegacyHash,

@@ -1,7 +1,7 @@
 const http = require("node:http");
 const { config } = require("./config");
 const { createCorsHeaders, notFound, parseBody, sendJson, sendNoContent } = require("./http");
-const { id, readDatabase, transaction, verifyPassword } = require("./db");
+const { id, readDatabase, transaction, backupDatabase, verifyPassword } = require("./db");
 const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, updateUser } = require("./auth");
 const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
@@ -1525,6 +1525,8 @@ function warnIfDefaultAdminPassword() {
     console.warn("\n⚠️  警告：超级管理员账号 admin 仍在使用默认密码 admin123，请立即登录后修改密码！\n");
   }
 }
+
+backupDatabase();
 
 server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
