@@ -258,11 +258,17 @@ function mockOutput(taskType, input) {
       stopDoing: ["空泛口号型内容", "没有转化引导的内容"]
     };
   }
+  const topic = input?.topic || {};
+  const platform = input?.platform || "小红书";
+  const title = topic.title ? `${platform}：${topic.title}` : "AI 生成内容草稿";
+  const painPoint = topic.painPoint || "用户还没找到靠谱的判断标准";
+  const hook = topic.hook || "别只看表面，这 3 点更关键";
+  const cta = topic.cta || "私信咨询，我们帮你梳理清楚";
   return {
-    title: "AI 生成内容草稿",
-    body: "基于当前项目知识库生成内容：先指出用户痛点，再给出 3 步建议，最后用清晰的咨询引导收尾。",
-    script: "开头 3 秒提出问题；中段拆解方法；结尾引导用户私信或预约。",
-    coverPrompt: "简洁专业封面，突出痛点关键词，避免夸张承诺。"
+    title,
+    body: `${hook}\n\n很多人卡在：${painPoint}。\n\n结合项目知识库，给你 3 步建议：先明确需求，再对比方案，最后核实服务细节。\n\n${cta}`,
+    script: `开头 3 秒：${hook}；中段拆解：${painPoint}；结尾引导：${cta}`,
+    coverPrompt: `简洁专业封面，突出关键词“${topic.title || "痛点教育"}”，避免夸张承诺。`
   };
 }
 

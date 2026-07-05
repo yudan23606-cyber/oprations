@@ -6,6 +6,7 @@ const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, up
 const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
 const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
+const { assessContentRisk } = require("./risk");
 const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
@@ -531,6 +532,13 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
       forbidden(res, cors, user, "content:review", collection, projectId, req.socket.remoteAddress);
       return;
     }
+    if (collection === "contents" && body.status === "审核通过") {
+      const existing = readDatabase().contentItems.find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
+      if (existing?.source === "mock") {
+        sendJson(res, 400, { error: "演示数据（Mock）不可标记为审核通过" }, cors);
+        return;
+      }
+    }
     const item = transaction((db) => {
       const row = db[dbKey].find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
       if (!row) return null;
@@ -644,13 +652,19 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
           body: ai.output.body || "",
           script: ai.output.script || "",
           coverText: ai.output.coverPrompt || ai.output.coverText || "",
-          status: "待审核",
+          source: ai.source,
           reviewer: job.payload.reviewerName || "",
           createdAt: new Date().toISOString()
         };
+        const riskText = [content.title, content.body, content.script, content.coverText].filter(Boolean).join("\n");
+        const { risk, modelResult: riskResult } = await assessContentRisk({ project, text: riskText });
+        content.risk = risk;
+        content.status = risk.level === "高风险" ? "需修改" : "待审核";
+
         transaction((nextDb) => {
           nextDb.contentItems.unshift(content);
           nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
+          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, riskResult));
         });
         generatedContentIds.push(content.id);
       } catch (error) {
@@ -760,6 +774,7 @@ function createCollectionItem(collection, projectId, body, user) {
       coverPrompt: body.coverPrompt || "",
       risk: body.risk || { level: "待审核", summary: "已进入人工审核队列", hits: [], checks: [] },
       status: body.status || "待审核",
+      source: "real",
       reviewer: body.reviewer || user.name,
       createdAt: now
     };
