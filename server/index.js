@@ -191,6 +191,17 @@ async function route(req, res, cors) {
     return;
   }
 
+  if (req.method === "GET" && pathname === "/api/review-queue") {
+    routeReviewQueue(req, res, cors, user, url);
+    return;
+  }
+
+  const reviewDecisionMatch = pathname.match(/^\/api\/review\/([^/]+)\/([^/]+)\/decision$/);
+  if (reviewDecisionMatch && req.method === "POST") {
+    await routeReviewDecision(req, res, cors, user, reviewDecisionMatch[1], reviewDecisionMatch[2]);
+    return;
+  }
+
   if (req.method === "POST" && pathname === "/api/ai/generate") {
     const body = await parseBody(req);
     const projectId = required(body.projectId, "projectId");
@@ -362,7 +373,7 @@ async function routeAiTopics(req, res, cors, user) {
       goals: project.businessGoals || [project.businessGoal || "咨询"]
     }
   });
-  const topics = normalizeAiTopics(result.output?.topics || [], projectId).slice(0, Number(body.count || 3));
+  const topics = normalizeAiTopics(result.output?.topics || [], projectId, result.source).slice(0, Number(body.count || 3));
   const savedTopics = transaction((nextDb) => {
     topics.forEach((item) => nextDb.topics.unshift(item));
     return topics;
@@ -371,7 +382,7 @@ async function routeAiTopics(req, res, cors, user) {
   sendJson(res, 200, { topics: savedTopics, ai: result }, cors);
 }
 
-function normalizeAiTopics(topics, projectId) {
+function normalizeAiTopics(topics, projectId, source = "real") {
   return topics.map((item) => ({
     id: id("topic"),
     projectId,
@@ -384,6 +395,7 @@ function normalizeAiTopics(topics, projectId) {
     cta: item.cta || item.callToAction || "",
     priority: item.priority || "中",
     status: item.status || "备选",
+    source,
     createdAt: new Date().toISOString()
   }));
 }
@@ -708,6 +720,258 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
   return { generatedContentIds, failures, runId: run.id };
 });
 
+const REVIEW_RISK_WEIGHT = { 高风险: 0, 中风险: 1, 低风险: 2 };
+
+function reviewRiskWeight(card) {
+  return REVIEW_RISK_WEIGHT[card.risk?.level] ?? 3;
+}
+
+function routeReviewQueue(req, res, cors, user, url) {
+  const db = readDatabase();
+  const allowed = accessibleProjectIds(user, db);
+  const projectFilter = url.searchParams.get("projectId");
+  const projectName = (projectId) => db.projects.find((item) => item.id === projectId)?.name || "";
+  const inScope = (projectId) => (allowed === null || allowed.has(projectId)) && (!projectFilter || projectId === projectFilter);
+
+  const cards = [];
+
+  db.topics.filter((item) => item.status === "备选" && inScope(item.projectId)).forEach((item) => {
+    cards.push({
+      id: item.id,
+      kind: "topic",
+      projectId: item.projectId,
+      projectName: projectName(item.projectId),
+      title: item.title,
+      preview: [item.painPoint, item.hook].filter(Boolean).join(" · "),
+      risk: {},
+      source: item.source || "real",
+      createdAt: item.createdAt
+    });
+  });
+
+  db.contentItems.filter((item) => (item.status === "待审核" || item.status === "需修改") && inScope(item.projectId)).forEach((item) => {
+    cards.push({
+      id: item.id,
+      kind: "content",
+      projectId: item.projectId,
+      projectName: projectName(item.projectId),
+      title: item.title,
+      preview: String(item.body || item.script || "").slice(0, 160),
+      risk: item.risk || {},
+      source: item.source || "real",
+      createdAt: item.createdAt
+    });
+  });
+
+  db.contentItems.filter((item) => item.status === "审核通过" && inScope(item.projectId)).forEach((item) => {
+    cards.push({
+      id: item.id,
+      kind: "publish",
+      projectId: item.projectId,
+      projectName: projectName(item.projectId),
+      title: item.title,
+      preview: String(item.body || item.script || "").slice(0, 160),
+      risk: item.risk || {},
+      source: item.source || "real",
+      createdAt: item.createdAt
+    });
+  });
+
+  cards.sort((a, b) => reviewRiskWeight(a) - reviewRiskWeight(b) || new Date(b.createdAt) - new Date(a.createdAt));
+
+  sendJson(res, 200, { cards }, cors);
+}
+
+function findReviewRecord(db, kind, itemId) {
+  if (kind === "topic") return db.topics.find((item) => item.id === itemId) || null;
+  if (kind === "content" || kind === "publish") return db.contentItems.find((item) => item.id === itemId) || null;
+  return null;
+}
+
+async function routeReviewDecision(req, res, cors, user, kind, itemId) {
+  if (!["topic", "content", "publish"].includes(kind)) {
+    notFound(res, cors);
+    return;
+  }
+  const body = await parseBody(req);
+  const decision = body.decision;
+  if (!["approve", "revise", "reject"].includes(decision)) {
+    sendJson(res, 400, { error: "decision 必须是 approve / revise / reject" }, cors);
+    return;
+  }
+  const note = String(body.note || "").trim();
+  if (decision === "revise" && !note) {
+    sendJson(res, 400, { error: "打回必须填写修改意见" }, cors);
+    return;
+  }
+
+  const db = readDatabase();
+  const record = findReviewRecord(db, kind, itemId);
+  if (!record) {
+    notFound(res, cors);
+    return;
+  }
+  if (!canAccessProject(user, record.projectId, db)) {
+    forbidden(res, cors, user, `review.${kind}.${decision}`, kind, record.projectId, req.socket.remoteAddress);
+    return;
+  }
+  if (!requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
+    forbidden(res, cors, user, `review.${kind}.${decision}`, kind, record.projectId, req.socket.remoteAddress);
+    return;
+  }
+
+  const collectionKey = kind === "topic" ? "topics" : "contentItems";
+
+  if (decision === "approve") {
+    if ((kind === "content" || kind === "publish") && record.source === "mock") {
+      sendJson(res, 400, { error: "演示数据（Mock）不可标记为审核通过" }, cors);
+      return;
+    }
+    const nextStatus = kind === "topic" ? "使用中" : kind === "content" ? "审核通过" : "已发布";
+    const updated = transaction((nextDb) => {
+      const row = nextDb[collectionKey].find((item) => item.id === itemId);
+      if (!row) return null;
+      row.status = nextStatus;
+      row.updatedAt = new Date().toISOString();
+      return row;
+    });
+    auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { kind }, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { item: updated }, cors);
+    return;
+  }
+
+  if (decision === "reject") {
+    const updated = transaction((nextDb) => {
+      const row = nextDb[collectionKey].find((item) => item.id === itemId);
+      if (!row) return null;
+      row.status = "已拒绝";
+      row.reviewNote = note;
+      row.updatedAt = new Date().toISOString();
+      return row;
+    });
+    auditLog({ userId: user.id, action: "review.reject", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note }, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { item: updated }, cors);
+    return;
+  }
+
+  // revise: bounce publish-stage items back to content review instead of
+  // spawning a generative redo (there is nothing left to regenerate once
+  // content already passed review; the reviewer wants the existing draft
+  // changed, so it re-enters the content-review queue).
+  if (kind === "publish") {
+    const updated = transaction((nextDb) => {
+      const row = nextDb.contentItems.find((item) => item.id === itemId);
+      if (!row) return null;
+      row.status = "需修改";
+      row.reviewNote = note;
+      row.updatedAt = new Date().toISOString();
+      return row;
+    });
+    auditLog({ userId: user.id, action: "review.revise", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note }, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { item: updated }, cors);
+    return;
+  }
+
+  transaction((nextDb) => {
+    const row = nextDb[collectionKey].find((item) => item.id === itemId);
+    if (row) {
+      row.status = "已废弃";
+      row.updatedAt = new Date().toISOString();
+    }
+  });
+  const job = jobs.createJob({
+    type: kind === "topic" ? "topic.revise" : "content.revise",
+    projectId: record.projectId,
+    payload: { originalId: itemId, note, userId: user.id, userName: user.name }
+  });
+  auditLog({ userId: user.id, action: "review.revise", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note, jobId: job.id }, ip: req.socket.remoteAddress });
+  sendJson(res, 202, { jobId: job.id }, cors);
+}
+
+jobs.registerHandler("topic.revise", async (job) => {
+  const { originalId, note } = job.payload;
+  const db = readDatabase();
+  const original = db.topics.find((item) => item.id === originalId);
+  if (!original) throw new Error("原选题不存在");
+  const project = db.projects.find((item) => item.id === original.projectId);
+  const knowledge = db.knowledgeBase.filter((item) => item.projectId === original.projectId);
+  const ai = await buildModelResult({
+    taskType: "选题生成",
+    input: {
+      project,
+      knowledge,
+      count: 1,
+      trigger: note,
+      previousTopic: original,
+      stageFocus: project?.stageFocus || project?.businessGoal || "咨询",
+      goals: project?.businessGoals || [project?.businessGoal || "咨询"]
+    }
+  });
+  const generated = (ai.output?.topics || [])[0] || {};
+  const newTopic = {
+    id: id("topic"),
+    projectId: original.projectId,
+    title: generated.title || original.title,
+    targetUser: generated.targetUser || original.targetUser,
+    goal: generated.goal || original.goal,
+    platform: generated.platform || original.platform,
+    painPoint: generated.painPoint || original.painPoint,
+    hook: generated.hook || original.hook,
+    cta: generated.cta || original.cta,
+    priority: generated.priority || original.priority,
+    status: "备选",
+    source: ai.source,
+    revisionOf: originalId,
+    revisionNote: note,
+    createdAt: new Date().toISOString()
+  };
+  transaction((nextDb) => {
+    nextDb.topics.unshift(newTopic);
+    nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, ai));
+  });
+  return { newTopicId: newTopic.id };
+});
+
+jobs.registerHandler("content.revise", async (job) => {
+  const { originalId, note } = job.payload;
+  const db = readDatabase();
+  const original = db.contentItems.find((item) => item.id === originalId);
+  if (!original) throw new Error("原内容不存在");
+  const project = db.projects.find((item) => item.id === original.projectId);
+  const topic = db.topics.find((item) => item.id === original.topicId) || { title: original.title, painPoint: "", hook: "", cta: "" };
+  const ai = await buildModelResult({
+    taskType: "文案生成",
+    input: { project, topic, platform: original.platform, revisionNote: note, previousContent: { title: original.title, body: original.body } }
+  });
+  const riskText = [ai.output.title, ai.output.body, ai.output.script, ai.output.coverPrompt].filter(Boolean).join("\n");
+  const { risk, modelResult: riskResult } = await assessContentRisk({ project, text: riskText });
+  const newContent = {
+    id: id("content"),
+    projectId: original.projectId,
+    topicId: original.topicId,
+    workflowId: original.workflowId,
+    platform: original.platform,
+    contentType: original.contentType,
+    title: ai.output.title || original.title,
+    body: ai.output.body || "",
+    script: ai.output.script || "",
+    coverText: ai.output.coverPrompt || ai.output.coverText || "",
+    source: ai.source,
+    risk,
+    status: risk.level === "高风险" ? "需修改" : "待审核",
+    revisionOf: originalId,
+    revisionNote: note,
+    reviewer: job.payload.userName || "",
+    createdAt: new Date().toISOString()
+  };
+  transaction((nextDb) => {
+    nextDb.contentItems.unshift(newContent);
+    nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, ai));
+    nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, riskResult));
+  });
+  return { newContentId: newContent.id };
+});
+
 async function routeUsers(req, res, cors, user) {
   if (req.method === "GET") {
     const users = readDatabase().users.map(publicUser);
@@ -754,7 +1018,7 @@ function createCollectionItem(collection, projectId, body, user) {
     return { id: id("kb"), projectId, category: body.category || "项目介绍", title: required(body.title, "title"), content: required(body.content, "content"), version: 1, status: "启用", updatedAt: now };
   }
   if (collection === "topics") {
-    return { id: id("topic"), projectId, title: required(body.title, "title"), targetUser: body.targetUser || "", goal: body.goal || "咨询", platform: body.platform || "小红书", painPoint: body.painPoint || "", hook: body.hook || "", cta: body.cta || "", priority: body.priority || "中", status: body.status || "备选", createdAt: now };
+    return { id: id("topic"), projectId, title: required(body.title, "title"), targetUser: body.targetUser || "", goal: body.goal || "咨询", platform: body.platform || "小红书", painPoint: body.painPoint || "", hook: body.hook || "", cta: body.cta || "", priority: body.priority || "中", status: body.status || "备选", source: "real", createdAt: now };
   }
   if (collection === "contents") {
     return {
