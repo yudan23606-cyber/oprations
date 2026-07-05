@@ -7,8 +7,21 @@ const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
 const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
 const rateLimit = require("./rateLimit");
+const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
+const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
+
+function forbidden(res, cors, user, action, resourceType, projectId, ip) {
+  auditLog({ userId: user.id, action: "denied", resourceType, projectId: projectId || "", detail: { attempted: action }, ip: ip || "" });
+  sendJson(res, 403, { error: "无权限执行该操作" }, cors);
+}
+
+function scopedAuditLogs(user, db) {
+  const allowed = accessibleProjectIds(user, db);
+  if (allowed === null) return db.auditLogs;
+  return db.auditLogs.filter((log) => log.userId === user.id || (log.projectId && allowed.has(log.projectId)));
+}
 
 const server = http.createServer(async (req, res) => {
   const cors = createCorsHeaders(config.corsOrigin);
@@ -80,20 +93,22 @@ async function route(req, res, cors) {
 
   if (req.method === "GET" && pathname === "/api/bootstrap") {
     const db = readDatabase();
+    const allowed = accessibleProjectIds(user, db);
+    const inScope = (item) => allowed === null || allowed.has(item.projectId);
     sendJson(res, 200, {
       user,
-      projects: db.projects,
+      projects: allowed === null ? db.projects : db.projects.filter((item) => allowed.has(item.id)),
       users: db.users.map(publicUser),
-      projectMembers: db.projectMembers,
-      knowledgeBase: db.knowledgeBase,
-      topics: db.topics,
-      contentItems: db.contentItems,
-      assets: db.assets,
-      workflows: db.workflows,
-      workflowRuns: db.workflowRuns,
-      aiCostLogs: db.aiCostLogs,
-      leads: db.leads,
-      auditLogs: db.auditLogs.slice(0, 200),
+      projectMembers: allowed === null ? db.projectMembers : db.projectMembers.filter((pm) => allowed.has(pm.projectId)),
+      knowledgeBase: db.knowledgeBase.filter(inScope),
+      topics: db.topics.filter(inScope),
+      contentItems: db.contentItems.filter(inScope),
+      assets: db.assets.filter(inScope),
+      workflows: db.workflows.filter(inScope),
+      workflowRuns: db.workflowRuns.filter(inScope),
+      aiCostLogs: db.aiCostLogs.filter(inScope),
+      leads: db.leads.filter(inScope),
+      auditLogs: scopedAuditLogs(user, db).slice(0, 200),
       modelRoutes: db.modelRoutes,
       templates: db.templates,
       settings: publicSettings(db.settings)
@@ -102,7 +117,9 @@ async function route(req, res, cors) {
   }
 
   if (req.method === "GET" && pathname === "/api/projects") {
-    sendJson(res, 200, { projects: readDatabase().projects }, cors);
+    const db = readDatabase();
+    const allowed = accessibleProjectIds(user, db);
+    sendJson(res, 200, { projects: allowed === null ? db.projects : db.projects.filter((item) => allowed.has(item.id)) }, cors);
     return;
   }
 
@@ -159,12 +176,17 @@ async function route(req, res, cors) {
 
   if (req.method === "POST" && pathname === "/api/ai/generate") {
     const body = await parseBody(req);
+    const projectId = required(body.projectId, "projectId");
+    if (!canAccessProject(user, projectId, readDatabase())) {
+      forbidden(res, cors, user, "ai:generate", "model", projectId, req.socket.remoteAddress);
+      return;
+    }
     const result = await runModel({
-      projectId: required(body.projectId, "projectId"),
+      projectId,
       taskType: body.taskType || "文案生成",
       input: body.input || {}
     });
-    auditLog({ userId: user.id, action: "ai.generate", resourceType: "model", projectId: body.projectId, detail: { taskType: body.taskType, usage: result.usage } });
+    auditLog({ userId: user.id, action: "ai.generate", resourceType: "model", projectId, detail: { taskType: body.taskType, usage: result.usage } });
     sendJson(res, 200, result, cors);
     return;
   }
@@ -185,6 +207,10 @@ async function route(req, res, cors) {
   }
 
   if (req.method === "POST" && pathname === "/api/model-routes") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "modelRoute:create", "modelRoute", "", req.socket.remoteAddress);
+      return;
+    }
     const body = await parseBody(req);
     const routeItem = transaction((db) => {
       const item = {
@@ -206,22 +232,34 @@ async function route(req, res, cors) {
 
   if (req.method === "GET" && pathname === "/api/audit-logs") {
     const db = readDatabase();
-    sendJson(res, 200, { auditLogs: db.auditLogs.slice(0, 200) }, cors);
+    sendJson(res, 200, { auditLogs: scopedAuditLogs(user, db).slice(0, 200) }, cors);
     return;
   }
 
   if (pathname === "/api/users") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "users:manage", "user", "", req.socket.remoteAddress);
+      return;
+    }
     await routeUsers(req, res, cors, user);
     return;
   }
 
   if (pathname === "/api/admin/settings") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "admin:settings", "adminSettings", "", req.socket.remoteAddress);
+      return;
+    }
     await routeAdminSettings(req, res, cors, user);
     return;
   }
 
   const userMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
   if (userMatch) {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "users:manage", "user", "", req.socket.remoteAddress);
+      return;
+    }
     await routeUserDetail(req, res, cors, user, userMatch[1]);
     return;
   }
@@ -232,6 +270,10 @@ async function route(req, res, cors) {
 async function routeKnowledgeFileImport(req, res, cors, user) {
   const body = await parseBody(req, IMPORT_MAX_BODY_BYTES);
   const projectId = required(body.projectId, "projectId");
+  if (!canAccessProject(user, projectId, readDatabase())) {
+    forbidden(res, cors, user, "knowledge:import", "knowledge", projectId, req.socket.remoteAddress);
+    return;
+  }
   const filename = required(body.filename, "filename");
   const category = body.category || "文件导入";
   const title = body.title || filename.replace(/\.[^.]+$/, "");
@@ -281,6 +323,10 @@ async function routeAiTopics(req, res, cors, user) {
   const body = await parseBody(req);
   const projectId = required(body.projectId, "projectId");
   const db = readDatabase();
+  if (!canAccessProject(user, projectId, db)) {
+    forbidden(res, cors, user, "ai:topics", "topic", projectId, req.socket.remoteAddress);
+    return;
+  }
   const project = db.projects.find((item) => item.id === projectId);
   if (!project) {
     notFound(res, cors);
@@ -373,6 +419,11 @@ function providerKeyConfigured(provider) {
 }
 
 async function routeProjectDetail(req, res, cors, user, projectId) {
+  if (!canAccessProject(user, projectId, readDatabase())) {
+    forbidden(res, cors, user, "project:view", "project", projectId, req.socket.remoteAddress);
+    return;
+  }
+
   if (req.method === "GET") {
     const project = readDatabase().projects.find((item) => item.id === projectId);
     if (!project) {
@@ -420,6 +471,11 @@ async function routeProjectCollection(req, res, cors, user, projectId, collectio
     return;
   }
 
+  if (!canAccessProject(user, projectId, readDatabase())) {
+    forbidden(res, cors, user, `${collection}:access`, collection, projectId, req.socket.remoteAddress);
+    return;
+  }
+
   if (req.method === "GET") {
     const rows = readDatabase()[dbKey].filter((item) => item.projectId === projectId);
     sendJson(res, 200, { [collection]: rows }, cors);
@@ -448,8 +504,17 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
     return;
   }
 
+  if (!canAccessProject(user, projectId, readDatabase())) {
+    forbidden(res, cors, user, `${collection}:access`, collection, projectId, req.socket.remoteAddress);
+    return;
+  }
+
   if (req.method === "PATCH") {
     const body = await parseBody(req);
+    if (collection === "contents" && RESTRICTED_CONTENT_STATUSES.includes(body.status) && !requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
+      forbidden(res, cors, user, "content:review", collection, projectId, req.socket.remoteAddress);
+      return;
+    }
     const item = transaction((db) => {
       const row = db[dbKey].find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
       if (!row) return null;
@@ -467,6 +532,10 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
   }
 
   if (req.method === "DELETE") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "delete", collection, projectId, req.socket.remoteAddress);
+      return;
+    }
     const deleted = transaction((db) => {
       const before = db[dbKey].length;
       db[dbKey] = db[dbKey].filter((row) => !(row.id === itemId && row.projectId === projectId));
@@ -490,6 +559,10 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) {
     notFound(res, cors);
+    return;
+  }
+  if (!canAccessProject(user, workflow.projectId, db)) {
+    forbidden(res, cors, user, "workflow:run", "workflow", workflow.projectId, req.socket.remoteAddress);
     return;
   }
   const project = db.projects.find((item) => item.id === workflow.projectId);
@@ -805,7 +878,7 @@ function sendAdminPage(res, headers = {}) {
               <label>姓名<input name="name" required placeholder="运营同学" /></label>
               <label>账号/手机号<input name="phone" required placeholder="operator01" /></label>
               <label>初始密码<input name="password" required value="123456" /></label>
-              <label>角色<select name="role"><option>运营人员</option><option>项目负责人</option><option>审核人员</option><option>超级管理员</option></select></label>
+              <label>角色<select name="role"><option>运营人员</option><option>审核人员</option><option>超级管理员</option></select></label>
               <button class="primary wide" type="submit">创建账号</button>
             </form>
             <div style="overflow:auto; margin-top:14px"><table><thead><tr><th>姓名</th><th>账号</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody id="usersBody"></tbody></table></div>
