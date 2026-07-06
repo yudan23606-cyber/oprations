@@ -41,14 +41,20 @@ export function renderMetrics(root) {
     <section class="table-card" style="margin-top:14px">
       <h2>复盘报告</h2>
       <div class="list">
-        ${reports.length ? reports.map((item) => `
+        ${reports.length ? reports.map((item) => {
+          const gs = item.goalSuggestion;
+          const change = gs && gs.action === "调整" && gs.recommendedGoal && gs.recommendedGoal !== project.shortTermGoal;
+          return `
           <article class="list-item">
             <div class="item-top"><h3>复盘报告</h3><span class="tag ${item.status === "已确认" ? "green" : item.status === "已拒绝" ? "red" : "gold"}">${esc(item.status)}</span></div>
             <p class="muted">${esc(item.summary)}</p>
             <p class="small">建议选题：${esc((item.nextTopics || []).join("、") || "无")}</p>
+            ${gs ? `<p class="small">方向建议：${gs.action === "调整" ? `调整为「${esc(gs.recommendedGoal)}」` : "保持当前方向"}${gs.reason ? `——${esc(gs.reason)}` : ""}</p>` : ""}
+            ${change ? `<div class="button-row"><button class="primary small" type="button" data-adopt-goal="${esc(gs.recommendedGoal)}">采纳：把本阶段目标改为「${esc(gs.recommendedGoal)}」</button></div>` : ""}
             <p class="small">${esc(formatDateTime(item.createdAt))}</p>
           </article>
-        `).join("") : `<div class="empty">还没有复盘报告，运行一次数据复盘即可生成，报告会进入审核队列。</div>`}
+        `;
+        }).join("") : `<div class="empty">还没有复盘报告，运行一次数据复盘即可生成，报告会进入审核队列。</div>`}
       </div>
     </section>
   `;
@@ -68,6 +74,20 @@ export function renderMetrics(root) {
   });
 
   root.querySelector("#runRetroBtn").addEventListener("click", () => runRetro(project, root));
+
+  // 采纳复盘报告的方向建议 → 直接改项目的本阶段目标，闭环收回到"方向"。
+  root.querySelectorAll("[data-adopt-goal]").forEach((btn) => btn.addEventListener("click", async () => {
+    const goal = btn.dataset.adoptGoal;
+    if (!confirm(`把本阶段短期目标改为「${goal}」？之后 AI 出选题、写文案都会按这个方向来。`)) return;
+    try {
+      const response = await api.patch(`/api/projects/${project.id}`, { shortTermGoal: goal });
+      const index = state.projects.findIndex((item) => item.id === project.id);
+      if (index >= 0) state.projects[index] = response.project;
+      document.dispatchEvent(new CustomEvent("ops:refresh"));
+    } catch (error) {
+      alert(`采纳失败：${error.message}`);
+    }
+  }));
 }
 
 async function runRetro(project, root) {

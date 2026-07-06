@@ -15,6 +15,14 @@ function goalDirective(input) {
   return `本阶段运营目标：${goal}${hint ? `（${hint}）` : ""}。请让全部产出都服务这个目标——选题角度、钩子和转化引导都要围绕它。`;
 }
 
+// 复盘时把"当前目标 + 可选目标"喂给模型，让它给出方向级建议（保持/调整）。
+function retroDirective(input) {
+  const goal = goalOf(input);
+  if (!goal) return "";
+  const opts = Array.isArray(input?.goalOptions) ? input.goalOptions : [];
+  return `当前阶段目标：${goal}。可选目标：${opts.join("、") || goal}。请结合数据判断该「保持」还是「调整」到更合适的目标，并在 goalSuggestion 里给出 recommendedGoal（只能从可选目标里选）和一句理由。`;
+}
+
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const MAX_OUTPUT_TOKENS = 2000;
 
@@ -140,7 +148,7 @@ function systemPromptForTask(taskType) {
     return "你是内容合规审核员。只输出 JSON。JSON 格式：{\"riskLevel\":\"低风险|中风险|高风险\",\"summary\":\"\",\"suggestions\":[\"\"]}。";
   }
   if (taskType === "数据复盘") {
-    return "你是运营数据分析师。只输出 JSON。JSON 格式：{\"summary\":\"\",\"nextTopics\":[\"\"],\"stopDoing\":[\"\"]}。";
+    return "你是运营数据分析师。只输出 JSON。JSON 格式：{\"summary\":\"\",\"nextTopics\":[\"\"],\"stopDoing\":[\"\"],\"goalSuggestion\":{\"action\":\"保持|调整\",\"recommendedGoal\":\"\",\"reason\":\"\"}}。goalSuggestion 用于判断下阶段运营方向该保持还是调整；recommendedGoal 必须从用户给出的可选目标里选，reason 用一句话说明依据。";
   }
   return "你是多平台内容运营 AI。只输出 JSON。JSON 格式：{\"title\":\"\",\"body\":\"\",\"script\":\"\",\"coverPrompt\":\"\"}。";
 }
@@ -159,6 +167,13 @@ function userPromptForTask(taskType, input) {
     return [
       goalDirective(context),
       "请基于以下项目、知识库和选题生成可进入审核的内容草稿。",
+      JSON.stringify(context, null, 2)
+    ].filter(Boolean).join("\n\n");
+  }
+  if (taskType === "数据复盘") {
+    return [
+      retroDirective(context),
+      "请基于以下数据做复盘，并判断下阶段运营方向该保持还是调整。",
       JSON.stringify(context, null, 2)
     ].filter(Boolean).join("\n\n");
   }
@@ -283,10 +298,13 @@ function mockOutput(taskType, input) {
     };
   }
   if (taskType === "数据复盘") {
+    const goal = goalOf(input) || input?.project?.shortTermGoal || "获取用户";
+    const opts = Array.isArray(input?.goalOptions) ? input.goalOptions : [];
     return {
       summary: "建议优先复盘带来私信和线索的内容，而不是只看曝光。",
       nextTopics: ["真实案例拆解", "价格疑虑说明", "服务流程透明化"],
-      stopDoing: ["空泛口号型内容", "没有转化引导的内容"]
+      stopDoing: ["空泛口号型内容", "没有转化引导的内容"],
+      goalSuggestion: mockGoalSuggestion(goal, input?.snapshots || [], opts)
     };
   }
   const topic = input?.topic || {};
@@ -307,6 +325,25 @@ function mockOutput(taskType, input) {
 
 function topicOutput(title, targetUser, goal, platform, painPoint, hook, cta, priority) {
   return { title, targetUser, goal, platform, painPoint, hook, cta, priority, status: "备选" };
+}
+
+// Mock 的方向建议：按漏斗推进——上游有量但下游没转化，就建议往下一层走。
+function mockGoalSuggestion(goal, snapshots, opts) {
+  const sum = (key) => (snapshots || []).reduce((total, s) => total + Number(s.metrics?.[key] || 0), 0);
+  const upstream = sum("visits") + sum("views");
+  const leads = sum("leads");
+  const orders = sum("orders");
+  const canPick = (g) => !opts.length || opts.includes(g);
+  if (goal === "获取用户" && upstream > 0 && leads === 0 && canPick("获取线索")) {
+    return { action: "调整", recommendedGoal: "获取线索", reason: "已经有流量但还没留下线索，下一步把流量转成线索。" };
+  }
+  if (goal === "获取线索" && leads > 0 && orders === 0 && canPick("获取订单")) {
+    return { action: "调整", recommendedGoal: "获取订单", reason: "线索在进来但还没成交，下一步重点推动转化下单。" };
+  }
+  if (goal === "获取订单" && orders > 0 && canPick("复购转介")) {
+    return { action: "调整", recommendedGoal: "复购转介", reason: "已经有成交，下一步做复购和转介绍放大结果。" };
+  }
+  return { action: "保持", recommendedGoal: goal, reason: "当前方向数据仍在积累，建议先保持并继续观察。" };
 }
 
 module.exports = { buildModelResult, costLogFromResult, providerRuntimeStatus, routeFor, runModel };

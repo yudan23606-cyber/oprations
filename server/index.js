@@ -958,7 +958,12 @@ function routeReviewQueue(req, res, cors, user, url) {
       projectId: item.projectId,
       projectName: projectName(item.projectId),
       title: `数据复盘报告（近 ${item.snapshotCount || 0} 条数据）`,
-      preview: item.summary || "",
+      preview: [
+        item.summary || "",
+        item.goalSuggestion
+          ? `方向建议：${item.goalSuggestion.action === "调整" ? `调整为「${item.goalSuggestion.recommendedGoal}」` : "保持当前方向"}${item.goalSuggestion.reason ? `——${item.goalSuggestion.reason}` : ""}`
+          : ""
+      ].filter(Boolean).join("　"),
       risk: {},
       source: item.source || "real",
       createdAt: item.createdAt
@@ -1210,10 +1215,12 @@ function buildRetroInput(workflowId, note) {
 }
 
 async function runRetroAnalysis({ workflow, project, snapshots, publishedContent, note }) {
+  const currentGoal = project?.shortTermGoal || "";
   const ai = await buildModelResult({
     taskType: "数据复盘",
-    input: { project, snapshots, publishedContent, note: note || "" }
+    input: { project, snapshots, publishedContent, note: note || "", currentGoal, goalOptions: goalValues() }
   });
+  const suggestion = ai.output.goalSuggestion || {};
   const report = {
     id: id("retro"),
     projectId: workflow.projectId,
@@ -1221,6 +1228,13 @@ async function runRetroAnalysis({ workflow, project, snapshots, publishedContent
     summary: ai.output.summary || "",
     nextTopics: ai.output.nextTopics || [],
     stopDoing: ai.output.stopDoing || [],
+    // 方向级建议：把闭环从"选题"收回到"方向"，由用户一键采纳。
+    currentGoal,
+    goalSuggestion: {
+      action: suggestion.action === "调整" ? "调整" : "保持",
+      recommendedGoal: suggestion.recommendedGoal || currentGoal,
+      reason: suggestion.reason || ""
+    },
     snapshotCount: snapshots.length,
     source: ai.source,
     status: "待审核",
