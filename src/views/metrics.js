@@ -29,11 +29,12 @@ export function renderMetrics(root) {
       <section class="card stack">
         <div class="row"><h2>近期数据快照</h2><span class="tag blue">${snapshots.length} 条</span></div>
         <table class="table">
-          <thead><tr><th>平台</th><th>日期</th><th>曝光</th><th>点赞</th><th>评论</th><th>线索</th></tr></thead>
+          <thead><tr><th>来源</th><th>渠道</th><th>日期</th><th>访问</th><th>曝光</th><th>线索</th><th>下单</th><th>收入</th></tr></thead>
           <tbody>
-            ${snapshots.length ? snapshots.slice(0, 20).map((item) => `
-              <tr><td>${esc(item.platform)}</td><td>${esc(item.date)}</td><td>${item.metrics.views}</td><td>${item.metrics.likes}</td><td>${item.metrics.comments}</td><td>${item.metrics.leads}</td></tr>
-            `).join("") : `<tr><td colspan="6" class="empty">还没有数据。</td></tr>`}
+            ${snapshots.length ? snapshots.slice(0, 20).map((item) => {
+              const m = item.metrics || {};
+              return `<tr><td><span class="tag ${item.source === "ingest" ? "green" : "gold"}">${item.source === "ingest" ? "回传" : "手动"}</span></td><td>${esc(item.platform)}</td><td>${esc(item.date)}</td><td>${m.visits || 0}</td><td>${m.views || 0}</td><td>${m.leads || 0}</td><td>${m.orders || 0}</td><td>¥${Number(m.revenue || 0).toFixed(0)}</td></tr>`;
+            }).join("") : `<tr><td colspan="8" class="empty">还没有数据。</td></tr>`}
           </tbody>
         </table>
       </section>

@@ -1,7 +1,8 @@
 const http = require("node:http");
 const { config } = require("./config");
 const { createCorsHeaders, notFound, parseBody, sendJson, sendNoContent } = require("./http");
-const { id, readDatabase, transaction, backupDatabase, verifyPassword } = require("./db");
+const crypto = require("node:crypto");
+const { id, readDatabase, transaction, backupDatabase, verifyPassword, hashPassword } = require("./db");
 const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, updateUser } = require("./auth");
 const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
@@ -122,6 +123,16 @@ async function route(req, res, cors) {
     return;
   }
 
+  // 数据回传接口：用项目接口密钥认证（X-Ingest-Key），不走用户登录 token。
+  if (req.method === "POST" && pathname === "/api/ingest/metrics") {
+    await routeIngestMetrics(req, res, cors);
+    return;
+  }
+  if (req.method === "POST" && pathname === "/api/ingest/leads") {
+    await routeIngestLeads(req, res, cors);
+    return;
+  }
+
   const user = requireAuth(req, res, (response, status, payload) => sendJson(response, status, payload, cors));
   if (!user) return;
 
@@ -228,6 +239,18 @@ async function route(req, res, cors) {
   const projectMemberItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/members\/([^/]+)$/);
   if (projectMemberItemMatch && req.method === "DELETE") {
     await routeProjectMemberDelete(req, res, cors, user, projectMemberItemMatch[1], projectMemberItemMatch[2]);
+    return;
+  }
+
+  const ingestKeysMatch = pathname.match(/^\/api\/projects\/([^/]+)\/ingest-keys$/);
+  if (ingestKeysMatch) {
+    await routeIngestKeys(req, res, cors, user, ingestKeysMatch[1]);
+    return;
+  }
+
+  const ingestKeyItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/ingest-keys\/([^/]+)$/);
+  if (ingestKeyItemMatch && req.method === "DELETE") {
+    await routeIngestKeyDelete(req, res, cors, user, ingestKeyItemMatch[1], ingestKeyItemMatch[2]);
     return;
   }
 
@@ -1331,6 +1354,129 @@ async function routeUserDetail(req, res, cors, user, userId) {
   notFound(res, cors);
 }
 
+// ===== 数据回传接口（Ingest API） =====
+
+function resolveIngestProject(req) {
+  const raw = String(req.headers["x-ingest-key"] || "");
+  if (!raw) return null;
+  const prefix = raw.slice(0, 14);
+  const db = readDatabase();
+  const candidates = (db.ingestKeys || []).filter((k) => k.status === "启用" && k.prefix === prefix);
+  const match = candidates.find((k) => verifyPassword(raw, k.keyHash));
+  return match ? { key: match, projectId: match.projectId } : null;
+}
+
+function touchIngestKey(db, keyId) {
+  const k = (db.ingestKeys || []).find((x) => x.id === keyId);
+  if (k) k.lastUsedAt = new Date().toISOString();
+}
+
+async function routeIngestMetrics(req, res, cors) {
+  const resolved = resolveIngestProject(req);
+  if (!resolved) { sendJson(res, 401, { error: "接口密钥无效" }, cors); return; }
+  const body = await parseBody(req);
+  const date = String(body.date || new Date().toISOString().slice(0, 10));
+  const source = String(body.source || "官网");
+  const contentRef = String(body.contentRef || "");
+  const metrics = {
+    views: Number(body.views || 0),
+    likes: Number(body.likes || 0),
+    comments: Number(body.comments || 0),
+    leads: Number(body.leads || 0),
+    visits: Number(body.visits || 0),
+    pv: Number(body.pv || 0),
+    orders: Number(body.orders || 0),
+    revenue: Number(body.revenue || 0)
+  };
+  const item = transaction((db) => {
+    // 幂等 upsert：同一 项目+日期+来源+内容 覆盖，网站可重发当天累计值。
+    const existing = db.metricSnapshots.find((s) => s.projectId === resolved.projectId && s.date === date && s.platform === source && (s.contentRef || "") === contentRef);
+    if (existing) {
+      existing.metrics = metrics;
+      existing.source = "ingest";
+      existing.updatedAt = new Date().toISOString();
+      touchIngestKey(db, resolved.key.id);
+      return existing;
+    }
+    const created = { id: id("metric"), projectId: resolved.projectId, contentId: contentRef, contentRef, platform: source, date, metrics, source: "ingest", createdAt: new Date().toISOString() };
+    db.metricSnapshots.unshift(created);
+    touchIngestKey(db, resolved.key.id);
+    return created;
+  });
+  auditLog({ userId: "ingest", action: "ingest.metrics", resourceType: "metric", resourceId: item.id, projectId: resolved.projectId, ip: req.socket.remoteAddress });
+  sendJson(res, 201, { ok: true, id: item.id }, cors);
+}
+
+async function routeIngestLeads(req, res, cors) {
+  const resolved = resolveIngestProject(req);
+  if (!resolved) { sendJson(res, 401, { error: "接口密钥无效" }, cors); return; }
+  const body = await parseBody(req);
+  if (!body.demand) { sendJson(res, 400, { error: "缺少 demand" }, cors); return; }
+  const item = transaction((db) => {
+    if (body.externalId) {
+      const dup = db.leads.find((l) => l.projectId === resolved.projectId && l.externalId === body.externalId);
+      if (dup) { touchIngestKey(db, resolved.key.id); return dup; }
+    }
+    const created = createCollectionItem("leads", resolved.projectId, {
+      sourcePlatform: body.sourcePlatform || "官网表单",
+      leadType: body.leadType || "个人",
+      demand: body.demand,
+      contact: body.contact || "",
+      notes: body.notes || ""
+    }, { name: "网站回传" });
+    created.externalId = body.externalId || "";
+    db.leads.unshift(created);
+    touchIngestKey(db, resolved.key.id);
+    return created;
+  });
+  auditLog({ userId: "ingest", action: "ingest.lead", resourceType: "lead", resourceId: item.id, projectId: resolved.projectId, ip: req.socket.remoteAddress });
+  sendJson(res, 201, { ok: true, id: item.id }, cors);
+}
+
+async function routeIngestKeys(req, res, cors, user, projectId) {
+  if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+    forbidden(res, cors, user, "ingestKey:manage", "ingestKey", projectId, req.socket.remoteAddress);
+    return;
+  }
+  if (req.method === "GET") {
+    const keys = (readDatabase().ingestKeys || [])
+      .filter((k) => k.projectId === projectId)
+      .map((k) => ({ id: k.id, name: k.name, prefix: k.prefix, status: k.status, lastUsedAt: k.lastUsedAt, createdAt: k.createdAt }));
+    sendJson(res, 200, { ingestKeys: keys }, cors);
+    return;
+  }
+  if (req.method === "POST") {
+    const body = await parseBody(req);
+    const raw = `ik_live_${crypto.randomBytes(24).toString("hex")}`;
+    const prefix = raw.slice(0, 14);
+    const record = transaction((db) => {
+      const item = { id: id("ik"), projectId, name: body.name || "未命名密钥", prefix, keyHash: hashPassword(raw), status: "启用", lastUsedAt: null, createdAt: new Date().toISOString() };
+      db.ingestKeys.unshift(item);
+      return item;
+    });
+    auditLog({ userId: user.id, action: "create", resourceType: "ingestKey", resourceId: record.id, projectId, ip: req.socket.remoteAddress });
+    // 明文密钥只在生成时返回一次，之后只存哈希。
+    sendJson(res, 201, { key: raw, id: record.id, prefix, name: record.name }, cors);
+    return;
+  }
+  notFound(res, cors);
+}
+
+async function routeIngestKeyDelete(req, res, cors, user, projectId, keyId) {
+  if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+    forbidden(res, cors, user, "ingestKey:delete", "ingestKey", projectId, req.socket.remoteAddress);
+    return;
+  }
+  const removed = transaction((db) => {
+    const before = db.ingestKeys.length;
+    db.ingestKeys = db.ingestKeys.filter((k) => !(k.id === keyId && k.projectId === projectId));
+    return db.ingestKeys.length < before;
+  });
+  if (!removed) { notFound(res, cors); return; }
+  auditLog({ userId: user.id, action: "delete", resourceType: "ingestKey", resourceId: keyId, projectId, ip: req.socket.remoteAddress });
+  sendJson(res, 200, { ok: true }, cors);
+}
+
 function createCollectionItem(collection, projectId, body, user) {
   const now = new Date().toISOString();
   if (collection === "knowledge") {
@@ -1394,16 +1540,21 @@ function createCollectionItem(collection, projectId, body, user) {
     return {
       id: id("metric"),
       projectId,
-      contentId: body.contentId || "",
-      platform: body.platform || "小红书",
+      contentId: body.contentId || body.contentRef || "",
+      contentRef: body.contentRef || "",
+      platform: body.platform || body.source || "小红书",
       date: body.date || now.slice(0, 10),
       metrics: {
         views: Number(body.views || body.metrics?.views || 0),
         likes: Number(body.likes || body.metrics?.likes || 0),
         comments: Number(body.comments || body.metrics?.comments || 0),
-        leads: Number(body.leads || body.metrics?.leads || 0)
+        leads: Number(body.leads || body.metrics?.leads || 0),
+        visits: Number(body.visits || body.metrics?.visits || 0),
+        pv: Number(body.pv || body.metrics?.pv || 0),
+        orders: Number(body.orders || body.metrics?.orders || 0),
+        revenue: Number(body.revenue || body.metrics?.revenue || 0)
       },
-      source: "manual",
+      source: body.source === "ingest" ? "ingest" : "manual",
       createdAt: now
     };
   }

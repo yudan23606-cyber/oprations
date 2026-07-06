@@ -1,4 +1,4 @@
-import { esc, $all } from "../render.js";
+import { esc, $all, formatDateTime } from "../render.js";
 import { api, currentProject, isSuperAdmin, session, setCurrentProject, state } from "../store.js";
 
 const TABS = [
@@ -6,7 +6,8 @@ const TABS = [
   ["knowledge", "知识库"],
   ["topics", "选题"],
   ["leads", "客户线索"],
-  ["assets", "素材库"]
+  ["assets", "素材库"],
+  ["ingest", "数据接口"]
 ];
 
 let activeTab = "overview";
@@ -19,9 +20,13 @@ export function renderProjectSpace(root) {
     return;
   }
 
+  // 数据接口 tab 只给超级管理员（密钥管理属于配置动作）。
+  const tabs = TABS.filter(([id]) => id !== "ingest" || isSuperAdmin());
+  if (!tabs.some(([id]) => id === activeTab)) activeTab = "overview";
+
   root.innerHTML = `
     <div class="tabs" id="projectTabs">
-      ${TABS.map(([id, label]) => `<button type="button" class="tab ${id === activeTab ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
+      ${tabs.map(([id, label]) => `<button type="button" class="tab ${id === activeTab ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
     </div>
     <div id="projectTabRoot"></div>
   `;
@@ -37,6 +42,7 @@ export function renderProjectSpace(root) {
   else if (activeTab === "topics") renderTopics(tabRoot, project);
   else if (activeTab === "leads") renderLeads(tabRoot, project);
   else if (activeTab === "assets") renderAssets(tabRoot, project);
+  else if (activeTab === "ingest") renderIngest(tabRoot, project);
 }
 
 function byProject(items, project) {
@@ -379,6 +385,79 @@ function renderAssets(root, project) {
       renderProjectSpace(document.getElementById("viewRoot"));
     } catch (error) {
       alert(`删除失败：${error.message}`);
+    }
+  }));
+}
+
+async function renderIngest(root, project) {
+  root.innerHTML = `<div class="loading">正在加载接口密钥…</div>`;
+  let keys = [];
+  try {
+    const data = await api.get(`/api/projects/${project.id}/ingest-keys`);
+    keys = data.ingestKeys || [];
+  } catch (error) {
+    root.innerHTML = `<div class="empty-state">加载失败：${esc(error.message)}</div>`;
+    return;
+  }
+
+  root.innerHTML = `
+    <div class="two-col">
+      <section class="form-card">
+        <h2>生成接口密钥</h2>
+        <form class="form-grid" id="ingestKeyForm">
+          <label class="wide">密钥名称<input name="name" required placeholder="例如：官网生产环境" /></label>
+          <button class="primary wide" type="submit">生成密钥</button>
+        </form>
+        <div id="newKeyBox"></div>
+        <div class="panel" style="margin-top:12px">
+          <h3>怎么用</h3>
+          <p class="small muted">把密钥放在你网站的<strong>后端</strong>（环境变量），有人访问/留资/下单时回传。密钥只显示一次，别放进前端页面。</p>
+          <pre style="white-space:pre-wrap;word-break:break-all;font-family:var(--font-mono,monospace);font-size:12px;background:var(--surface-0,#f5f7fa);padding:10px;border-radius:8px">POST &lt;运营平台域名&gt;/api/ingest/metrics
+X-Ingest-Key: ik_live_…
+{ "date":"2026-07-06","source":"官网","visits":1200,"orders":5,"revenue":4200 }</pre>
+          <p class="small muted">完整字段与示例见 docs/ingest-api-spec.md。</p>
+        </div>
+      </section>
+      <section class="card stack">
+        <div class="row"><h2>已有密钥</h2><span class="tag blue">${keys.length} 把</span></div>
+        <div class="list">
+          ${keys.length ? keys.map((k) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(k.name)}</h3><span class="tag ${k.status === "启用" ? "green" : "red"}">${esc(k.status)}</span></div>
+              <p class="small">前缀：${esc(k.prefix)}…｜最近使用：${k.lastUsedAt ? esc(formatDateTime(k.lastUsedAt)) : "从未"}</p>
+              <div class="button-row"><button class="danger small" type="button" data-revoke="${esc(k.id)}">吊销</button></div>
+            </article>
+          `).join("") : `<div class="empty">还没有密钥，生成一把给你的网站用。</div>`}
+        </div>
+      </section>
+    </div>
+  `;
+
+  root.querySelector("#ingestKeyForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const res = await api.post(`/api/projects/${project.id}/ingest-keys`, data);
+      form.reset();
+      root.querySelector("#newKeyBox").innerHTML = `
+        <div class="panel" style="margin-top:12px;border-color:var(--border-warning,#d98a00)">
+          <h3>密钥已生成（只显示这一次）</h3>
+          <p class="small">请立刻复制保存，离开本页后无法再查看：</p>
+          <code style="display:block;word-break:break-all;padding:10px;background:var(--surface-0,#f5f7fa);border-radius:8px">${esc(res.key)}</code>
+        </div>`;
+    } catch (error) {
+      alert(`生成失败：${error.message}`);
+    }
+  });
+
+  $all("[data-revoke]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    if (!confirm("吊销后，用这把密钥的回传会立即失败。确认吊销？")) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/ingest-keys/${btn.dataset.revoke}`);
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`吊销失败：${error.message}`);
     }
   }));
 }

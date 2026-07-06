@@ -61,6 +61,7 @@ function defaultDatabase() {
     settings: defaultSettings(),
     aiCostLogs: [],
     leads: [],
+    ingestKeys: [],
     auditLogs: []
   };
 }
@@ -200,6 +201,7 @@ function normalizeDatabase(db) {
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
   db.jobs ||= [];
+  db.ingestKeys ||= [];
   db.metricSnapshots ||= [];
   db.publishRecords ||= [];
   db.retroReports ||= [];
