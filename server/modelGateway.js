@@ -1,5 +1,19 @@
 const { config } = require("./config");
 const { id, readDatabase, transaction } = require("./db");
+const { goalHint } = require("./goals-catalog");
+
+// 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
+function goalOf(input) {
+  const context = input || {};
+  return context.goal || context.project?.shortTermGoal || "";
+}
+
+function goalDirective(input) {
+  const goal = goalOf(input);
+  if (!goal) return "";
+  const hint = goalHint(goal);
+  return `本阶段运营目标：${goal}${hint ? `（${hint}）` : ""}。请让全部产出都服务这个目标——选题角度、钩子和转化引导都要围绕它。`;
+}
 
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const MAX_OUTPUT_TOKENS = 2000;
@@ -136,15 +150,17 @@ function userPromptForTask(taskType, input) {
   const context = input || {};
   if (taskType === "选题生成") {
     return [
-      "请基于以下项目资料生成 3 个可运营选题，不能使用绝对承诺或违规表达。",
+      goalDirective(context),
+      "请基于以下项目资料生成可运营选题，不能使用绝对承诺或违规表达。",
       JSON.stringify(context, null, 2)
-    ].join("\n\n");
+    ].filter(Boolean).join("\n\n");
   }
   if (taskType === "文案生成") {
     return [
+      goalDirective(context),
       "请基于以下项目、知识库和选题生成可进入审核的内容草稿。",
       JSON.stringify(context, null, 2)
-    ].join("\n\n");
+    ].filter(Boolean).join("\n\n");
   }
   return JSON.stringify(context, null, 2);
 }
@@ -229,15 +245,30 @@ function estimateTokens(text) {
   return Math.max(120, Math.ceil(String(text || "").length / 1.6));
 }
 
+// Mock 也按目标走一套钩子/引导，让「联动」在 Mock 下就能看出来。
+const MOCK_GOAL_FLAVOR = {
+  品牌曝光: { hook: "这件事 90% 的人都理解错了", cta: "转发给需要的朋友", priority: "中" },
+  获取用户: { hook: "别只看价格，这 3 点更关键", cta: "关注我，后面还有干货", priority: "高" },
+  获取线索: { hook: "免费整理了一份判断清单", cta: "评论「清单」或私信领取", priority: "高" },
+  获取订单: { hook: "同样的需求，别人是这样解决的", cta: "点这里预约，本周还有名额", priority: "高" },
+  入驻合作: { hook: "为什么越来越多机构选择和我们共建", cta: "渠道/机构合作，私信洽谈", priority: "中" },
+  复购转介: { hook: "老客户专属：这次给你留了权益", cta: "带朋友一起来，双方都有礼", priority: "中" }
+};
+
+function mockFlavor(goal) {
+  return MOCK_GOAL_FLAVOR[goal] || { hook: "别只看表面，这 3 点更关键", cta: "私信咨询，我们帮你梳理清楚", priority: "中" };
+}
+
 function mockOutput(taskType, input) {
   if (taskType === "选题生成") {
     const project = input?.project || {};
-    const focus = project.stageFocus || project.businessGoal || "咨询";
+    const goal = goalOf(input) || project.stageFocus || project.businessGoal || "获取用户";
+    const flavor = mockFlavor(goal);
     return {
       topics: [
-        topicOutput(`${project.name || "项目"}用户最容易忽略的 3 个判断标准`, "正在比较方案的用户", focus, "小红书", "不知道如何判断服务是否靠谱", "别只看价格，这 3 点更关键", "私信领取判断清单", "高"),
-        topicOutput(`${project.name || "项目"}用户最常问的 5 个问题`, "首次咨询用户", "咨询", "视频号", "担心踩坑，想先了解流程", "你问得最多的问题，我们一次讲清楚", "评论问题获取初步建议", "中"),
-        topicOutput(`一个真实案例看懂${project.name || "项目"}怎么落地`, "有明确需求用户", "成交/订单", "公众号", "缺少信任和案例证明", "同样的需求，别人是这样解决的", "预约一次初步沟通", "高")
+        topicOutput(`${project.name || "项目"}用户最容易忽略的 3 个判断标准`, "正在比较方案的用户", goal, "小红书", "不知道如何判断服务是否靠谱", flavor.hook, flavor.cta, flavor.priority),
+        topicOutput(`${project.name || "项目"}用户最常问的 5 个问题`, "首次接触用户", goal, "视频号", "担心踩坑，想先了解清楚", flavor.hook, flavor.cta, "中"),
+        topicOutput(`一个真实案例看懂${project.name || "项目"}怎么落地`, "有明确需求用户", goal, "公众号", "缺少信任和案例证明", flavor.hook, flavor.cta, flavor.priority)
       ]
     };
   }
@@ -260,13 +291,15 @@ function mockOutput(taskType, input) {
   }
   const topic = input?.topic || {};
   const platform = input?.platform || "小红书";
+  const goal = goalOf(input) || input?.project?.shortTermGoal || "获取用户";
+  const flavor = mockFlavor(goal);
   const title = topic.title ? `${platform}：${topic.title}` : "AI 生成内容草稿";
   const painPoint = topic.painPoint || "用户还没找到靠谱的判断标准";
-  const hook = topic.hook || "别只看表面，这 3 点更关键";
-  const cta = topic.cta || "私信咨询，我们帮你梳理清楚";
+  const hook = topic.hook || flavor.hook;
+  const cta = topic.cta || flavor.cta;
   return {
     title,
-    body: `${hook}\n\n很多人卡在：${painPoint}。\n\n结合项目知识库，给你 3 步建议：先明确需求，再对比方案，最后核实服务细节。\n\n${cta}`,
+    body: `${hook}\n\n很多人卡在：${painPoint}。\n\n结合项目知识库，给你 3 步建议：先明确需求，再对比方案，最后核实服务细节。\n\n（本阶段目标：${goal}）${cta}`,
     script: `开头 3 秒：${hook}；中段拆解：${painPoint}；结尾引导：${cta}`,
     coverPrompt: `简洁专业封面，突出关键词“${topic.title || "痛点教育"}”，避免夸张承诺。`
   };

@@ -210,6 +210,8 @@ function normalizeDatabase(db) {
     if (!project.businessGoals.length) project.businessGoals = ["咨询"];
     project.stageFocus ||= project.businessGoals[0] || project.businessGoal || "咨询";
     project.businessGoal = project.stageFocus;
+    // 本阶段短期目标：由用户（决策者）在项目上挑选，驱动 AI 选题/文案方向。
+    if (!project.shortTermGoal) project.shortTermGoal = "获取用户";
   });
   return db;
 }

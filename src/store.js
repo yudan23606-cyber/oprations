@@ -21,7 +21,8 @@ export const state = {
   auditLogs: [],
   modelRoutes: [],
   templates: [],
-  settings: {}
+  settings: {},
+  goalOptions: []
 };
 
 export const session = {
@@ -122,7 +123,8 @@ export async function loadBootstrap() {
     auditLogs: payload.auditLogs || [],
     modelRoutes: payload.modelRoutes || [],
     templates: payload.templates || [],
-    settings: payload.settings || {}
+    settings: payload.settings || {},
+    goalOptions: payload.goalOptions || []
   });
   session.connected = true;
   session.error = "";

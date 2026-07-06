@@ -43,12 +43,20 @@ function byProject(items, project) {
   return items.filter((item) => item.projectId === project.id);
 }
 
+function goalOptionsWith(current) {
+  const opts = [...(state.goalOptions || [])];
+  if (current && !opts.includes(current)) opts.unshift(current);
+  return opts;
+}
+
 function renderOverview(root, project) {
   const knowledge = byProject(state.knowledgeBase, project);
   const topics = byProject(state.topics, project).filter((item) => item.status !== "已删除" && item.status !== "已拒绝");
   const contents = byProject(state.contentItems, project);
   const workflows = byProject(state.workflows, project);
   const cost = byProject(state.aiCostLogs, project).reduce((sum, item) => sum + Number(item.cost || 0), 0);
+  const currentGoal = project.shortTermGoal || "获取用户";
+  const goalOpts = goalOptionsWith(currentGoal);
 
   root.innerHTML = `
     <section class="card stack">
@@ -65,7 +73,18 @@ function renderOverview(root, project) {
         <div class="metric"><span>内容总数</span><strong>${contents.length}</strong></div>
         <div class="metric"><span>工作流</span><strong>${workflows.length}</strong></div>
         <div class="metric"><span>AI 成本</span><strong>¥${cost.toFixed(2)}</strong></div>
-        <div class="metric"><span>阶段重点</span><strong>${esc(project.stageFocus || project.businessGoal || "咨询")}</strong></div>
+        <div class="metric"><span>本阶段目标</span><strong>${esc(currentGoal)}</strong></div>
+      </div>
+      <div class="panel">
+        <div class="row">
+          <div>
+            <h3>本阶段短期目标</h3>
+            <p class="small muted">方向由你定：选好目标后，AI 出选题、写文案都会围绕它。随时可切换。</p>
+          </div>
+          <select id="goalSelect" class="goal-select">
+            ${goalOpts.map((g) => `<option ${g === currentGoal ? "selected" : ""}>${esc(g)}</option>`).join("")}
+          </select>
+        </div>
       </div>
       <div class="panel">
         <h3>禁止表达</h3>
@@ -81,6 +100,18 @@ function renderOverview(root, project) {
       </div>` : ""}
     </section>
   `;
+
+  root.querySelector("#goalSelect")?.addEventListener("change", async (event) => {
+    const value = event.currentTarget.value;
+    try {
+      const response = await api.patch(`/api/projects/${project.id}`, { shortTermGoal: value });
+      const index = state.projects.findIndex((item) => item.id === project.id);
+      if (index >= 0) state.projects[index] = response.project;
+      document.dispatchEvent(new CustomEvent("ops:refresh"));
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  });
 
   const deleteBtn = root.querySelector("#deleteProjectBtn");
   if (deleteBtn) {
@@ -148,6 +179,8 @@ function renderTopics(root, project) {
   if (editingTopicId && !editing) editingTopicId = null;
   const v = (field) => esc(editing ? (editing[field] || "") : "");
   const canDelete = isSuperAdmin();
+  const topicGoal = (editing && editing.goal) || project.shortTermGoal || "获取用户";
+  const topicGoalOpts = goalOptionsWith(topicGoal);
 
   root.innerHTML = `
     <div class="two-col">
@@ -157,6 +190,7 @@ function renderTopics(root, project) {
           <label class="wide">选题标题<input name="title" required value="${v("title")}" /></label>
           <label>目标用户<input name="targetUser" required value="${v("targetUser")}" /></label>
           <label>适合平台<select name="platform">${["小红书", "抖音", "视频号", "公众号", "朋友圈", "社群"].map((p) => `<option ${editing && editing.platform === p ? "selected" : ""}>${p}</option>`).join("")}</select></label>
+          <label>本条目标<select name="goal">${topicGoalOpts.map((g) => `<option ${g === topicGoal ? "selected" : ""}>${esc(g)}</option>`).join("")}</select></label>
           <label class="wide">用户痛点<input name="painPoint" required value="${v("painPoint")}" /></label>
           <label class="wide">开头钩子<input name="hook" required value="${v("hook")}" /></label>
           <label class="wide">转化引导<input name="cta" required value="${v("cta")}" /></label>

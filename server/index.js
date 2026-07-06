@@ -12,6 +12,7 @@ const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("
 const jobs = require("./jobs");
 const scheduler = require("./scheduler");
 const gates = require("./gates");
+const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -159,7 +160,8 @@ async function route(req, res, cors) {
       auditLogs: scopedAuditLogs(user, db).slice(0, 200),
       modelRoutes: db.modelRoutes,
       templates: db.templates,
-      settings: publicSettings(db.settings)
+      settings: publicSettings(db.settings),
+      goalOptions: goalValues()
     }, cors);
     return;
   }
@@ -183,6 +185,7 @@ async function route(req, res, cors) {
         businessGoal: body.stageFocus || body.businessGoal || "咨询",
         businessGoals: Array.isArray(body.businessGoals) && body.businessGoals.length ? body.businessGoals : [body.stageFocus || body.businessGoal || "咨询"],
         stageFocus: body.stageFocus || body.businessGoal || "咨询",
+        shortTermGoal: body.shortTermGoal || DEFAULT_GOAL,
         brandTone: body.brandTone || "专业、真实、克制",
         forbiddenWords: body.forbiddenWords || "包过、保证、最低价、官方指定",
         ownerId: user.id,
@@ -531,7 +534,7 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
     const project = transaction((db) => {
       const item = db.projects.find((projectItem) => projectItem.id === projectId);
       if (!item) return null;
-      updateFields(item, body, ["name", "type", "description", "targetUsers", "businessGoal", "businessGoals", "stageFocus", "brandTone", "forbiddenWords", "status"]);
+      updateFields(item, body, ["name", "type", "description", "targetUsers", "businessGoal", "businessGoals", "stageFocus", "shortTermGoal", "brandTone", "forbiddenWords", "status"]);
       item.updatedAt = new Date().toISOString();
       return item;
     });
