@@ -78,6 +78,7 @@ function cardHtml(card, focused) {
       </div>
       <h3>${esc(card.title)}</h3>
       <p class="review-preview muted">${esc(card.preview || "（无预览内容）")}</p>
+      ${card.assetSuggestion ? `<p class="small"><span class="tag gold">素材</span> ${esc(card.assetSuggestion)}</p>` : ""}
       <button class="ghost small" type="button" data-expand>展开全文</button>
       <div class="review-card-actions">
         <button class="primary" type="button" data-approve="${esc(card.id)}" data-kind="${esc(card.kind)}">通过</button>

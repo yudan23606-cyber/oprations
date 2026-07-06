@@ -836,6 +836,7 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
           body: ai.output.body || "",
           script: ai.output.script || "",
           coverText: ai.output.coverPrompt || ai.output.coverText || "",
+          assetSuggestion: ai.output.assetSuggestion || "",
           source: ai.source,
           reviewer: job.payload.reviewerName || "",
           createdAt: new Date().toISOString()
@@ -931,6 +932,7 @@ function routeReviewQueue(req, res, cors, user, url) {
       projectName: projectName(item.projectId),
       title: item.title,
       preview: String(item.body || item.script || "").slice(0, 160),
+      assetSuggestion: item.assetSuggestion || "",
       risk: item.risk || {},
       source: item.source || "real",
       createdAt: item.createdAt
@@ -945,6 +947,7 @@ function routeReviewQueue(req, res, cors, user, url) {
       projectName: projectName(item.projectId),
       title: item.title,
       preview: String(item.body || item.script || "").slice(0, 160),
+      assetSuggestion: item.assetSuggestion || "",
       risk: item.risk || {},
       source: item.source || "real",
       createdAt: item.createdAt
@@ -1183,6 +1186,7 @@ jobs.registerHandler("content.revise", async (job) => {
     body: ai.output.body || "",
     script: ai.output.script || "",
     coverText: ai.output.coverPrompt || ai.output.coverText || "",
+    assetSuggestion: ai.output.assetSuggestion || "",
     source: ai.source,
     risk,
     status: gates.initialContentStatus(db.settings, { riskLevel: risk.level, source: ai.source }),

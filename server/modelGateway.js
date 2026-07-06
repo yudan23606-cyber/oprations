@@ -15,6 +15,23 @@ function goalDirective(input) {
   return `本阶段运营目标：${goal}${hint ? `（${hint}）` : ""}。请让全部产出都服务这个目标——选题角度、钩子和转化引导都要围绕它。`;
 }
 
+// 找素材 → 出内容：写文案时把项目的知识库资料 + 可用素材清单一起喂给模型，
+// 让内容基于真实资料，而不是凭空编。
+function materialsFor(input) {
+  const projectId = input?.project?.id;
+  if (!projectId) return { knowledge: [], assets: [] };
+  const db = readDatabase();
+  const knowledge = db.knowledgeBase
+    .filter((item) => item.projectId === projectId && item.status !== "停用")
+    .slice(0, 12)
+    .map((item) => ({ category: item.category, title: item.title, content: item.content }));
+  const assets = db.assets
+    .filter((item) => item.projectId === projectId)
+    .slice(0, 20)
+    .map((item) => ({ title: item.title, type: item.assetType, usageRight: item.usageRight }));
+  return { knowledge, assets };
+}
+
 // 复盘时把"当前目标 + 可选目标"喂给模型，让它给出方向级建议（保持/调整）。
 function retroDirective(input) {
   const goal = goalOf(input);
@@ -150,7 +167,7 @@ function systemPromptForTask(taskType) {
   if (taskType === "数据复盘") {
     return "你是运营数据分析师。只输出 JSON。JSON 格式：{\"summary\":\"\",\"nextTopics\":[\"\"],\"stopDoing\":[\"\"],\"goalSuggestion\":{\"action\":\"保持|调整\",\"recommendedGoal\":\"\",\"reason\":\"\"}}。goalSuggestion 用于判断下阶段运营方向该保持还是调整；recommendedGoal 必须从用户给出的可选目标里选，reason 用一句话说明依据。";
   }
-  return "你是多平台内容运营 AI。只输出 JSON。JSON 格式：{\"title\":\"\",\"body\":\"\",\"script\":\"\",\"coverPrompt\":\"\"}。";
+  return "你是多平台内容运营 AI。只输出 JSON。JSON 格式：{\"title\":\"\",\"body\":\"\",\"script\":\"\",\"coverPrompt\":\"\",\"assetSuggestion\":\"\"}。只依据提供的知识库资料，不要编造价格、承诺或案例；assetSuggestion 从「可用素材」清单里点名一个最该配的素材，没有合适的就留空。";
 }
 
 function userPromptForTask(taskType, input) {
@@ -164,10 +181,11 @@ function userPromptForTask(taskType, input) {
     ].filter(Boolean).join("\n\n");
   }
   if (taskType === "文案生成") {
+    const materials = materialsFor(context);
     return [
       goalDirective(context),
-      "请基于以下项目、知识库和选题生成可进入审核的内容草稿。",
-      JSON.stringify(context, null, 2)
+      "请基于以下项目、选题、知识库资料和可用素材生成可进入审核的内容草稿。只使用提供的资料，不要编造价格、承诺或案例；需要配图/素材时从「可用素材」里点名。",
+      JSON.stringify({ ...context, 知识库: materials.knowledge, 可用素材: materials.assets }, null, 2)
     ].filter(Boolean).join("\n\n");
   }
   if (taskType === "数据复盘") {
@@ -311,15 +329,20 @@ function mockOutput(taskType, input) {
   const platform = input?.platform || "小红书";
   const goal = goalOf(input) || input?.project?.shortTermGoal || "获取用户";
   const flavor = mockFlavor(goal);
+  const materials = materialsFor(input);
+  const kb = materials.knowledge[0];
+  const assetName = materials.assets[0]?.title || "";
   const title = topic.title ? `${platform}：${topic.title}` : "AI 生成内容草稿";
   const painPoint = topic.painPoint || "用户还没找到靠谱的判断标准";
   const hook = topic.hook || flavor.hook;
   const cta = topic.cta || flavor.cta;
+  const grounding = kb ? `结合我们的《${kb.title}》：${String(kb.content).slice(0, 40)}…\n\n` : "";
   return {
     title,
-    body: `${hook}\n\n很多人卡在：${painPoint}。\n\n结合项目知识库，给你 3 步建议：先明确需求，再对比方案，最后核实服务细节。\n\n（本阶段目标：${goal}）${cta}`,
+    body: `${hook}\n\n很多人卡在：${painPoint}。\n\n${grounding}给你 3 步建议：先明确需求，再对比方案，最后核实服务细节。\n\n（本阶段目标：${goal}）${cta}`,
     script: `开头 3 秒：${hook}；中段拆解：${painPoint}；结尾引导：${cta}`,
-    coverPrompt: `简洁专业封面，突出关键词“${topic.title || "痛点教育"}”，避免夸张承诺。`
+    coverPrompt: `简洁专业封面，突出关键词“${topic.title || "痛点教育"}”，避免夸张承诺。`,
+    assetSuggestion: assetName ? `建议配：${assetName}` : ""
   };
 }
 
