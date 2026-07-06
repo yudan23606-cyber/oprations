@@ -148,6 +148,34 @@ async function route(req, res, cors) {
     return;
   }
 
+  // 任何登录用户都能改自己的密码：校验旧密码 + 新密码强度。
+  if (req.method === "POST" && pathname === "/api/me/password") {
+    const body = await parseBody(req);
+    const current = String(body.currentPassword || "");
+    const next = String(body.newPassword || "");
+    if (next.length < 8) {
+      sendJson(res, 400, { error: "新密码至少 8 位" }, cors);
+      return;
+    }
+    const dbUser = readDatabase().users.find((item) => item.id === user.id);
+    if (!dbUser || !verifyPassword(current, dbUser.passwordHash)) {
+      sendJson(res, 400, { error: "当前密码不正确" }, cors);
+      return;
+    }
+    if (next === current) {
+      sendJson(res, 400, { error: "新密码不能与当前密码相同" }, cors);
+      return;
+    }
+    transaction((db) => {
+      const target = db.users.find((item) => item.id === user.id);
+      target.passwordHash = hashPassword(next);
+      target.passwordUpdatedAt = new Date().toISOString();
+    });
+    auditLog({ userId: user.id, action: "password.change", resourceType: "user", resourceId: user.id, ip: req.socket.remoteAddress });
+    sendJson(res, 200, { ok: true }, cors);
+    return;
+  }
+
   if (req.method === "GET" && pathname === "/api/bootstrap") {
     const db = readDatabase();
     const allowed = accessibleProjectIds(user, db);

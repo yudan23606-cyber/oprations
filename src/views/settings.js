@@ -1,19 +1,58 @@
 import { esc, formatDateTime } from "../render.js";
 import { api, isSuperAdmin, state } from "../store.js";
 
+const passwordCard = `
+  <section class="card stack">
+    <h2>修改密码</h2>
+    <form class="form-grid" id="passwordForm">
+      <label>当前密码<input name="currentPassword" type="password" required autocomplete="current-password" /></label>
+      <label>新密码<input name="newPassword" type="password" required minlength="8" autocomplete="new-password" placeholder="至少 8 位" /></label>
+      <label>确认新密码<input name="confirmPassword" type="password" required minlength="8" autocomplete="new-password" /></label>
+      <button class="primary wide" type="submit">更新密码</button>
+    </form>
+    <p class="small muted">默认密码 admin/admin123 务必尽快改掉，部署到公网前更要改。</p>
+  </section>
+`;
+
+function bindPasswordForm(root) {
+  const form = root.querySelector("#passwordForm");
+  if (!form) return;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const target = event.currentTarget;
+    const data = Object.fromEntries(new FormData(target));
+    if (data.newPassword !== data.confirmPassword) {
+      alert("两次输入的新密码不一致");
+      return;
+    }
+    try {
+      await api.post("/api/me/password", { currentPassword: data.currentPassword, newPassword: data.newPassword });
+      target.reset();
+      alert("密码已更新，请牢记新密码。");
+    } catch (error) {
+      alert(`修改失败：${error.message}`);
+    }
+  });
+}
+
 export function renderSettings(root) {
   if (!isSuperAdmin()) {
     root.innerHTML = `
-      <section class="card stack">
-        <h2>系统设置</h2>
-        <p class="muted">只有超级管理员可以查看和修改系统设置、用户和模型路由。</p>
-      </section>
+      <div class="stack">
+        ${passwordCard}
+        <section class="card stack">
+          <h2>系统设置</h2>
+          <p class="muted">其余系统设置（用户、模型路由、审核开关）仅超级管理员可见。</p>
+        </section>
+      </div>
     `;
+    bindPasswordForm(root);
     return;
   }
 
   root.innerHTML = `
-    <div class="two-col">
+    ${passwordCard}
+    <div class="two-col" style="margin-top:14px">
       <section class="form-card">
         <div class="toolbar"><h2>用户管理</h2></div>
         <form class="form-grid" id="userForm">
@@ -65,6 +104,7 @@ export function renderSettings(root) {
   `;
 
   renderUsersList(root);
+  bindPasswordForm(root);
 
   const settingsForm = root.querySelector("#settingsForm");
   settingsForm.apiMode.value = state.settings.apiMode || "mock";
