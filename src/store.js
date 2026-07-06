@@ -1,4 +1,15 @@
-const API_BASE = "http://127.0.0.1:8787";
+// API_BASE 自适应部署位置：
+// - 本地开发（localhost / 127.0.0.1）：直连后端 8787。
+// - 线上：从本模块自身的 URL 推出挂载前缀（如 /operation），走同源反向代理，
+//   所以放在任意子路径下都成立，不用改代码。nginx 再把 <前缀>/api/ 反代到 8787。
+function resolveApiBase() {
+  const host = location.hostname;
+  if (host === "127.0.0.1" || host === "localhost") return "http://127.0.0.1:8787";
+  // 例：https://mypaida.com/operation/src/store.js -> https://mypaida.com/operation
+  return new URL("..", import.meta.url).href.replace(/\/$/, "");
+}
+
+const API_BASE = resolveApiBase();
 const TOKEN_KEY = "opsPlatform:token";
 const UI_KEY = "opsPlatform:ui";
 
