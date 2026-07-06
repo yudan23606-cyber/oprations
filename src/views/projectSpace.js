@@ -10,6 +10,7 @@ const TABS = [
 ];
 
 let activeTab = "overview";
+let editingTopicId = null;
 
 export function renderProjectSpace(root) {
   const project = currentProject();
@@ -139,29 +140,44 @@ function renderKnowledge(root, project) {
   });
 }
 
+const TOPIC_STATUS_TAG = { 使用中: "green", 备选: "gold", 已拒绝: "red", 已废弃: "red" };
+
 function renderTopics(root, project) {
-  const items = byProject(state.topics, project).filter((item) => item.status !== "已删除");
+  const items = byProject(state.topics, project).filter((item) => item.status !== "已删除" && item.status !== "已废弃");
+  const editing = editingTopicId ? items.find((item) => item.id === editingTopicId) : null;
+  if (editingTopicId && !editing) editingTopicId = null;
+  const v = (field) => esc(editing ? (editing[field] || "") : "");
+  const canDelete = isSuperAdmin();
+
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
-        <div class="row"><h2>新增选题</h2><button class="secondary" type="button" id="aiTopicsBtn" ${session.connected ? "" : "disabled"}>AI 生成 3 个选题</button></div>
+        <div class="row"><h2>${editing ? "编辑选题" : "新增选题"}</h2>${editing ? "" : `<button class="secondary" type="button" id="aiTopicsBtn" ${session.connected ? "" : "disabled"}>AI 生成 3 个选题</button>`}</div>
         <form class="form-grid" id="topicForm">
-          <label class="wide">选题标题<input name="title" required /></label>
-          <label>目标用户<input name="targetUser" required /></label>
-          <label class="wide">用户痛点<input name="painPoint" required /></label>
-          <label class="wide">开头钩子<input name="hook" required /></label>
-          <label class="wide">转化引导<input name="cta" required /></label>
-          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>加入选题库（进入审核队列）</button>
+          <label class="wide">选题标题<input name="title" required value="${v("title")}" /></label>
+          <label>目标用户<input name="targetUser" required value="${v("targetUser")}" /></label>
+          <label>适合平台<select name="platform">${["小红书", "抖音", "视频号", "公众号", "朋友圈", "社群"].map((p) => `<option ${editing && editing.platform === p ? "selected" : ""}>${p}</option>`).join("")}</select></label>
+          <label class="wide">用户痛点<input name="painPoint" required value="${v("painPoint")}" /></label>
+          <label class="wide">开头钩子<input name="hook" required value="${v("hook")}" /></label>
+          <label class="wide">转化引导<input name="cta" required value="${v("cta")}" /></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>${editing ? "保存修改" : "加入选题库（进入审核队列）"}</button>
+          ${editing ? `<button class="ghost wide" type="button" id="cancelEditBtn">取消编辑</button>` : ""}
         </form>
       </section>
       <section class="card stack">
         <div class="row"><h2>选题库</h2><span class="tag blue">${items.length} 条</span></div>
         <div class="list">
           ${items.length ? items.map((item) => `
-            <article class="list-item">
-              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag ${item.status === "使用中" ? "green" : "gold"}">${esc(item.status)}</span></div>
+            <article class="list-item ${item.id === editingTopicId ? "focused" : ""}">
+              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag ${TOPIC_STATUS_TAG[item.status] || "gold"}">${esc(item.status)}</span></div>
               <p class="muted">${esc(item.hook)}</p>
-              <p class="small">痛点：${esc(item.painPoint)}</p>
+              <p class="small">平台：${esc(item.platform || "-")}｜目标用户：${esc(item.targetUser || "-")}</p>
+              <p class="small">痛点：${esc(item.painPoint || "-")}</p>
+              <p class="small">引导：${esc(item.cta || "-")}</p>
+              <div class="button-row">
+                <button class="ghost small" type="button" data-edit="${esc(item.id)}">编辑</button>
+                ${canDelete ? `<button class="danger small" type="button" data-del="${esc(item.id)}">删除</button>` : ""}
+              </div>
             </article>
           `).join("") : `<div class="empty">暂无选题，新建选题会自动进入审核队列。</div>`}
         </div>
@@ -174,13 +190,24 @@ function renderTopics(root, project) {
     const form = event.currentTarget;
     const data = Object.fromEntries(new FormData(form));
     try {
-      const response = await api.post(`/api/projects/${project.id}/topics`, data);
-      state.topics.unshift(response.item);
-      form.reset();
+      if (editingTopicId) {
+        const response = await api.patch(`/api/projects/${project.id}/topics/${editingTopicId}`, data);
+        const index = state.topics.findIndex((item) => item.id === editingTopicId);
+        if (index >= 0) state.topics[index] = response.item;
+        editingTopicId = null;
+      } else {
+        const response = await api.post(`/api/projects/${project.id}/topics`, data);
+        state.topics.unshift(response.item);
+      }
       renderProjectSpace(document.getElementById("viewRoot"));
     } catch (error) {
       alert(`保存失败：${error.message}`);
     }
+  });
+
+  root.querySelector("#cancelEditBtn")?.addEventListener("click", () => {
+    editingTopicId = null;
+    renderProjectSpace(document.getElementById("viewRoot"));
   });
 
   root.querySelector("#aiTopicsBtn")?.addEventListener("click", async () => {
@@ -192,10 +219,29 @@ function renderTopics(root, project) {
       alert(`生成失败：${error.message}`);
     }
   });
+
+  $all("[data-edit]", root).forEach((btn) => btn.addEventListener("click", () => {
+    editingTopicId = btn.dataset.edit;
+    renderProjectSpace(document.getElementById("viewRoot"));
+  }));
+
+  $all("[data-del]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const topic = state.topics.find((item) => item.id === btn.dataset.del);
+    if (!confirm(`确认删除选题「${topic?.title || ""}」？`)) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/topics/${btn.dataset.del}`);
+      state.topics = state.topics.filter((item) => item.id !== btn.dataset.del);
+      if (editingTopicId === btn.dataset.del) editingTopicId = null;
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`删除失败：${error.message}`);
+    }
+  }));
 }
 
 function renderLeads(root, project) {
   const items = byProject(state.leads, project);
+  const canDelete = isSuperAdmin();
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
@@ -214,6 +260,7 @@ function renderLeads(root, project) {
             <article class="list-item">
               <div class="item-top"><h3>${esc(item.demand)}</h3><span class="tag gold">${esc(item.status)}</span></div>
               <p class="small">${esc(item.sourcePlatform)} · ${esc(item.contact || "未填写联系方式")}</p>
+              ${canDelete ? `<div class="button-row"><button class="danger small" type="button" data-del="${esc(item.id)}">删除</button></div>` : ""}
             </article>
           `).join("") : `<div class="empty">暂无线索。</div>`}
         </div>
@@ -234,10 +281,23 @@ function renderLeads(root, project) {
       alert(`保存失败：${error.message}`);
     }
   });
+
+  $all("[data-del]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const lead = state.leads.find((item) => item.id === btn.dataset.del);
+    if (!confirm(`确认删除线索「${lead?.demand || ""}」？`)) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/leads/${btn.dataset.del}`);
+      state.leads = state.leads.filter((item) => item.id !== btn.dataset.del);
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`删除失败：${error.message}`);
+    }
+  }));
 }
 
 function renderAssets(root, project) {
   const items = byProject(state.assets, project);
+  const canDelete = isSuperAdmin();
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
@@ -254,6 +314,7 @@ function renderAssets(root, project) {
           ${items.length ? items.map((item) => `
             <article class="list-item">
               <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag">${esc(item.usageRight)}</span></div>
+              ${canDelete ? `<div class="button-row"><button class="danger small" type="button" data-del="${esc(item.id)}">删除</button></div>` : ""}
             </article>
           `).join("") : `<div class="empty">暂无素材。</div>`}
         </div>
@@ -274,4 +335,16 @@ function renderAssets(root, project) {
       alert(`保存失败：${error.message}`);
     }
   });
+
+  $all("[data-del]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const asset = state.assets.find((item) => item.id === btn.dataset.del);
+    if (!confirm(`确认删除素材「${asset?.title || ""}」？`)) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/assets/${btn.dataset.del}`);
+      state.assets = state.assets.filter((item) => item.id !== btn.dataset.del);
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`删除失败：${error.message}`);
+    }
+  }));
 }
