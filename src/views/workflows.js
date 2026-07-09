@@ -23,6 +23,11 @@ export function renderWorkflows(root) {
             </div>
           </label>
           <p class="small muted" style="grid-column:1/-1;margin:0">默认勾选"使用中"（已审核通过）的选题。不勾任何一条时，按"使用中"优先取 3 条。数据复盘类型可忽略此项。</p>
+          <label class="wide">目标平台（每条选题 × 勾选的平台，各出一版内容）
+            <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:6px">
+              ${["小红书", "抖音", "视频号", "公众号", "朋友圈", "社群"].map((p, i) => `<label style="display:flex;align-items:center;gap:6px;font-weight:400;cursor:pointer"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} />${p}</label>`).join("")}
+            </div>
+          </label>
           <label class="wide">触发方式<input name="trigger" value="手动运行" placeholder="手动运行 / daily@09:00 / 分 时 日 月 周" /></label>
           <p class="small muted">定时触发支持 daily@HH:mm，或标准 5 段 cron 表达式（分 时 日 月 周），系统每分钟检查一次。</p>
           <button class="primary wide" type="submit">创建工作流</button>
@@ -31,7 +36,7 @@ export function renderWorkflows(root) {
       <section class="card stack">
         <h2>说明</h2>
         <p class="muted"><strong>内容生成</strong>工作流会读取你<strong>已有的选题</strong>（优先"使用中"的），每条选题 × 每个平台生成一版内容、跑一遍风险预审，再进审核队列——它<strong>不新建选题</strong>。<strong>数据复盘</strong>工作流会读取近 14 天数据和已发布内容，产出复盘报告并进入审核队列。</p>
-        <p class="small muted">目标平台目前固定为 小红书 / 抖音 / 视频号。</p>
+        <p class="small muted">选题 × 平台 = 生成条数。例如勾 3 条选题 + 2 个平台，会生成 6 版内容。</p>
       </section>
     </div>
     <section class="table-card" style="margin-top:14px">
@@ -52,6 +57,7 @@ export function renderWorkflows(root) {
     const formData = new FormData(form);
     const data = Object.fromEntries(formData);
     data.topicIds = formData.getAll("topicIds");
+    data.targetPlatforms = formData.getAll("targetPlatforms");
     try {
       const response = await api.post(`/api/projects/${project.id}/workflows`, data);
       state.workflows.unshift(response.item);
