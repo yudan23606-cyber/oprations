@@ -16,7 +16,8 @@ export function renderWorkflows(root) {
         <form class="form-grid" id="workflowForm">
           <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 内容生产流水线" /></label>
           <label>类型<select name="type"><option value="内容生成">内容生成</option><option value="数据复盘">数据复盘</option></select></label>
-          <label>生成选题数<select name="topicCount"><option>2</option><option selected>3</option><option>4</option></select></label>
+          <label>取用选题数<select name="topicCount"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+          <p class="small muted" style="grid-column:1/-1;margin:0">从<strong>已有选题</strong>里取这么多条做成内容（优先"使用中"的选题）。工作流<strong>不新建选题</strong>——选题请在「项目空间 → 选题」里生成。</p>
           <label class="wide">触发方式<input name="trigger" value="手动运行" placeholder="手动运行 / daily@09:00 / 分 时 日 月 周" /></label>
           <p class="small muted">定时触发支持 daily@HH:mm，或标准 5 段 cron 表达式（分 时 日 月 周），系统每分钟检查一次。</p>
           <button class="primary wide" type="submit">创建工作流</button>
@@ -24,7 +25,8 @@ export function renderWorkflows(root) {
       </section>
       <section class="card stack">
         <h2>说明</h2>
-        <p class="muted">内容生成工作流会读取选题、生成多平台内容并跑一遍风险预审；数据复盘工作流会读取近 14 天数据和已发布内容，产出复盘报告并进入审核队列。</p>
+        <p class="muted"><strong>内容生成</strong>工作流会读取你<strong>已有的选题</strong>（优先"使用中"的），每条选题 × 每个平台生成一版内容、跑一遍风险预审，再进审核队列——它<strong>不新建选题</strong>。<strong>数据复盘</strong>工作流会读取近 14 天数据和已发布内容，产出复盘报告并进入审核队列。</p>
+        <p class="small muted">目标平台目前固定为 小红书 / 抖音 / 视频号。</p>
       </section>
     </div>
     <section class="table-card" style="margin-top:14px">
