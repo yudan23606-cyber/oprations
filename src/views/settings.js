@@ -79,6 +79,7 @@ export function renderSettings(root) {
       <form class="gate-form" id="gateForm">
         <label class="gate-row gate-master"><span><strong>全自动模式</strong><br /><span class="small muted">打开后所有环节自动流转，无需任何人工</span></span><input type="checkbox" name="autoMode" /></label>
         <label class="gate-row"><span>选题审核</span><input type="checkbox" name="gateTopic" /></label>
+        <label class="gate-row"><span>素材审核</span><input type="checkbox" name="gateMaterial" /></label>
         <label class="gate-row"><span>内容审核</span><input type="checkbox" name="gateContent" /></label>
         <label class="gate-row"><span>发布确认</span><input type="checkbox" name="gatePublish" /></label>
         <label class="gate-row"><span>复盘审核</span><input type="checkbox" name="gateRetro" /></label>
@@ -125,12 +126,13 @@ export function renderSettings(root) {
   const gates = state.settings.reviewGates || {};
   gateForm.autoMode.checked = state.settings.autoMode === true;
   gateForm.gateTopic.checked = gates.topic !== false;
+  gateForm.gateMaterial.checked = gates.material !== false;
   gateForm.gateContent.checked = gates.content !== false;
   gateForm.gatePublish.checked = gates.publish !== false;
   gateForm.gateRetro.checked = gates.retro !== false;
   const syncGateDisabled = () => {
     const auto = gateForm.autoMode.checked;
-    ["gateTopic", "gateContent", "gatePublish", "gateRetro"].forEach((name) => {
+    ["gateTopic", "gateMaterial", "gateContent", "gatePublish", "gateRetro"].forEach((name) => {
       gateForm[name].disabled = auto;
     });
   };
@@ -144,6 +146,7 @@ export function renderSettings(root) {
         autoMode: form.autoMode.checked,
         reviewGates: {
           topic: form.gateTopic.checked,
+          material: form.gateMaterial.checked,
           content: form.gateContent.checked,
           publish: form.gatePublish.checked,
           retro: form.gateRetro.checked

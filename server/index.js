@@ -31,7 +31,8 @@ function makePublishRecord(content) {
     platform: content.platform,
     publishedAt: new Date().toISOString(),
     method: "manual",
-    externalUrl: ""
+    externalUrl: "",
+    status: "等待人工发布"
   };
 }
 
@@ -39,7 +40,7 @@ function makePublishRecord(content) {
 function applyPublishGate(settings, content) {
   if (gates.shouldAutoPublish(settings, content)) {
     content.status = "已发布";
-    return makePublishRecord(content);
+    return { ...makePublishRecord(content), status: "发布成功", method: "auto" };
   }
   return null;
 }
@@ -68,6 +69,26 @@ function scopedAuditLogs(user, db) {
   const allowed = accessibleProjectIds(user, db);
   if (allowed === null) return db.auditLogs;
   return db.auditLogs.filter((log) => log.userId === user.id || (log.projectId && allowed.has(log.projectId)));
+}
+
+function recordExceptionTask({ projectId, workflowId, workflowRunId, node, type, error }) {
+  transaction((db) => {
+    db.exceptionTasks ||= [];
+    db.exceptionTasks.unshift({
+      id: id("ex"),
+      projectId,
+      workflowId,
+      workflowRunId,
+      node,
+      type,
+      error,
+      retryCount: 0,
+      recoverable: true,
+      status: "待处理",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -189,15 +210,22 @@ async function route(req, res, cors) {
       topics: db.topics.filter(inScope),
       contentItems: db.contentItems.filter(inScope),
       assets: db.assets.filter(inScope),
+      sourceDocuments: db.sourceDocuments.filter(inScope),
+      pendingKnowledgeItems: db.pendingKnowledgeItems.filter(inScope),
+      materialPacks: db.materialPacks.filter(inScope),
       workflows: db.workflows.filter(inScope),
       workflowRuns: db.workflowRuns.filter(inScope),
+      reviewRecords: db.reviewRecords.filter(inScope),
+      exceptionTasks: db.exceptionTasks.filter(inScope),
       aiCostLogs: db.aiCostLogs.filter(inScope),
       leads: db.leads.filter(inScope),
       metricSnapshots: db.metricSnapshots.filter(inScope),
       publishRecords: db.publishRecords.filter(inScope),
       retroReports: db.retroReports.filter(inScope),
       auditLogs: scopedAuditLogs(user, db).slice(0, 200),
-      modelRoutes: db.modelRoutes,
+      modelRoutes: requireRole(user, ROLES.SUPER_ADMIN) ? db.modelRoutes : [],
+      agents: db.agents.filter((item) => !item.projectId || allowed === null || allowed.has(item.projectId)),
+      aiModels: requireRole(user, ROLES.SUPER_ADMIN) ? db.aiModels : [],
       templates: db.templates,
       settings: publicSettings(db.settings),
       goalOptions: goalValues()
@@ -246,13 +274,13 @@ async function route(req, res, cors) {
     return;
   }
 
-  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics)$/);
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics|materials|source-documents|pending-knowledge|exceptions)$/);
   if (projectMatch) {
     await routeProjectCollection(req, res, cors, user, projectMatch[1], projectMatch[2]);
     return;
   }
 
-  const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics)\/([^/]+)$/);
+  const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(knowledge|topics|contents|leads|assets|costs|workflows|metrics|materials|source-documents|pending-knowledge|exceptions)\/([^/]+)$/);
   if (projectItemMatch) {
     await routeProjectItem(req, res, cors, user, projectItemMatch[1], projectItemMatch[2], projectItemMatch[3]);
     return;
@@ -342,6 +370,10 @@ async function route(req, res, cors) {
   }
 
   if (req.method === "GET" && pathname === "/api/model-routes") {
+    if (!requireRole(user, ROLES.SUPER_ADMIN)) {
+      forbidden(res, cors, user, "modelRoute:view", "modelRoute", "", req.socket.remoteAddress);
+      return;
+    }
     sendJson(res, 200, { modelRoutes: readDatabase().modelRoutes }, cors);
     return;
   }
@@ -439,24 +471,118 @@ async function routeKnowledgeFileImport(req, res, cors, user) {
     return;
   }
 
-  const item = transaction((db) => {
-    const created = {
-      id: id("kb"),
-      projectId,
-      category,
-      title,
-      content: content.trim(),
-      version: 1,
-      status: "启用",
-      sourceType: "file",
-      sourceFileName: filename,
-      updatedAt: new Date().toISOString()
-    };
-    db.knowledgeBase.unshift(created);
-    return created;
+  const db = readDatabase();
+  const project = db.projects.find((item) => item.id === projectId);
+  let organize;
+  try {
+    organize = await buildModelResult({
+      taskType: "知识整理",
+      input: { project, filename, category, title, rawText: content.trim() }
+    });
+  } catch (error) {
+    organize = fallbackKnowledgeOrganize({ filename, category, title, rawText: content.trim(), error: error.message });
+  }
+  const sourceDocument = {
+    id: id("srcdoc"),
+    projectId,
+    title,
+    fileType: extension,
+    source: "file",
+    sourceFileName: filename,
+    rawText: content.trim(),
+    version: 1,
+    processingStatus: "已整理待审核",
+    organizeModel: organize.route.modelName,
+    organizeProvider: organize.route.provider,
+    organizeResult: organize.output,
+    organizeError: organize.error || "",
+    createdBy: user.id,
+    createdAt: new Date().toISOString()
+  };
+  const pendingItems = normalizeKnowledgeCards(organize.output?.items || [], {
+    projectId,
+    sourceDocumentId: sourceDocument.id,
+    fallbackCategory: category
   });
-  auditLog({ userId: user.id, action: "import", resourceType: "knowledge", resourceId: item.id, projectId, detail: { filename, category }, ip: req.socket.remoteAddress });
-  sendJson(res, 201, { item }, cors);
+
+  const result = transaction((nextDb) => {
+    nextDb.sourceDocuments.unshift(sourceDocument);
+    pendingItems.forEach((item) => nextDb.pendingKnowledgeItems.unshift(item));
+    if (!organize.error) nextDb.aiCostLogs.unshift(costLogFromResult(projectId, organize));
+    return { sourceDocument, pendingItems };
+  });
+  auditLog({ userId: user.id, action: "import.organize", resourceType: "knowledge", resourceId: sourceDocument.id, projectId, detail: { filename, cards: pendingItems.length, route: organize.route }, ip: req.socket.remoteAddress });
+  sendJson(res, 201, { ...result, ai: organize });
+}
+
+function fallbackKnowledgeOrganize({ category, rawText, error }) {
+  const sentences = String(rawText || "").split(/\n{2,}|[。！？]\s*/).map((item) => item.trim()).filter(Boolean).slice(0, 10);
+  const items = (sentences.length ? sentences : [String(rawText || "").slice(0, 300)]).filter(Boolean).map((text, index) => {
+    const highRisk = /价格|收费|退款|保证|承诺|赔付|违约|隐私|处罚|效果/.test(text);
+    return {
+      title: text.slice(0, 36) || `待整理知识 ${index + 1}`,
+      category: highRisk ? "风险规则" : category || "项目介绍",
+      knowledgeType: highRisk ? "规则" : "事实",
+      question: "",
+      answer: text,
+      summary: text.slice(0, 120),
+      keywords: text.split(/[，、,.\s]/).filter(Boolean).slice(0, 6),
+      tags: [],
+      riskLevel: highRisk ? "高" : "低",
+      importance: highRisk ? "高" : "中",
+      sourceLocation: `自动拆分片段 ${index + 1}`
+    };
+  });
+  return {
+    source: "fallback",
+    error,
+    route: { taskType: "知识整理", modelName: "rule-fallback", provider: "local", runtime: { mode: "fallback", message: `AI整理失败，已使用规则兜底：${error}` } },
+    usage: { tokens: 0, cost: 0 },
+    output: { items, duplicates: [], conflicts: [], missing_information: ["AI整理失败，建议人工复核全部知识卡片"] }
+  };
+}
+
+function knowledgeNeedsReview(item) {
+  return /价格|收费|退款|承诺|保证|赔付|违约|法律|隐私|处罚|效果/.test([item.title, item.answer, item.summary, item.category, item.knowledgeType].filter(Boolean).join(" "));
+}
+
+function normalizeKnowledgeCards(items, { projectId, sourceDocumentId, fallbackCategory }) {
+  const now = new Date().toISOString();
+  return items.map((item, index) => {
+    const card = {
+      id: id("pki"),
+      projectId,
+      sourceDocumentId,
+      sourceLocation: item.sourceLocation || item.source_location || `片段 ${index + 1}`,
+      title: String(item.title || `知识卡片 ${index + 1}`).slice(0, 120),
+      category: item.category || item.category_level_1 || fallbackCategory || "项目介绍",
+      categoryLevel1: item.category || item.category_level_1 || fallbackCategory || "项目介绍",
+      categoryLevel2: item.categoryLevel2 || item.category_level_2 || "",
+      knowledgeType: item.knowledgeType || item.knowledge_type || "事实",
+      question: item.question || "",
+      answer: item.answer || item.content || item.summary || "",
+      summary: item.summary || item.answer || "",
+      keywords: Array.isArray(item.keywords) ? item.keywords : String(item.keywords || "").split(/[、,，\s]/).filter(Boolean),
+      tags: Array.isArray(item.tags) ? item.tags : String(item.tags || "").split(/[、,，\s]/).filter(Boolean),
+      riskLevel: item.riskLevel || item.risk_level || "低",
+      importance: item.importance || "中",
+      allowRewrite: item.allowRewrite !== false,
+      allowExpand: item.allowExpand === true,
+      mustQuoteOriginal: knowledgeNeedsReview(item),
+      duplicateCandidates: item.duplicateCandidates || [],
+      conflictCandidates: item.conflictCandidates || [],
+      status: "待审核",
+      reviewStatus: "待人工审核",
+      version: 1,
+      createdAt: now,
+      updatedAt: now
+    };
+    if (knowledgeNeedsReview(card)) {
+      card.riskLevel = card.riskLevel === "高" ? card.riskLevel : "高";
+      card.importance = "高";
+    }
+    return card;
+  });
 }
 
 async function routeAiTopics(req, res, cors, user) {
@@ -706,7 +832,11 @@ async function routeProjectCollection(req, res, cors, user, projectId, collectio
     assets: "assets",
     costs: "aiCostLogs",
     workflows: "workflows",
-    metrics: "metricSnapshots"
+    metrics: "metricSnapshots",
+    materials: "materialPacks",
+    "source-documents": "sourceDocuments",
+    "pending-knowledge": "pendingKnowledgeItems",
+    exceptions: "exceptionTasks"
   };
   const dbKey = map[collection];
   if (!dbKey) {
@@ -860,10 +990,12 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
         .sort((a, b) => Number(b.status === "使用中") - Number(a.status === "使用中"))
         .slice(0, Number(workflow.topicCount || 3));
   const platforms = workflow.targetPlatforms?.length ? workflow.targetPlatforms : job.payload.platforms || ["小红书", "抖音", "视频号"];
-  const total = topics.length * platforms.length;
+  const total = topics.length + (topics.length * platforms.length);
   let done = 0;
   const failures = [];
   const generatedContentIds = [];
+  const materialPackIds = [];
+  let waitingForMaterialReview = false;
 
   transaction((nextDb) => {
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
@@ -871,22 +1003,89 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
     nextWorkflow.status = "执行中";
     nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({
       ...step,
-      status: step.name === "生成选题" ? "完成" : step.name === "通知审核" ? "等待" : "进行中"
+      status: ["基础信息", "平台账号", "选题配置"].includes(step.name) ? "完成" : step.name === "素材审核" ? "等待" : "进行中"
     }));
     nextWorkflow.updatedAt = new Date().toISOString();
   });
   reportProgress({ done, total });
 
   for (const topicItem of topics) {
+    let materialPack = readDatabase().materialPacks.find((item) => item.workflowId === workflowId && item.topicId === topicItem.id && item.status === "素材通过");
+    if (!materialPack) {
+      try {
+        const materialAi = await buildModelResult({
+          taskType: "素材整理",
+          input: {
+            project,
+            workflow,
+            topic: topicItem,
+            knowledge: db.knowledgeBase.filter((item) => item.projectId === workflow.projectId && item.status === "启用"),
+            materialConfig: workflow.materialConfig || {}
+          }
+        });
+        materialPack = {
+          id: id("material"),
+          projectId: workflow.projectId,
+          workflowId,
+          workflowRunId: job.id,
+          topicId: topicItem.id,
+          topicTitle: topicItem.title,
+          package: materialAi.output,
+          source: materialAi.source,
+          route: materialAi.route,
+          status: gates.initialMaterialStatus(readDatabase().settings),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        transaction((nextDb) => {
+          nextDb.materialPacks.unshift(materialPack);
+          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, materialAi));
+        });
+        materialPackIds.push(materialPack.id);
+      } catch (error) {
+        failures.push({ topicId: topicItem.id, topicTitle: topicItem.title, node: "素材整理", error: error.message });
+        recordExceptionTask({
+          projectId: workflow.projectId,
+          workflowId,
+          workflowRunId: job.id,
+          node: "素材整理",
+          type: "模型调用失败",
+          error: error.message
+        });
+      }
+    } else {
+      materialPackIds.push(materialPack.id);
+    }
+    done += 1;
+    reportProgress({ done, total });
+
+    if (!materialPack || materialPack.status !== "素材通过") {
+      waitingForMaterialReview = true;
+      continue;
+    }
+
     for (const platform of platforms) {
       try {
-        const ai = await buildModelResult({ taskType: "文案生成", input: { project, topic: topicItem, platform } });
+        const ai = await buildModelResult({
+          taskType: "文案生成",
+          input: {
+            project,
+            topic: topicItem,
+            platform,
+            materialPack: materialPack.package,
+            nodeAiConfig: workflow.nodeAiConfig?.content || {},
+            platformAccount: (workflow.platformAccounts || []).find((item) => item.platform === platform) || {}
+          }
+        });
         const content = {
           id: id("content"),
           projectId: workflow.projectId,
           topicId: topicItem.id,
           workflowId,
+          workflowRunId: job.id,
+          materialPackId: materialPack.id,
           platform,
+          platformAccount: (workflow.platformAccounts || []).find((item) => item.platform === platform)?.accountName || "",
           contentType: platform === "公众号" ? "长文" : "图文 / 短视频",
           title: ai.output.title || `${platform}：${topicItem.title}`,
           body: ai.output.body || "",
@@ -912,18 +1111,33 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
         generatedContentIds.push(content.id);
       } catch (error) {
         failures.push({ topicId: topicItem.id, topicTitle: topicItem.title, platform, error: error.message });
+        recordExceptionTask({
+          projectId: workflow.projectId,
+          workflowId,
+          workflowRunId: job.id,
+          node: `成品生成-${platform}`,
+          type: "模型调用失败",
+          error: error.message
+        });
       }
       done += 1;
       reportProgress({ done, total });
     }
   }
 
-  const summary = `已生成 ${generatedContentIds.length} 条内容${failures.length ? `，${failures.length} 条失败` : ""}，等待人工审核。`;
-  const finalStatus = generatedContentIds.length ? "已完成" : "失败";
+  const summary = waitingForMaterialReview
+    ? `已生成 ${materialPackIds.length} 个素材包，等待素材审核；审核通过后再次运行将生成成品内容。`
+    : `已生成 ${generatedContentIds.length} 条内容${failures.length ? `，${failures.length} 条失败` : ""}，等待成品审核。`;
+  const finalStatus = waitingForMaterialReview ? "等待素材审核" : generatedContentIds.length ? "已完成" : "失败";
   const run = transaction((nextDb) => {
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
     nextWorkflow.status = finalStatus;
-    nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => ({ ...step, status: "完成" }));
+    nextWorkflow.steps = (nextWorkflow.steps || []).map((step) => {
+      if (waitingForMaterialReview && step.name === "素材审核") return { ...step, status: "等待" };
+      if (waitingForMaterialReview && ["成品生成", "成品审核", "发布任务"].includes(step.name)) return { ...step, status: "等待" };
+      return { ...step, status: "完成" };
+    });
+    nextWorkflow.materialPackIds = Array.from(new Set([...(nextWorkflow.materialPackIds || []), ...materialPackIds]));
     nextWorkflow.generatedContentIds = generatedContentIds;
     nextWorkflow.auditSummary = summary;
     nextWorkflow.updatedAt = new Date().toISOString();
@@ -933,9 +1147,14 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
       workflowId,
       projectId: workflow.projectId,
       status: finalStatus,
+      workflowVersion: workflow.version || 1,
+      currentNode: waitingForMaterialReview ? "素材审核" : "成品审核",
+      materialPackIds,
       generatedContentIds,
       failures,
       summary,
+      startedAt: job.createdAt,
+      finishedAt: new Date().toISOString(),
       createdAt: new Date().toISOString()
     };
     nextDb.workflowRuns.unshift(workflowRun);
@@ -944,7 +1163,7 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
 
   auditLog({ userId: job.payload.userId, action: "workflow.run", resourceType: "workflow", resourceId: workflowId, projectId: workflow.projectId, detail: run });
 
-  if (!generatedContentIds.length && failures.length) {
+  if (!waitingForMaterialReview && !generatedContentIds.length && failures.length) {
     throw new Error(`工作流全部失败：${failures[0].error}`);
   }
 
@@ -980,25 +1199,27 @@ function routeReviewQueue(req, res, cors, user, url) {
     });
   });
 
-  db.contentItems.filter((item) => (item.status === "待审核" || item.status === "需修改") && inScope(item.projectId)).forEach((item) => {
+  db.materialPacks.filter((item) => item.status === "等待素材审核" && inScope(item.projectId)).forEach((item) => {
     cards.push({
       id: item.id,
-      kind: "content",
+      kind: "material",
       projectId: item.projectId,
       projectName: projectName(item.projectId),
-      title: item.title,
-      preview: String(item.body || item.script || "").slice(0, 160),
-      assetSuggestion: item.assetSuggestion || "",
-      risk: item.risk || {},
+      title: `素材包：${item.topicTitle || item.topicId || "未命名选题"}`,
+      preview: [
+        ...(item.package?.key_points || []).slice(0, 2),
+        ...(item.package?.missing_information || []).slice(0, 1).map((text) => `缺失：${text}`)
+      ].join(" · "),
+      risk: {},
       source: item.source || "real",
       createdAt: item.createdAt
     });
   });
 
-  db.contentItems.filter((item) => item.status === "审核通过" && inScope(item.projectId)).forEach((item) => {
+  db.contentItems.filter((item) => (item.status === "待审核" || item.status === "需修改") && inScope(item.projectId)).forEach((item) => {
     cards.push({
       id: item.id,
-      kind: "publish",
+      kind: "content",
       projectId: item.projectId,
       projectName: projectName(item.projectId),
       title: item.title,
@@ -1029,6 +1250,20 @@ function routeReviewQueue(req, res, cors, user, url) {
     });
   });
 
+  db.pendingKnowledgeItems.filter((item) => item.reviewStatus === "待人工审核" && inScope(item.projectId)).forEach((item) => {
+    cards.push({
+      id: item.id,
+      kind: "knowledge",
+      projectId: item.projectId,
+      projectName: projectName(item.projectId),
+      title: `知识审核：${item.title}`,
+      preview: [item.category, item.knowledgeType, item.summary || item.answer].filter(Boolean).join(" · ").slice(0, 180),
+      risk: { level: item.riskLevel === "高" ? "高风险" : item.riskLevel === "中" ? "中风险" : "低风险" },
+      source: "knowledge-organize",
+      createdAt: item.createdAt
+    });
+  });
+
   cards.sort((a, b) => reviewRiskWeight(a) - reviewRiskWeight(b) || new Date(b.createdAt) - new Date(a.createdAt));
 
   sendJson(res, 200, { cards }, cors);
@@ -1036,19 +1271,74 @@ function routeReviewQueue(req, res, cors, user, url) {
 
 function findReviewRecord(db, kind, itemId) {
   if (kind === "topic") return db.topics.find((item) => item.id === itemId) || null;
+  if (kind === "material") return db.materialPacks.find((item) => item.id === itemId) || null;
   if (kind === "content" || kind === "publish") return db.contentItems.find((item) => item.id === itemId) || null;
   if (kind === "retro") return db.retroReports.find((item) => item.id === itemId) || null;
+  if (kind === "knowledge") return db.pendingKnowledgeItems.find((item) => item.id === itemId) || null;
   return null;
 }
 
 function reviewCollectionKey(kind) {
   if (kind === "topic") return "topics";
+  if (kind === "material") return "materialPacks";
   if (kind === "retro") return "retroReports";
+  if (kind === "knowledge") return "pendingKnowledgeItems";
   return "contentItems";
 }
 
+function makeReviewRecord({ user, kind, record, decision, note, result }) {
+  return {
+    id: id("review"),
+    workflowId: record.workflowId || "",
+    workflowRunId: record.workflowRunId || "",
+    node: kind,
+    reviewType: kind,
+    projectId: record.projectId,
+    targetId: record.id,
+    reviewerId: user.id,
+    reviewerName: user.name,
+    decision,
+    result,
+    note: note || "",
+    triggeredRegeneration: decision === "revise",
+    reviewedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString()
+  };
+}
+
+function knowledgeCardToFormalItem(card) {
+  return {
+    id: id("kb"),
+    projectId: card.projectId,
+    sourceDocumentId: card.sourceDocumentId,
+    sourceLocation: card.sourceLocation || "",
+    category: card.categoryLevel1 || card.category || "项目介绍",
+    categoryLevel1: card.categoryLevel1 || card.category || "项目介绍",
+    categoryLevel2: card.categoryLevel2 || "",
+    knowledgeType: card.knowledgeType || "事实",
+    title: card.title,
+    content: card.answer || card.summary || "",
+    question: card.question || "",
+    answer: card.answer || "",
+    summary: card.summary || "",
+    keywords: card.keywords || [],
+    tags: card.tags || [],
+    riskLevel: card.riskLevel || "低",
+    importance: card.importance || "中",
+    allowRewrite: card.allowRewrite !== false,
+    allowExpand: card.allowExpand === true,
+    mustQuoteOriginal: card.mustQuoteOriginal === true,
+    version: card.version || 1,
+    status: "启用",
+    reviewStatus: "已通过",
+    effectiveAt: card.effectiveAt || new Date().toISOString(),
+    expiresAt: card.expiresAt || "",
+    updatedAt: new Date().toISOString()
+  };
+}
+
 async function routeReviewDecision(req, res, cors, user, kind, itemId) {
-  if (!["topic", "content", "publish", "retro"].includes(kind)) {
+  if (!["topic", "material", "content", "publish", "retro", "knowledge"].includes(kind)) {
     notFound(res, cors);
     return;
   }
@@ -1103,21 +1393,50 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
       return;
     }
 
-    // topic -> 使用中；content -> 审核通过（若发布环节关闭则级联自动发布）；publish -> 已发布。
+    if (kind === "knowledge") {
+      const result = transaction((nextDb) => {
+        const row = nextDb.pendingKnowledgeItems.find((item) => item.id === itemId);
+        if (!row) return null;
+        row.status = "已入库";
+        row.reviewStatus = "已通过";
+        row.reviewNote = note;
+        row.reviewedAt = new Date().toISOString();
+        row.updatedAt = new Date().toISOString();
+        const kb = knowledgeCardToFormalItem(row);
+        nextDb.knowledgeBase.unshift(kb);
+        nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: "已通过并入库" }));
+        return { row, kb };
+      });
+      auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { formalKnowledgeId: result?.kb?.id }, ip: req.socket.remoteAddress });
+      sendJson(res, 200, { item: result?.row, formalKnowledgeId: result?.kb?.id }, cors);
+      return;
+    }
+
+    // topic -> 使用中；material -> 素材通过；content -> 审核通过（若发布环节关闭则级联自动发布）；publish -> 已发布。
     const updated = transaction((nextDb) => {
       const row = nextDb[collectionKey].find((item) => item.id === itemId);
       if (!row) return null;
       if (kind === "topic") {
         row.status = "使用中";
+      } else if (kind === "material") {
+        row.status = "素材通过";
       } else if (kind === "content") {
         row.status = "审核通过";
         const publishRecord = applyPublishGate(nextDb.settings, row);
         if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
+        if (!publishRecord) {
+          nextDb.publishRecords.unshift({
+            ...makePublishRecord(row),
+            status: "等待人工发布",
+            method: row.platformAccount ? "draft-or-manual" : "manual"
+          });
+        }
       } else {
         row.status = "已发布";
         nextDb.publishRecords.unshift(makePublishRecord(row));
       }
       row.updatedAt = new Date().toISOString();
+      nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: row.status }));
       return row;
     });
     auditLog({ userId: user.id, action: "review.approve", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { kind, status: updated?.status }, ip: req.socket.remoteAddress });
@@ -1132,6 +1451,7 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
       row.status = "已拒绝";
       row.reviewNote = note;
       row.updatedAt = new Date().toISOString();
+      nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: "已拒绝" }));
       return row;
     });
     auditLog({ userId: user.id, action: "review.reject", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note }, ip: req.socket.remoteAddress });
@@ -1150,6 +1470,7 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
       row.status = "需修改";
       row.reviewNote = note;
       row.updatedAt = new Date().toISOString();
+      nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: "需修改" }));
       return row;
     });
     auditLog({ userId: user.id, action: "review.revise", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note }, ip: req.socket.remoteAddress });
@@ -1162,6 +1483,7 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
     if (row) {
       row.status = "已废弃";
       row.updatedAt = new Date().toISOString();
+      nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: "已废弃并重新生成" }));
     }
   });
   const reviseJobType = kind === "topic" ? "topic.revise" : kind === "retro" ? "retro.revise" : "content.revise";
@@ -1547,24 +1869,106 @@ function createCollectionItem(collection, projectId, body, user) {
   if (collection === "assets") {
     return { id: id("asset"), projectId, assetType: body.assetType || "文档", title: required(body.title, "title"), category: body.category || "项目素材", usageRight: body.usageRight || "内部使用", isPublic: Boolean(body.isPublic), tags: body.tags || "", uploadedBy: user.name, createdAt: now };
   }
+  if (collection === "materials") {
+    return { id: id("material"), projectId, workflowId: body.workflowId || "", workflowRunId: body.workflowRunId || "", topicId: body.topicId || "", topicTitle: body.topicTitle || "", package: body.package || {}, source: body.source || "manual", status: body.status || "等待素材审核", createdAt: now, updatedAt: now };
+  }
+  if (collection === "source-documents") {
+    return { id: id("srcdoc"), projectId, title: required(body.title, "title"), fileType: body.fileType || "text", source: body.source || "manual", rawText: required(body.rawText, "rawText"), version: Number(body.version || 1), processingStatus: body.processingStatus || "未整理", createdBy: user.id, createdAt: now };
+  }
+  if (collection === "pending-knowledge") {
+    return normalizeKnowledgeCards([body], { projectId, sourceDocumentId: body.sourceDocumentId || "", fallbackCategory: body.category || "项目介绍" })[0];
+  }
+  if (collection === "exceptions") {
+    return { id: id("ex"), projectId, workflowId: body.workflowId || "", workflowRunId: body.workflowRunId || "", node: body.node || "", type: body.type || "人工记录", error: body.error || "", retryCount: Number(body.retryCount || 0), recoverable: body.recoverable !== false, status: body.status || "待处理", createdAt: now, updatedAt: now };
+  }
   if (collection === "costs") {
     return { id: id("cost"), projectId, taskType: body.taskType || "手动记录", modelName: body.modelName || "unknown", tokens: Number(body.tokens || 0), cost: Number(body.cost || 0), createdAt: now };
   }
   if (collection === "workflows") {
+    const targetPlatforms = Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"];
+    const platformAccounts = Array.isArray(body.platformAccounts)
+      ? body.platformAccounts
+      : targetPlatforms.map((platform) => ({
+          platform,
+          accountName: body[`${platform}Account`] || `${platform}人工发布账号`,
+          authStatus: "未授权",
+          publishMode: "人工发布"
+        }));
     return {
       id: id("workflow"),
       projectId,
       name: required(body.name, "name"),
       type: body.type === "数据复盘" ? "数据复盘" : "内容生成",
+      purpose: body.purpose || "日常内容运营",
+      runMode: body.runMode || "半自动",
+      description: body.description || "",
+      tags: body.tags || "",
+      version: 1,
       trigger: body.trigger || "手动运行",
+      triggerConfig: {
+        triggerType: body.triggerType || "手动触发",
+        schedule: body.schedule || body.trigger || "手动运行",
+        eventType: body.eventType || "",
+        dataCondition: body.dataCondition || ""
+      },
       topicCount: Number(body.topicCount || 3),
+      finalTopicCount: Number(body.finalTopicCount || body.topicCount || 3),
       // 明确勾选的选题（优先于 topicCount）。
       topicIds: Array.isArray(body.topicIds) ? body.topicIds.filter(Boolean) : [],
-      targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"],
-      steps: ["生成选题", "多平台内容", "视频脚本", "封面方案", "风险审核", "通知审核"].map((name) => ({ name, status: "等待" })),
+      topicConfig: {
+        sources: Array.isArray(body.topicSources) ? body.topicSources : [body.topicSource || "从选题中心人工选择"],
+        candidateCount: Number(body.candidateCount || body.topicCount || 10),
+        finalCount: Number(body.finalTopicCount || body.topicCount || 3),
+        avoidDuplicate: body.avoidDuplicate !== false,
+        duplicateRange: body.duplicateRange || "最近90天",
+        minRelevance: Number(body.minRelevance || 70),
+        minTrust: Number(body.minTrust || 70),
+        mustMatchKnowledge: body.mustMatchKnowledge !== false,
+        mustMatchForbiddenRules: true
+      },
+      materialConfig: {
+        sources: Array.isArray(body.materialSources) ? body.materialSources : ["项目正式知识库", "素材库", "人工补充"],
+        requireFactCheck: body.requireFactCheck !== false,
+        allowSearch: body.allowSearch === true,
+        aiExecutionMode: body.materialAiExecutionMode || "使用项目默认AI"
+      },
+      contentConfig: {
+        aiExecutionMode: body.contentAiExecutionMode || "按平台Agent",
+        outputCompleteness: "接近发布状态",
+        platformAdaptation: true
+      },
+      reviewConfig: {
+        topic: body.reviewTopic !== false,
+        material: body.reviewMaterial !== false,
+        content: body.reviewContent !== false,
+        timeoutPolicy: body.reviewTimeoutPolicy || "提醒管理员"
+      },
+      publishConfig: {
+        mode: body.publishMode || "等待人工发布",
+        allowAutoPublish: body.allowAutoPublish === true,
+        draftOnlyWhenNoApi: true
+      },
+      exceptionConfig: {
+        autoRetry: body.autoRetry === true,
+        maxRetries: Number(body.maxRetries || 1),
+        retryIntervalMinutes: Number(body.retryIntervalMinutes || 10),
+        fallbackModel: body.fallbackModel === true,
+        notifyAdmin: body.notifyAdmin !== false
+      },
+      nodeAiConfig: {
+        topic: { executionMode: body.topicAiExecutionMode || "使用项目默认AI", agentId: body.topicAgentId || "", modelId: body.topicModelId || "" },
+        material: { executionMode: body.materialAiExecutionMode || "使用项目默认AI", agentId: body.materialAgentId || "", modelId: body.materialModelId || "" },
+        content: { executionMode: body.contentAiExecutionMode || "按平台Agent", agentId: body.contentAgentId || "", modelId: body.contentModelId || "" },
+        review: { executionMode: body.reviewAiExecutionMode || "内容审核Agent", agentId: body.reviewAgentId || "", modelId: body.reviewModelId || "" },
+        retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "" }
+      },
+      targetPlatforms,
+      platformAccounts,
+      steps: ["基础信息", "平台账号", "选题配置", "选题审核", "素材整理", "素材审核", "成品生成", "成品审核", "发布任务", "数据复盘"].map((name) => ({ name, status: "等待" })),
       status: "待运行",
       ownerId: user.id,
       generatedTopicIds: [],
+      materialPackIds: [],
       generatedContentIds: [],
       auditSummary: "",
       createdAt: now,
@@ -1605,7 +2009,11 @@ function collectionToDbKey(collection) {
     assets: "assets",
     costs: "aiCostLogs",
     workflows: "workflows",
-    metrics: "metricSnapshots"
+    metrics: "metricSnapshots",
+    materials: "materialPacks",
+    "source-documents": "sourceDocuments",
+    "pending-knowledge": "pendingKnowledgeItems",
+    exceptions: "exceptionTasks"
   }[collection];
 }
 
@@ -1617,8 +2025,11 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "type", "trigger", "topicCount", "topicIds", "targetPlatforms", "status"],
-    metrics: ["platform", "date", "metrics"]
+    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccounts", "status"],
+    metrics: ["platform", "date", "metrics"],
+    materials: ["package", "status", "reviewNote"],
+    "pending-knowledge": ["title", "category", "categoryLevel1", "categoryLevel2", "knowledgeType", "question", "answer", "summary", "keywords", "tags", "riskLevel", "importance", "allowRewrite", "allowExpand", "mustQuoteOriginal", "status", "reviewStatus"],
+    exceptions: ["status", "handler", "note", "retryCount"]
   }[collection] || [];
   updateFields(row, body, fields);
 }
@@ -1652,11 +2063,11 @@ function sendBackendHome(res, headers = {}) {
     <main>
       <section>
         <h1>运营中台后端 API 正在运行</h1>
-        <p>这是后端接口服务，不是完整网页工作台。正式操作页面请打开前端地址 <code>http://127.0.0.1:5174/</code>，然后点击“连接后端”。</p>
+        <p>这是后端接口服务。正式操作页面请打开当前部署路径下的前端工作台；本地开发时也可以单独启动 <code>npm run start</code>。</p>
         <div class="grid">
-          <a href="/api/health">查看健康检查</a>
-          <a href="http://127.0.0.1:5174/">打开前端工作台</a>
-          <a href="/admin">打开管理员后台</a>
+          <a href="./api/health">查看健康检查</a>
+          <a href="./">打开前端工作台</a>
+          <a href="./admin">打开管理员后台</a>
         </div>
       </section>
     </main>
@@ -1718,8 +2129,8 @@ function sendAdminPage(res, headers = {}) {
       </div>
       <div class="row">
         <span id="status" class="tag gold">未登录</span>
-        <a style="color:#fff" href="/">后端首页</a>
-        <a style="color:#fff" href="http://127.0.0.1:5174/">前端工作台</a>
+        <a style="color:#fff" href="./">后端首页</a>
+        <a style="color:#fff" href="./">前端工作台</a>
       </div>
     </header>
     <main>
@@ -1771,6 +2182,7 @@ function sendAdminPage(res, headers = {}) {
                 <p class="small" style="margin-bottom:8px"><strong>审核流转开关</strong>（关掉的环节 AI 产出后自动流转，不进审核队列；高风险内容始终强制人工）</p>
                 <label><input name="autoMode" type="checkbox" /> <strong>全自动模式</strong>（打开后所有环节自动流转）</label>
                 <label><input name="gateTopic" type="checkbox" /> 选题需人工审核</label>
+                <label><input name="gateMaterial" type="checkbox" /> 素材需人工审核</label>
                 <label><input name="gateContent" type="checkbox" /> 内容需人工审核</label>
                 <label><input name="gatePublish" type="checkbox" /> 发布需人工确认</label>
                 <label><input name="gateRetro" type="checkbox" /> 复盘需人工审核</label>
@@ -1859,6 +2271,7 @@ function sendAdminPage(res, headers = {}) {
         form.autoMode.checked = !!s.autoMode;
         var g = s.reviewGates || {};
         form.gateTopic.checked = g.topic !== false;
+        form.gateMaterial.checked = g.material !== false;
         form.gateContent.checked = g.content !== false;
         form.gatePublish.checked = g.publish !== false;
         form.gateRetro.checked = g.retro !== false;
@@ -1902,7 +2315,7 @@ function sendAdminPage(res, headers = {}) {
         e.preventDefault();
         var form = e.currentTarget;
         try {
-          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, userManagement:true }, autoMode:form.autoMode.checked, reviewGates:{ topic:form.gateTopic.checked, content:form.gateContent.checked, publish:form.gatePublish.checked, retro:form.gateRetro.checked } } });
+          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, userManagement:true }, autoMode:form.autoMode.checked, reviewGates:{ topic:form.gateTopic.checked, material:form.gateMaterial.checked, content:form.gateContent.checked, publish:form.gatePublish.checked, retro:form.gateRetro.checked } } });
           await load();
           alert("已保存");
         } catch (err) { alert("保存失败：" + err.message); }

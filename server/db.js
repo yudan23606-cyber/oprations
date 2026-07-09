@@ -49,6 +49,15 @@ function defaultDatabase() {
     topics: [],
     contentItems: [],
     assets: [],
+    sourceDocuments: [],
+    pendingKnowledgeItems: [],
+    materialPacks: [],
+    reviewRecords: [],
+    exceptionTasks: [],
+    agents: [],
+    aiModels: [],
+    aiProviders: [],
+    promptTemplates: [],
     templates: [],
     workflows: [],
     workflowRuns: [],
@@ -67,7 +76,7 @@ function defaultDatabase() {
 }
 
 function defaultReviewGates() {
-  return { topic: true, content: true, publish: true, retro: true };
+  return { topic: true, material: true, content: true, publish: true, retro: true };
 }
 
 function defaultSettings() {
@@ -197,6 +206,15 @@ function normalizeDatabase(db) {
   db.workflows ||= [];
   db.workflowRuns ||= [];
   db.assets ||= [];
+  db.sourceDocuments ||= [];
+  db.pendingKnowledgeItems ||= [];
+  db.materialPacks ||= [];
+  db.reviewRecords ||= [];
+  db.exceptionTasks ||= [];
+  db.agents ||= [];
+  db.aiModels ||= [];
+  db.aiProviders ||= [];
+  db.promptTemplates ||= [];
   db.leads ||= [];
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
@@ -214,6 +232,19 @@ function normalizeDatabase(db) {
     project.businessGoal = project.stageFocus;
     // 本阶段短期目标：由用户（决策者）在项目上挑选，驱动 AI 选题/文案方向。
     if (!project.shortTermGoal) project.shortTermGoal = "获取用户";
+  });
+  db.workflows.forEach((workflow) => {
+    workflow.version ||= 1;
+    workflow.purpose ||= workflow.type === "数据复盘" ? "数据复盘" : "日常内容运营";
+    workflow.runMode ||= "半自动";
+    workflow.platformAccounts ||= [];
+    workflow.topicConfig ||= {};
+    workflow.materialConfig ||= {};
+    workflow.contentConfig ||= {};
+    workflow.reviewConfig ||= {};
+    workflow.publishConfig ||= {};
+    workflow.exceptionConfig ||= {};
+    workflow.nodeAiConfig ||= {};
   });
   return db;
 }

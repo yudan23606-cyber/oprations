@@ -137,6 +137,8 @@ function renderOverview(root, project) {
 
 function renderKnowledge(root, project) {
   const items = byProject(state.knowledgeBase, project);
+  const sourceDocs = byProject(state.sourceDocuments || [], project);
+  const pending = byProject(state.pendingKnowledgeItems || [], project).filter((item) => item.reviewStatus === "待人工审核");
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
@@ -147,9 +149,19 @@ function renderKnowledge(root, project) {
           <label class="wide">内容<textarea name="content" required placeholder="项目资料、价格、规则或禁区"></textarea></label>
           <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>保存知识库</button>
         </form>
+        <div class="panel" style="margin-top:14px">
+          <h3>文件导入与 AI 整理</h3>
+          <p class="small muted">上传后会先保存原始资料，AI 拆分为知识卡片并进入审核队列；审核通过后才进入正式知识库。</p>
+          <form class="form-grid" id="knowledgeImportForm">
+            <label>默认分类<select name="category">${["项目介绍", "产品服务", "价格体系", "用户画像", "服务流程", "常见问题", "风险规则", "案例资料", "内容禁区"].map((item) => `<option>${item}</option>`).join("")}</select></label>
+            <label class="wide">选择文件<input name="files" type="file" multiple accept=".md,.txt,.docx" /></label>
+            <button class="secondary wide" type="submit" ${session.connected ? "" : "disabled"}>导入并生成待审核知识</button>
+          </form>
+          <p class="small muted">原始资料 ${sourceDocs.length} 份 · 待审核知识 ${pending.length} 条</p>
+        </div>
       </section>
       <section class="card stack">
-        <div class="row"><h2>知识库</h2><span class="tag blue">${items.length} 条</span></div>
+        <div class="row"><h2>正式知识库</h2><span class="tag blue">${items.length} 条</span></div>
         <div class="list">
           ${items.length ? items.map((item) => `
             <article class="list-item">
@@ -157,6 +169,16 @@ function renderKnowledge(root, project) {
               <p class="muted">${esc(item.content)}</p>
             </article>
           `).join("") : `<div class="empty">暂无知识条目。</div>`}
+        </div>
+        <div class="row"><h2>待审核知识</h2><span class="tag gold">${pending.length} 条</span></div>
+        <div class="list">
+          ${pending.length ? pending.slice(0, 8).map((item) => `
+            <article class="list-item">
+              <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag gold">${esc(item.category || item.categoryLevel1 || "待分类")}</span></div>
+              <p class="muted">${esc(item.summary || item.answer || "等待审核确认")}</p>
+              <p class="small">风险：${esc(item.riskLevel || "低")}｜来源：${esc(item.sourceLocation || "-")}</p>
+            </article>
+          `).join("") : `<div class="empty">暂无待审核知识。</div>`}
         </div>
       </section>
     </div>
@@ -174,6 +196,49 @@ function renderKnowledge(root, project) {
     } catch (error) {
       alert(`保存失败：${error.message}`);
     }
+  });
+
+  root.querySelector("#knowledgeImportForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const files = Array.from(data.getAll("files")).filter((file) => file && file.name);
+    if (!files.length) {
+      alert("请选择 .docx、.md 或 .txt 文件");
+      return;
+    }
+    try {
+      for (const file of files) {
+        const payload = {
+          projectId: project.id,
+          filename: file.name,
+          title: file.name.replace(/\.[^.]+$/, ""),
+          category: data.get("category") || "文件导入"
+        };
+        if (/\.(md|txt)$/i.test(file.name)) {
+          payload.contentText = await file.text();
+        } else {
+          payload.contentBase64 = await fileToBase64(file);
+        }
+        const response = await api.post("/api/import/knowledge-file", payload);
+        if (response.sourceDocument) state.sourceDocuments.unshift(response.sourceDocument);
+        (response.pendingItems || []).forEach((item) => state.pendingKnowledgeItems.unshift(item));
+      }
+      form.reset();
+      renderProjectSpace(document.getElementById("viewRoot"));
+      alert("已生成待审核知识，请到审核中心确认入库。");
+    } catch (error) {
+      alert(`导入失败：${error.message}`);
+    }
+  });
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+    reader.onerror = () => reject(new Error("文件读取失败"));
+    reader.readAsDataURL(file);
   });
 }
 

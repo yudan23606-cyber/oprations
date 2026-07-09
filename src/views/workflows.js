@@ -1,6 +1,12 @@
 import { esc, formatDateTime } from "../render.js";
 import { api, currentProject, pollJob, state } from "../store.js";
 
+const PLATFORMS = ["微信公众号", "小红书", "抖音", "视频号", "今日头条", "知乎", "微博", "网站"];
+const PURPOSES = ["日常内容运营", "产品推广", "活动推广", "品牌宣传", "用户增长", "数据复盘", "自定义"];
+const RUN_MODES = ["全人工", "AI辅助", "半自动", "全自动"];
+const TOPIC_SOURCES = ["从选题中心人工选择", "AI自动生成", "项目知识库", "用户问题库", "历史高表现内容", "手动输入", "多来源综合"];
+const MATERIAL_SOURCES = ["项目正式知识库", "原始资料库", "历史内容库", "素材库", "人工补充"];
+
 export function renderWorkflows(root) {
   const project = currentProject();
   if (!project) {
@@ -8,43 +14,112 @@ export function renderWorkflows(root) {
     return;
   }
   const workflows = state.workflows.filter((item) => item.projectId === project.id);
+  const runs = state.workflowRuns.filter((item) => item.projectId === project.id);
+  const materials = state.materialPacks.filter((item) => item.projectId === project.id);
+  const exceptions = state.exceptionTasks.filter((item) => item.projectId === project.id && item.status !== "已处理");
   const topics = state.topics.filter((item) => item.projectId === project.id && !["已删除", "已拒绝", "已废弃"].includes(item.status));
 
   root.innerHTML = `
+    <div class="review-summary">
+      <article class="metric"><span>工作流模板</span><strong>${workflows.length}</strong></article>
+      <article class="metric"><span>运行记录</span><strong>${runs.length}</strong></article>
+      <article class="metric"><span>待审素材</span><strong>${materials.filter((item) => item.status === "等待素材审核").length}</strong></article>
+      <article class="metric"><span>异常任务</span><strong>${exceptions.length}</strong></article>
+    </div>
     <div class="two-col">
       <section class="form-card">
-        <h2>新建工作流</h2>
+        <h2>新建工作流模板</h2>
         <form class="form-grid" id="workflowForm">
-          <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 内容生产流水线" /></label>
-          <label>类型<select name="type"><option value="内容生成">内容生成</option><option value="数据复盘">数据复盘</option></select></label>
-          <label class="wide">选择要做成内容的选题（勾选后，每条 × 各平台生成一版）
-            <div class="topic-picker" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto;border:1px solid var(--line,#dde5ea);border-radius:8px;padding:10px;margin-top:6px">
-              ${topics.length ? topics.map((t) => `<label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer"><input type="checkbox" name="topicIds" value="${esc(t.id)}" ${t.status === "使用中" ? "checked" : ""} /><span class="tag ${t.status === "使用中" ? "green" : "gold"}">${esc(t.status)}</span><span>${esc(t.title)}</span></label>`).join("") : `<p class="small muted" style="margin:0">还没有选题。先去「项目空间 → 选题」生成或新建选题，再回来。</p>`}
+          <h3 class="wide">步骤1：基础信息</h3>
+          <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 标准运营工作流" /></label>
+          <label>工作流用途<select name="purpose">${PURPOSES.map((item) => `<option>${item}</option>`).join("")}</select></label>
+          <label>运行模式<select name="runMode">${RUN_MODES.map((item) => `<option ${item === "半自动" ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+          <label class="wide">说明<input name="description" placeholder="选题、素材、成品、审核、发布闭环" /></label>
+          <label class="wide">标签<input name="tags" placeholder="日常运营, 多平台" /></label>
+
+          <h3 class="wide">步骤2：项目、平台与账号</h3>
+          <label class="wide">目标平台
+            <div class="check-grid">
+              ${PLATFORMS.map((p, i) => `<label class="checkline"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} /> ${p}</label>`).join("")}
             </div>
           </label>
-          <p class="small muted" style="grid-column:1/-1;margin:0">默认勾选"使用中"（已审核通过）的选题。不勾任何一条时，按"使用中"优先取 3 条。数据复盘类型可忽略此项。</p>
-          <label class="wide">目标平台（每条选题 × 勾选的平台，各出一版内容）
-            <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:6px">
-              ${["小红书", "抖音", "视频号", "公众号", "朋友圈", "社群"].map((p, i) => `<label style="display:flex;align-items:center;gap:6px;font-weight:400;cursor:pointer"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} />${p}</label>`).join("")}
+          <label class="wide">平台账号（每行：平台=账号名称；未接入发布 API 时会进入人工发布）
+            <textarea name="platformAccountsText" rows="3">微信公众号=${project.name}
+小红书=${project.name}
+抖音=${project.name}</textarea>
+          </label>
+
+          <h3 class="wide">步骤3：触发规则</h3>
+          <label>触发方式<select name="triggerType"><option>手动触发</option><option>每天</option><option>每周</option><option>每月</option><option>Cron表达式</option><option>事件触发</option><option>数据触发</option></select></label>
+          <label>触发设置<input name="schedule" value="手动运行" placeholder="daily@09:00 / cron / 事件条件" /></label>
+
+          <h3 class="wide">步骤4：选题配置</h3>
+          <label>候选选题数量<input name="candidateCount" type="number" min="1" value="10" /></label>
+          <label>最终采用数量<input name="finalTopicCount" type="number" min="1" value="3" /></label>
+          <label class="wide">选题来源
+            <div class="check-grid">${TOPIC_SOURCES.map((s, i) => `<label class="checkline"><input type="checkbox" name="topicSources" value="${s}" ${i < 2 ? "checked" : ""} /> ${s}</label>`).join("")}</div>
+          </label>
+          <label class="wide">已有选题（可选，勾选后优先使用）
+            <div class="topic-picker">
+              ${topics.length ? topics.map((t) => `<label class="checkline"><input type="checkbox" name="topicIds" value="${esc(t.id)}" ${t.status === "使用中" ? "checked" : ""} /> <span class="tag ${t.status === "使用中" ? "green" : "gold"}">${esc(t.status)}</span> ${esc(t.title)}</label>`).join("") : `<p class="small muted">暂无选题，可先由工作流后续生成候选选题。</p>`}
             </div>
           </label>
-          <label class="wide">触发方式<input name="trigger" value="手动运行" placeholder="手动运行 / daily@09:00 / 分 时 日 月 周" /></label>
-          <p class="small muted">定时触发支持 daily@HH:mm，或标准 5 段 cron 表达式（分 时 日 月 周），系统每分钟检查一次。</p>
-          <button class="primary wide" type="submit">创建工作流</button>
+
+          <h3 class="wide">步骤5：素材配置</h3>
+          <label class="wide">素材来源
+            <div class="check-grid">${MATERIAL_SOURCES.map((s, i) => `<label class="checkline"><input type="checkbox" name="materialSources" value="${s}" ${i < 3 ? "checked" : ""} /> ${s}</label>`).join("")}</div>
+          </label>
+          <label class="checkline"><input name="requireFactCheck" type="checkbox" checked /> 素材整理后必须事实核验</label>
+          <label class="checkline"><input name="allowSearch" type="checkbox" /> 允许联网/指定网站搜索</label>
+
+          <h3 class="wide">步骤6：节点级 AI 配置</h3>
+          <label>选题节点<select name="topicAiExecutionMode"><option>使用项目默认AI</option><option>指定AI模型</option><option>指定Agent</option><option>智能选择模型</option><option>不使用AI</option></select></label>
+          <label>素材节点<select name="materialAiExecutionMode"><option>使用项目默认AI</option><option>指定AI模型</option><option>指定Agent</option><option>智能选择模型</option></select></label>
+          <label>成品节点<select name="contentAiExecutionMode"><option>按平台Agent</option><option>使用项目默认AI</option><option>指定AI模型</option><option>智能选择模型</option></select></label>
+          <label>审核节点<select name="reviewAiExecutionMode"><option>内容审核Agent</option><option>使用项目默认AI</option><option>指定AI模型</option></select></label>
+
+          <h3 class="wide">步骤7：审核规则</h3>
+          <label class="checkline"><input name="reviewTopic" type="checkbox" checked /> 选题需要人工审核</label>
+          <label class="checkline"><input name="reviewMaterial" type="checkbox" checked /> 素材需要人工审核</label>
+          <label class="checkline"><input name="reviewContent" type="checkbox" checked /> 成品需要人工审核</label>
+          <label>超时策略<select name="reviewTimeoutPolicy"><option>提醒管理员</option><option>继续等待</option><option>自动通过</option><option>终止本次运行</option></select></label>
+
+          <h3 class="wide">步骤8：发布规则</h3>
+          <label>发布方式<select name="publishMode"><option>等待人工发布</option><option>保存系统待发布区</option><option>保存平台草稿</option><option>定时发布</option><option>立即发布</option></select></label>
+          <label class="checkline"><input name="allowAutoPublish" type="checkbox" /> 已接入真实发布 API 后允许自动发布</label>
+
+          <h3 class="wide">步骤9：异常处理</h3>
+          <label class="checkline"><input name="autoRetry" type="checkbox" checked /> 失败后自动重试</label>
+          <label>最大重试次数<input name="maxRetries" type="number" min="0" value="1" /></label>
+          <label>重试间隔（分钟）<input name="retryIntervalMinutes" type="number" min="1" value="10" /></label>
+          <label class="checkline"><input name="notifyAdmin" type="checkbox" checked /> 失败后通知管理员</label>
+
+          <button class="primary wide" type="submit">确认并创建模板</button>
         </form>
       </section>
       <section class="card stack">
-        <h2>说明</h2>
-        <p class="muted"><strong>内容生成</strong>工作流会读取你<strong>已有的选题</strong>（优先"使用中"的），每条选题 × 每个平台生成一版内容、跑一遍风险预审，再进审核队列——它<strong>不新建选题</strong>。<strong>数据复盘</strong>工作流会读取近 14 天数据和已发布内容，产出复盘报告并进入审核队列。</p>
-        <p class="small muted">选题 × 平台 = 生成条数。例如勾 3 条选题 + 2 个平台，会生成 6 版内容。</p>
+        <h2>标准流程</h2>
+        <div class="node-list">
+          ${["选题配置", "选题审核", "素材整理", "素材审核", "成品生成", "成品审核", "发布任务", "数据采集", "AI复盘"].map((name, i) => `<div class="node-row"><span class="tag">${i + 1}</span><strong>${name}</strong></div>`).join("")}
+        </div>
+        <p class="muted">素材审核未通过时，不会进入成品生成；平台未接真实发布 API 时，只会生成草稿或人工发布任务。</p>
       </section>
     </div>
     <section class="table-card" style="margin-top:14px">
-      <h2>工作流列表</h2>
+      <h2>工作流模板</h2>
       <table class="table">
-        <thead><tr><th>名称</th><th>类型</th><th>状态</th><th>触发方式</th><th>更新时间</th><th>操作</th></tr></thead>
-        <tbody id="workflowRows">
-          ${workflows.length ? workflows.map(workflowRow).join("") : `<tr><td colspan="6" class="empty">还没有工作流。</td></tr>`}
+        <thead><tr><th>名称</th><th>平台</th><th>模式</th><th>状态</th><th>最近结果</th><th>操作</th></tr></thead>
+        <tbody>${workflows.length ? workflows.map(workflowRow).join("") : `<tr><td colspan="6" class="empty">还没有工作流。</td></tr>`}</tbody>
+      </table>
+    </section>
+    <section class="table-card" style="margin-top:14px">
+      <h2>运行记录与异常任务</h2>
+      <table class="table">
+        <thead><tr><th>类型</th><th>对象</th><th>状态</th><th>当前节点/原因</th><th>时间</th></tr></thead>
+        <tbody>
+          ${runs.slice(0, 8).map((run) => `<tr><td>运行</td><td>${esc(run.workflowId)}</td><td>${esc(run.status)}</td><td>${esc(run.currentNode || run.summary || "")}</td><td>${esc(formatDateTime(run.createdAt))}</td></tr>`).join("")}
+          ${exceptions.slice(0, 8).map((ex) => `<tr><td>异常</td><td>${esc(ex.workflowId)}</td><td>${esc(ex.status)}</td><td>${esc(ex.node)}：${esc(ex.error)}</td><td>${esc(formatDateTime(ex.createdAt))}</td></tr>`).join("")}
+          ${!runs.length && !exceptions.length ? `<tr><td colspan="5" class="empty">暂无运行记录和异常。</td></tr>` : ""}
         </tbody>
       </table>
     </section>
@@ -58,6 +133,18 @@ export function renderWorkflows(root) {
     const data = Object.fromEntries(formData);
     data.topicIds = formData.getAll("topicIds");
     data.targetPlatforms = formData.getAll("targetPlatforms");
+    data.topicSources = formData.getAll("topicSources");
+    data.materialSources = formData.getAll("materialSources");
+    data.reviewTopic = formData.has("reviewTopic");
+    data.reviewMaterial = formData.has("reviewMaterial");
+    data.reviewContent = formData.has("reviewContent");
+    data.requireFactCheck = formData.has("requireFactCheck");
+    data.allowSearch = formData.has("allowSearch");
+    data.allowAutoPublish = formData.has("allowAutoPublish");
+    data.autoRetry = formData.has("autoRetry");
+    data.notifyAdmin = formData.has("notifyAdmin");
+    data.platformAccounts = parsePlatformAccounts(data.platformAccountsText, data.targetPlatforms);
+    data.trigger = `${data.triggerType}：${data.schedule || ""}`;
     try {
       const response = await api.post(`/api/projects/${project.id}/workflows`, data);
       state.workflows.unshift(response.item);
@@ -71,15 +158,29 @@ export function renderWorkflows(root) {
   root.querySelectorAll("[data-run]").forEach((btn) => btn.addEventListener("click", () => runWorkflow(btn.dataset.run, root)));
 }
 
+function parsePlatformAccounts(text, platforms) {
+  const lines = String(text || "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  return platforms.map((platform) => {
+    const line = lines.find((item) => item.startsWith(`${platform}=`));
+    return {
+      platform,
+      accountName: line ? line.split("=").slice(1).join("=").trim() : `${platform}人工发布账号`,
+      authStatus: "未授权",
+      publishMode: "人工发布"
+    };
+  });
+}
+
 function workflowRow(item) {
+  const statusClass = item.status === "已完成" ? "green" : item.status === "失败" ? "red" : item.status === "等待素材审核" ? "gold" : "gold";
   return `
     <tr>
-      <td>${esc(item.name)}</td>
-      <td>${esc(item.type || "内容生成")}</td>
-      <td><span class="tag ${item.status === "已完成" ? "green" : item.status === "失败" ? "red" : "gold"}">${esc(item.status)}</span></td>
-      <td>${esc(item.trigger)}</td>
-      <td>${esc(formatDateTime(item.updatedAt))}</td>
-      <td><button class="secondary" type="button" data-run="${esc(item.id)}">运行</button></td>
+      <td><strong>${esc(item.name)}</strong><br /><span class="small muted">${esc(item.purpose || item.type || "日常内容运营")}</span></td>
+      <td>${esc((item.targetPlatforms || []).join("、"))}</td>
+      <td>${esc(item.runMode || "半自动")}</td>
+      <td><span class="tag ${statusClass}">${esc(item.status)}</span></td>
+      <td>${esc(item.auditSummary || "未运行")}</td>
+      <td><button class="secondary" type="button" data-run="${esc(item.id)}">立即运行/继续</button></td>
     </tr>
   `;
 }
@@ -91,11 +192,12 @@ async function runWorkflow(workflowId, root) {
     progressEl.innerHTML = `<p class="muted">任务已排队，进度：0/0</p>`;
     const job = await pollJob(response.jobId, {
       onProgress: (job) => {
-        progressEl.innerHTML = `<p class="muted">第 ${job.progress.done}/${job.progress.total} 条生成中，状态：${esc(job.status)}</p>`;
-      }
+        progressEl.innerHTML = `<p class="muted">第 ${job.progress.done}/${job.progress.total} 个节点处理中，状态：${esc(job.status)}</p>`;
+      },
+      timeoutMs: 180000
     });
     if (job.status === "成功") {
-      progressEl.innerHTML = `<p class="tag green">完成，结果已进入审核队列。</p>`;
+      progressEl.innerHTML = `<p class="tag green">完成：${esc(job.result?.runId || "结果已写入运行记录")}。如状态为等待素材审核，请到审核中心通过素材后再继续运行。</p>`;
     } else {
       progressEl.innerHTML = `<p class="tag red">失败：${esc(job.error || "未知错误")}</p>`;
     }

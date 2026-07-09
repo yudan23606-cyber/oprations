@@ -22,6 +22,11 @@ function initialContentStatus(settings, { riskLevel, source }) {
   return "审核通过";
 }
 
+// 素材环节：需要审核 -> 等待素材审核；否则 -> 素材通过。
+function initialMaterialStatus(settings) {
+  return reviewRequired(settings, "material") ? "等待素材审核" : "素材通过";
+}
+
 // 复盘环节：需要审核 -> 待审核（进队列）；否则 -> 已确认。
 function initialRetroStatus(settings) {
   return reviewRequired(settings, "retro") ? "待审核" : "已确认";
@@ -35,6 +40,7 @@ function shouldAutoPublish(settings, content) {
 module.exports = {
   reviewRequired,
   initialTopicStatus,
+  initialMaterialStatus,
   initialContentStatus,
   initialRetroStatus,
   shouldAutoPublish

@@ -46,7 +46,7 @@ const MAX_OUTPUT_TOKENS = 2000;
 function routeFor(taskType) {
   const db = readDatabase();
   const settings = db.settings || {};
-  const activeProvider = config.aiProvider !== "mock" ? config.aiProvider : settings.activeProvider || "mock";
+  const activeProvider = settings.activeProvider || config.aiProvider || "mock";
   const realMode = isRealMode(settings);
   const route = db.modelRoutes.find((item) => item.taskType === taskType && item.status === "启用")
     || db.modelRoutes.find((item) => item.status === "启用")
@@ -164,6 +164,12 @@ function systemPromptForTask(taskType) {
   if (taskType === "风险审核") {
     return "你是内容合规审核员。只输出 JSON。JSON 格式：{\"riskLevel\":\"低风险|中风险|高风险\",\"summary\":\"\",\"suggestions\":[\"\"]}。";
   }
+  if (taskType === "素材整理") {
+    return "你是运营素材整理Agent。只输出 JSON。JSON 格式：{\"key_points\":[],\"facts\":[],\"data\":[],\"cases\":[],\"quotes\":[],\"knowledge_base_items\":[],\"image_assets\":[],\"brand_assets\":[],\"risk_rules\":[],\"forbidden_expressions\":[],\"sources\":[],\"missing_information\":[]}。只整理给定资料，不得编造事实、价格、案例或承诺。";
+  }
+  if (taskType === "知识整理") {
+    return "你是知识库整理Agent。只输出 JSON。JSON 格式：{\"items\":[{\"title\":\"\",\"category\":\"项目介绍|产品服务|价格体系|用户画像|服务流程|常见问题|风险规则|案例资料|内容禁区\",\"knowledgeType\":\"事实|规则|价格|流程|FAQ|案例|风险|禁止表达|品牌语气|产品说明\",\"question\":\"\",\"answer\":\"\",\"summary\":\"\",\"keywords\":[\"\"],\"tags\":[\"\"],\"riskLevel\":\"低|中|高\",\"importance\":\"低|中|高\",\"sourceLocation\":\"\"}],\"duplicates\":[],\"conflicts\":[],\"missing_information\":[]}。禁止创造原资料中不存在的价格、退款规则、案例和服务承诺。";
+  }
   if (taskType === "数据复盘") {
     return "你是运营数据分析师。只输出 JSON。JSON 格式：{\"summary\":\"\",\"nextTopics\":[\"\"],\"stopDoing\":[\"\"],\"goalSuggestion\":{\"action\":\"保持|调整\",\"recommendedGoal\":\"\",\"reason\":\"\"}}。goalSuggestion 用于判断下阶段运营方向该保持还是调整；recommendedGoal 必须从用户给出的可选目标里选，reason 用一句话说明依据。";
   }
@@ -184,9 +190,22 @@ function userPromptForTask(taskType, input) {
     const materials = materialsFor(context);
     return [
       goalDirective(context),
-      "请基于以下项目、选题、知识库资料和可用素材生成可进入审核的内容草稿。只使用提供的资料，不要编造价格、承诺或案例；需要配图/素材时从「可用素材」里点名。",
+      "请基于以下项目、选题、已审核素材包、知识库资料和可用素材生成接近发布状态的成品草稿。只使用提供的资料，不要编造价格、承诺或案例；不同平台要做表达适配，不要原样复制。",
       JSON.stringify({ ...context, 知识库: materials.knowledge, 可用素材: materials.assets }, null, 2)
     ].filter(Boolean).join("\n\n");
+  }
+  if (taskType === "素材整理") {
+    const materials = materialsFor(context);
+    return [
+      "请围绕选题整理一个成品生成前可审核的素材包。输出必须可供人工确认事实、案例、风险和缺失信息。",
+      JSON.stringify({ ...context, 正式知识库: materials.knowledge, 可用素材: materials.assets }, null, 2)
+    ].join("\n\n");
+  }
+  if (taskType === "知识整理") {
+    return [
+      "请把原始资料拆分成多条结构化知识卡片。必须保留可追溯来源；资料未说明时写“知识缺失 / 需要人工补充 / 原资料未明确说明”。",
+      JSON.stringify(context, null, 2)
+    ].join("\n\n");
   }
   if (taskType === "数据复盘") {
     return [
@@ -210,7 +229,7 @@ function parseJsonObject(text) {
 }
 
 function isRealMode(settings) {
-  return settings.apiMode === "real" || settings.featureFlags?.realAiGateway || config.aiProvider !== "mock";
+  return settings.apiMode === "real" || settings.featureFlags?.realAiGateway;
 }
 
 function providerRuntimeStatus(provider = "mock") {
@@ -314,6 +333,46 @@ function mockOutput(taskType, input) {
       summary: highRisk ? "存在绝对承诺或敏感宣传，需要退回修改。" : mediumRisk ? "涉及价格或服务规则，需要人工核对知识库。" : "未发现明显高风险表达。",
       suggestions: highRisk ? ["删除绝对化承诺", "改为可验证的服务说明"] : ["人工确认后再发布"]
     };
+  }
+  if (taskType === "素材整理") {
+    const project = input?.project || {};
+    const topic = input?.topic || {};
+    const forbidden = String(project.forbiddenWords || "").split(/[、,，/]/).map((item) => item.trim()).filter(Boolean);
+    return {
+      key_points: [`围绕「${topic.title || "选题"}」解释用户关心的问题`, "优先引用项目正式知识库，不使用未经确认的价格或承诺"],
+      facts: [project.description || "项目资料不足，需要补充"],
+      data: [],
+      cases: [],
+      quotes: [],
+      knowledge_base_items: (input?.knowledge || []).slice(0, 5).map((item) => ({ id: item.id, title: item.title, category: item.category })),
+      image_assets: [],
+      brand_assets: [],
+      risk_rules: forbidden.map((word) => `避免使用：${word}`),
+      forbidden_expressions: forbidden,
+      sources: ["项目正式知识库", "工作流配置"],
+      missing_information: ["如涉及价格、退款、承诺或案例，请人工补充正式资料"]
+    };
+  }
+  if (taskType === "知识整理") {
+    const raw = String(input?.rawText || input?.content || "");
+    const chunks = raw.split(/\n{2,}|[。！？]\s*/).map((item) => item.trim()).filter(Boolean).slice(0, 8);
+    const items = (chunks.length ? chunks : [raw.slice(0, 300) || "原资料为空"]).map((text, index) => {
+      const highRisk = /价格|收费|退款|保证|承诺|赔付|违约|隐私|处罚/.test(text);
+      return {
+        title: text.slice(0, 28) || `知识卡片 ${index + 1}`,
+        category: highRisk ? "风险规则" : "项目介绍",
+        knowledgeType: highRisk ? "规则" : "事实",
+        question: "",
+        answer: text,
+        summary: text.slice(0, 120),
+        keywords: text.split(/[，、,.\s]/).filter(Boolean).slice(0, 6),
+        tags: [],
+        riskLevel: highRisk ? "高" : "低",
+        importance: highRisk ? "高" : "中",
+        sourceLocation: `段落 ${index + 1}`
+      };
+    });
+    return { items, duplicates: [], conflicts: [], missing_information: [] };
   }
   if (taskType === "数据复盘") {
     const goal = goalOf(input) || input?.project?.shortTermGoal || "获取用户";

@@ -1,7 +1,7 @@
 import { esc, formatDateTime, riskTag, $ } from "../render.js";
 import { api, canReview, currentProject, ui } from "../store.js";
 
-const KIND_LABEL = { topic: "选题审核", content: "内容审核", publish: "发布确认", retro: "复盘审核" };
+const KIND_LABEL = { topic: "选题审核", material: "素材审核", content: "成品审核", publish: "发布确认", retro: "复盘审核", knowledge: "知识审核" };
 
 let cards = [];
 let selectedIndex = 0;
@@ -37,6 +37,7 @@ function renderCards(root, project) {
     <div class="review-summary">
       <article class="metric"><span>当前项目</span><strong class="small">${esc(project.name)}</strong></article>
       <article class="metric"><span>今日待审</span><strong>${total}</strong></article>
+      <article class="metric"><span>素材/知识</span><strong>${cards.filter((card) => ["material", "knowledge"].includes(card.kind)).length}</strong></article>
       <article class="metric"><span>高风险</span><strong>${highRisk}</strong></article>
       <article class="metric muted-metric"><span>快捷键</span><strong class="small">J/K 移动 · A 通过 · R 打回 · X 拒绝</strong></article>
     </div>

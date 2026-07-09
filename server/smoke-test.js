@@ -1,6 +1,17 @@
 const assert = require("node:assert");
 
 const API_BASE = process.env.API_BASE || "http://127.0.0.1:8787";
+const POLL_ATTEMPTS = Number(process.env.SMOKE_POLL_ATTEMPTS || 120);
+const POLL_INTERVAL_MS = Number(process.env.SMOKE_POLL_INTERVAL_MS || 1000);
+
+const cleanup = {
+  token: "",
+  projectId: "",
+  userIds: [],
+  topicIds: [],
+  workflowIds: [],
+  contentIds: []
+};
 
 async function request(path, options = {}, token = "") {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -24,17 +35,49 @@ async function requestOk(path, options, token) {
   return payload;
 }
 
+async function cleanupCreatedData() {
+  if (!cleanup.token || !cleanup.projectId) return;
+  const ignore = async (fn) => {
+    try {
+      await fn();
+    } catch {
+      // Best-effort cleanup; keep the original smoke-test failure visible.
+    }
+  };
+
+  for (const contentId of cleanup.contentIds) {
+    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/contents/${contentId}`, { method: "DELETE" }, cleanup.token));
+  }
+  for (const workflowId of cleanup.workflowIds) {
+    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/workflows/${workflowId}`, { method: "DELETE" }, cleanup.token));
+  }
+  for (const topicId of cleanup.topicIds) {
+    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/topics/${topicId}`, { method: "DELETE" }, cleanup.token));
+  }
+  for (const userId of cleanup.userIds) {
+    await ignore(() => requestOk(`/api/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "停用" })
+    }, cleanup.token));
+  }
+  await ignore(() => requestOk("/api/auth/logout", { method: "POST" }, cleanup.token));
+}
+
 async function pollJob(jobId, token) {
   let job = null;
-  for (let attempt = 0; attempt < 30; attempt += 1) {
+  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
     job = (await requestOk(`/api/jobs/${jobId}`, {}, token)).job;
     if (job.status === "成功" || job.status === "失败") break;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+  if (!job || (job.status !== "成功" && job.status !== "失败")) {
+    throw new Error(`任务轮询超时：${jobId}`);
   }
   return job;
 }
 
 async function main() {
+  try {
   const health = await requestOk("/api/health");
   assert.equal(health.ok, true);
 
@@ -44,10 +87,12 @@ async function main() {
   });
   assert.ok(login.token);
   const token = login.token;
+  cleanup.token = token;
 
   const bootstrap = await requestOk("/api/bootstrap", {}, token);
   assert.ok(bootstrap.projects.length > 0);
   const projectId = bootstrap.projects[0].id;
+  cleanup.projectId = projectId;
 
   // --- 越权 403：运营人员账号不能管理用户 ---
   const opPhone = `tester_${Date.now()}`;
@@ -55,6 +100,7 @@ async function main() {
     method: "POST",
     body: JSON.stringify({ name: "端口验收-运营", phone: opPhone, password: "test123456", role: "运营人员" })
   }, token);
+  cleanup.userIds.push(createdOperator.user.id);
   const opLogin = await requestOk("/api/auth/login", {
     method: "POST",
     body: JSON.stringify({ phone: opPhone, password: "test123456" })
@@ -74,6 +120,7 @@ async function main() {
     })
   }, token);
   assert.ok(topic.item.id);
+  cleanup.topicIds.push(topic.item.id);
 
   const workflow = await requestOk(`/api/projects/${projectId}/workflows`, {
     method: "POST",
@@ -84,12 +131,14 @@ async function main() {
     })
   }, token);
   assert.ok(workflow.item.id);
+  cleanup.workflowIds.push(workflow.item.id);
 
   const queued = await requestOk(`/api/workflows/${workflow.item.id}/run`, { method: "POST" }, token);
   assert.ok(queued.jobId);
   const job = await pollJob(queued.jobId, token);
   assert.equal(job.status, "成功");
   assert.ok(job.result.generatedContentIds.length >= 2);
+  cleanup.contentIds.push(...job.result.generatedContentIds);
   const contentId = job.result.generatedContentIds[0];
 
   // --- 队列出现卡片 ---
@@ -107,6 +156,7 @@ async function main() {
   assert.equal(reviseJob.status, "成功");
   const newContentId = reviseJob.result.newContentId;
   assert.ok(newContentId);
+  cleanup.contentIds.push(newContentId);
 
   const queueAfterRevise = await requestOk("/api/review-queue", {}, token);
   const newCard = queueAfterRevise.cards.find((item) => item.id === newContentId);
@@ -121,6 +171,7 @@ async function main() {
       body: JSON.stringify({ title: "端口验收-人工内容", body: "人工撰写，用于验证审核通过流程", status: "待审核" })
     }, token);
     approvableContentId = manual.item.id;
+    cleanup.contentIds.push(approvableContentId);
   }
   const approve = await requestOk(`/api/review/content/${approvableContentId}/decision`, {
     method: "POST",
@@ -144,8 +195,6 @@ async function main() {
   assert.ok(audits.auditLogs.length > 0);
   assert.ok(audits.auditLogs.some((item) => item.action === "denied"), "越权尝试应写入审计日志");
 
-  await requestOk("/api/auth/logout", { method: "POST" }, token);
-
   console.log(JSON.stringify({
     ok: true,
     projectId,
@@ -155,6 +204,9 @@ async function main() {
     riskLevel: ai.output.riskLevel,
     auditLogs: audits.auditLogs.length
   }, null, 2));
+  } finally {
+    await cleanupCreatedData();
+  }
 }
 
 main().catch((error) => {
