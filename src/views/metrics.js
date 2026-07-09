@@ -33,7 +33,9 @@ export function renderMetrics(root) {
           <tbody>
             ${snapshots.length ? snapshots.slice(0, 20).map((item) => {
               const m = item.metrics || {};
-              return `<tr><td><span class="tag ${item.source === "ingest" ? "green" : "gold"}">${item.source === "ingest" ? "回传" : "手动"}</span></td><td>${esc(item.platform)}</td><td>${esc(item.date)}</td><td>${m.visits || 0}</td><td>${m.views || 0}</td><td>${m.leads || 0}</td><td>${m.orders || 0}</td><td>¥${Number(m.revenue || 0).toFixed(0)}</td></tr>`;
+              const label = item.source === "auto" ? "自动" : item.source === "ingest" ? "回传" : "手动";
+              const tag = item.source === "auto" || item.source === "ingest" ? "green" : "gold";
+              return `<tr><td><span class="tag ${tag}">${label}</span></td><td>${esc(item.platform)}</td><td>${esc(item.date)}</td><td>${m.visits || 0}</td><td>${m.views || 0}</td><td>${m.leads || 0}</td><td>${m.orders || 0}</td><td>¥${Number(m.revenue || 0).toFixed(0)}</td></tr>`;
             }).join("") : `<tr><td colspan="8" class="empty">还没有数据。</td></tr>`}
           </tbody>
         </table>

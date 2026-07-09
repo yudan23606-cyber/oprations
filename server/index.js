@@ -135,6 +135,16 @@ async function route(req, res, cors) {
     return;
   }
 
+  if (req.method === "GET" && pathname === "/api/collect.js") {
+    sendCollectScript(req, res, url);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/collect/event") {
+    await routeCollectEvent(req, res);
+    return;
+  }
+
   if (req.method === "POST" && pathname === "/api/auth/login") {
     const ip = req.socket.remoteAddress || "unknown";
     if (rateLimit.isRateLimited(ip)) {
@@ -1748,6 +1758,120 @@ function resolveIngestProject(req) {
 function touchIngestKey(db, keyId) {
   const k = (db.ingestKeys || []).find((x) => x.id === keyId);
   if (k) k.lastUsedAt = new Date().toISOString();
+}
+
+function trackingProject(trackingId) {
+  const db = readDatabase();
+  return db.projects.find((project) => project.trackingId === trackingId || project.id === trackingId) || null;
+}
+
+function metricKey({ projectId, date, source, contentRef }) {
+  return (item) => item.projectId === projectId && item.date === date && item.platform === source && (item.contentRef || "") === (contentRef || "");
+}
+
+function incrementMetric({ projectId, source, contentRef, increments }) {
+  return transaction((db) => {
+    db.metricSnapshots ||= [];
+    const date = new Date().toISOString().slice(0, 10);
+    const existing = db.metricSnapshots.find(metricKey({ projectId, date, source, contentRef }));
+    const current = existing || {
+      id: id("metric"),
+      projectId,
+      contentId: contentRef || "",
+      contentRef: contentRef || "",
+      platform: source,
+      date,
+      metrics: { views: 0, likes: 0, comments: 0, leads: 0, visits: 0, pv: 0, orders: 0, revenue: 0 },
+      source: "auto",
+      createdAt: new Date().toISOString()
+    };
+    current.metrics ||= {};
+    Object.entries(increments).forEach(([key, value]) => {
+      current.metrics[key] = Number(current.metrics[key] || 0) + Number(value || 0);
+    });
+    current.source = "auto";
+    current.updatedAt = new Date().toISOString();
+    if (!existing) db.metricSnapshots.unshift(current);
+    return current;
+  });
+}
+
+function sendCollectScript(req, res, url) {
+  const tid = String(url.searchParams.get("tid") || "");
+  const script = `
+(function(){
+  var tid=${JSON.stringify(tid)};
+  if(!tid) return;
+  var scriptUrl=document.currentScript&&document.currentScript.src?new URL(document.currentScript.src):new URL("/api/collect.js", location.origin);
+  var endpoint=scriptUrl.href.replace(/\\/api\\/collect\\.js.*$/, "/api/collect/event");
+  var day=new Date().toISOString().slice(0,10);
+  var sidKey="ops_collect_sid_"+tid;
+  var dayKey="ops_collect_seen_"+tid+"_"+day;
+  var sid=localStorage.getItem(sidKey);
+  if(!sid){sid=Date.now().toString(36)+Math.random().toString(36).slice(2);localStorage.setItem(sidKey,sid);}
+  var firstVisitToday=!localStorage.getItem(dayKey);
+  if(firstVisitToday) localStorage.setItem(dayKey,"1");
+  function send(event, extra){
+    var payload=Object.assign({trackingId:tid,event:event,url:location.href,path:location.pathname,referrer:document.referrer,sessionId:sid,title:document.title},extra||{});
+    var body=JSON.stringify(payload);
+    if(navigator.sendBeacon){navigator.sendBeacon(endpoint,new Blob([body],{type:"text/plain"}));return;}
+    fetch(endpoint,{method:"POST",headers:{"Content-Type":"text/plain"},body:body,keepalive:true}).catch(function(){});
+  }
+  send("pageview",{firstVisit:firstVisitToday});
+  document.addEventListener("click",function(e){
+    var target=e.target.closest("[data-ops-event]");
+    if(target) send(target.getAttribute("data-ops-event")||"click",{label:target.getAttribute("data-ops-label")||target.textContent.trim().slice(0,60)});
+  },true);
+  document.addEventListener("submit",function(e){
+    var form=e.target;
+    if(!form.matches("[data-ops-lead]")) return;
+    var fd=new FormData(form);
+    send("lead",{demand:fd.get("demand")||fd.get("message")||fd.get("需求")||"官网表单提交",contact:fd.get("contact")||fd.get("phone")||fd.get("mobile")||fd.get("微信")||"",sourcePlatform:"官网表单",externalId:form.getAttribute("data-ops-external-id")||""});
+  },true);
+  window.opsTrack=function(event, extra){send(event, extra||{});};
+})();`;
+  res.writeHead(200, {
+    "Content-Type": "application/javascript; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(script);
+}
+
+async function routeCollectEvent(req, res) {
+  const cors = createCorsHeaders("*");
+  const body = await parseBody(req, 128 * 1024);
+  const project = trackingProject(String(body.trackingId || ""));
+  if (!project) {
+    sendJson(res, 404, { ok: false }, cors);
+    return;
+  }
+  const event = String(body.event || "pageview");
+  const source = String(body.source || "官网自动采集");
+  const contentRef = String(body.contentRef || body.path || "");
+  let metric = null;
+  if (event === "pageview") {
+    metric = incrementMetric({ projectId: project.id, source, contentRef, increments: { pv: 1, visits: body.firstVisit ? 1 : 0, views: 1 } });
+  } else if (event === "lead") {
+    metric = incrementMetric({ projectId: project.id, source, contentRef, increments: { leads: 1 } });
+    if (body.demand || body.contact) {
+      transaction((db) => {
+        const externalId = body.externalId || `${body.sessionId || ""}:${Date.now()}`;
+        if (body.externalId && db.leads.some((lead) => lead.projectId === project.id && lead.externalId === externalId)) return;
+        const lead = createCollectionItem("leads", project.id, {
+          sourcePlatform: body.sourcePlatform || "官网表单",
+          leadType: "个人",
+          demand: body.demand || "官网表单提交",
+          contact: body.contact || "",
+          notes: `自动采集：${body.url || ""}`
+        }, { name: "自动采集" });
+        lead.externalId = externalId;
+        db.leads.unshift(lead);
+      });
+    }
+  } else {
+    metric = incrementMetric({ projectId: project.id, source, contentRef, increments: { views: 1 } });
+  }
+  sendJson(res, 202, { ok: true, id: metric?.id || "" }, cors);
 }
 
 async function routeIngestMetrics(req, res, cors) {

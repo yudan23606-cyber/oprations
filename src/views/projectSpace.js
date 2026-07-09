@@ -478,11 +478,39 @@ async function renderIngest(root, project) {
     root.innerHTML = `<div class="empty-state">加载失败：${esc(error.message)}</div>`;
     return;
   }
+  const trackingId = project.trackingId || project.id;
+  const collectScript = `<script async src="https://mypaida.com/operation/api/collect.js?tid=${trackingId}"></script>`;
+  const leadFormExample = `<form data-ops-lead>
+  <input name="contact" placeholder="手机号/微信" />
+  <textarea name="demand" placeholder="咨询需求"></textarea>
+  <button type="submit">提交咨询</button>
+</form>`;
+  const clickExample = `<button data-ops-event="consult_click" data-ops-label="首页立即咨询">立即咨询</button>`;
 
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
-        <h2>生成接口密钥</h2>
+        <h2>自动数据采集</h2>
+        <div class="panel">
+          <h3>1. 网站访问自动采集</h3>
+          <p class="small muted">把下面脚本放到你网站页面的 &lt;head&gt; 或底部。它会自动采集 PV、UV、页面曝光，不需要手动录入，也不会暴露接口密钥。</p>
+          <code style="display:block;word-break:break-all;padding:10px;background:var(--surface-0,#f5f7fa);border-radius:8px">${esc(collectScript)}</code>
+          <p class="small muted">Tracking ID：${esc(trackingId)}</p>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <h3>2. 表单线索自动采集</h3>
+          <p class="small muted">给网站表单加 <code>data-ops-lead</code>，提交时会自动写入客户线索，并给当天数据加 1 条线索。</p>
+          <pre style="white-space:pre-wrap;word-break:break-all;font-family:var(--font-mono,monospace);font-size:12px;background:var(--surface-0,#f5f7fa);padding:10px;border-radius:8px">${esc(leadFormExample)}</pre>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <h3>3. 按钮点击自动采集</h3>
+          <p class="small muted">给关键按钮加 <code>data-ops-event</code>，可记录咨询点击、下载点击、预约点击等行为。</p>
+          <pre style="white-space:pre-wrap;word-break:break-all;font-family:var(--font-mono,monospace);font-size:12px;background:var(--surface-0,#f5f7fa);padding:10px;border-radius:8px">${esc(clickExample)}</pre>
+        </div>
+      </section>
+      <section class="form-card">
+        <h2>后端密钥回传</h2>
+        <p class="small muted">订单、收入、真实成交额这类数据必须由你网站后端回传，不能放前端脚本，防止被刷。</p>
         <form class="form-grid" id="ingestKeyForm">
           <label class="wide">密钥名称<input name="name" required placeholder="例如：官网生产环境" /></label>
           <button class="primary wide" type="submit">生成密钥</button>
@@ -497,19 +525,19 @@ X-Ingest-Key: ik_live_…
           <p class="small muted">完整字段与示例见 docs/ingest-api-spec.md。</p>
         </div>
       </section>
-      <section class="card stack">
-        <div class="row"><h2>已有密钥</h2><span class="tag blue">${keys.length} 把</span></div>
-        <div class="list">
-          ${keys.length ? keys.map((k) => `
-            <article class="list-item">
-              <div class="item-top"><h3>${esc(k.name)}</h3><span class="tag ${k.status === "启用" ? "green" : "red"}">${esc(k.status)}</span></div>
-              <p class="small">前缀：${esc(k.prefix)}…｜最近使用：${k.lastUsedAt ? esc(formatDateTime(k.lastUsedAt)) : "从未"}</p>
-              <div class="button-row"><button class="danger small" type="button" data-revoke="${esc(k.id)}">吊销</button></div>
-            </article>
-          `).join("") : `<div class="empty">还没有密钥，生成一把给你的网站用。</div>`}
-        </div>
-      </section>
     </div>
+    <section class="card stack" style="margin-top:14px">
+      <div class="row"><h2>接口密钥</h2><span class="tag blue">${keys.length} 把</span></div>
+      <div class="list">
+        ${keys.length ? keys.map((k) => `
+          <article class="list-item">
+            <div class="item-top"><h3>${esc(k.name)}</h3><span class="tag ${k.status === "启用" ? "green" : "red"}">${esc(k.status)}</span></div>
+            <p class="small">前缀：${esc(k.prefix)}…｜最近使用：${k.lastUsedAt ? esc(formatDateTime(k.lastUsedAt)) : "从未"}</p>
+            <div class="button-row"><button class="danger small" type="button" data-revoke="${esc(k.id)}">吊销</button></div>
+          </article>
+        `).join("") : `<div class="empty">还没有密钥。访问/PV 不需要密钥；订单/收入回传时再生成一把。</div>`}
+      </div>
+    </section>
   `;
 
   root.querySelector("#ingestKeyForm").addEventListener("submit", async (event) => {
