@@ -850,10 +850,15 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
   const project = db.projects.find((item) => item.id === workflow.projectId);
-  const topics = db.topics
-    .filter((item) => item.projectId === workflow.projectId && item.status !== "已删除")
-    .sort((a, b) => Number(b.status === "使用中") - Number(a.status === "使用中"))
-    .slice(0, Number(workflow.topicCount || 3));
+  const selectedIds = Array.isArray(workflow.topicIds) ? workflow.topicIds : [];
+  const topics = selectedIds.length
+    // 勾选了具体选题：只做这些（仍存在、未删除的）。
+    ? db.topics.filter((item) => item.projectId === workflow.projectId && item.status !== "已删除" && selectedIds.includes(item.id))
+    // 没勾选：回退到"取用选题数"，优先"使用中"。
+    : db.topics
+        .filter((item) => item.projectId === workflow.projectId && item.status !== "已删除")
+        .sort((a, b) => Number(b.status === "使用中") - Number(a.status === "使用中"))
+        .slice(0, Number(workflow.topicCount || 3));
   const platforms = workflow.targetPlatforms?.length ? workflow.targetPlatforms : job.payload.platforms || ["小红书", "抖音", "视频号"];
   const total = topics.length * platforms.length;
   let done = 0;
@@ -1553,6 +1558,8 @@ function createCollectionItem(collection, projectId, body, user) {
       type: body.type === "数据复盘" ? "数据复盘" : "内容生成",
       trigger: body.trigger || "手动运行",
       topicCount: Number(body.topicCount || 3),
+      // 明确勾选的选题（优先于 topicCount）。
+      topicIds: Array.isArray(body.topicIds) ? body.topicIds.filter(Boolean) : [],
       targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"],
       steps: ["生成选题", "多平台内容", "视频脚本", "封面方案", "风险审核", "通知审核"].map((name) => ({ name, status: "等待" })),
       status: "待运行",
@@ -1610,7 +1617,7 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "type", "trigger", "topicCount", "targetPlatforms", "status"],
+    workflows: ["name", "type", "trigger", "topicCount", "topicIds", "targetPlatforms", "status"],
     metrics: ["platform", "date", "metrics"]
   }[collection] || [];
   updateFields(row, body, fields);

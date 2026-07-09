@@ -8,6 +8,7 @@ export function renderWorkflows(root) {
     return;
   }
   const workflows = state.workflows.filter((item) => item.projectId === project.id);
+  const topics = state.topics.filter((item) => item.projectId === project.id && !["已删除", "已拒绝", "已废弃"].includes(item.status));
 
   root.innerHTML = `
     <div class="two-col">
@@ -16,8 +17,12 @@ export function renderWorkflows(root) {
         <form class="form-grid" id="workflowForm">
           <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 内容生产流水线" /></label>
           <label>类型<select name="type"><option value="内容生成">内容生成</option><option value="数据复盘">数据复盘</option></select></label>
-          <label>取用选题数<select name="topicCount"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
-          <p class="small muted" style="grid-column:1/-1;margin:0">从<strong>已有选题</strong>里取这么多条做成内容（优先"使用中"的选题）。工作流<strong>不新建选题</strong>——选题请在「项目空间 → 选题」里生成。</p>
+          <label class="wide">选择要做成内容的选题（勾选后，每条 × 各平台生成一版）
+            <div class="topic-picker" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto;border:1px solid var(--line,#dde5ea);border-radius:8px;padding:10px;margin-top:6px">
+              ${topics.length ? topics.map((t) => `<label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer"><input type="checkbox" name="topicIds" value="${esc(t.id)}" ${t.status === "使用中" ? "checked" : ""} /><span class="tag ${t.status === "使用中" ? "green" : "gold"}">${esc(t.status)}</span><span>${esc(t.title)}</span></label>`).join("") : `<p class="small muted" style="margin:0">还没有选题。先去「项目空间 → 选题」生成或新建选题，再回来。</p>`}
+            </div>
+          </label>
+          <p class="small muted" style="grid-column:1/-1;margin:0">默认勾选"使用中"（已审核通过）的选题。不勾任何一条时，按"使用中"优先取 3 条。数据复盘类型可忽略此项。</p>
           <label class="wide">触发方式<input name="trigger" value="手动运行" placeholder="手动运行 / daily@09:00 / 分 时 日 月 周" /></label>
           <p class="small muted">定时触发支持 daily@HH:mm，或标准 5 段 cron 表达式（分 时 日 月 周），系统每分钟检查一次。</p>
           <button class="primary wide" type="submit">创建工作流</button>
@@ -44,7 +49,9 @@ export function renderWorkflows(root) {
   root.querySelector("#workflowForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
-    const data = Object.fromEntries(new FormData(form));
+    const formData = new FormData(form);
+    const data = Object.fromEntries(formData);
+    data.topicIds = formData.getAll("topicIds");
     try {
       const response = await api.post(`/api/projects/${project.id}/workflows`, data);
       state.workflows.unshift(response.item);
