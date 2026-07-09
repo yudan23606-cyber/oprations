@@ -1457,6 +1457,18 @@ async function routeReviewDecision(req, res, cors, user, kind, itemId) {
   }
 
   if (decision === "reject") {
+    if (kind === "knowledge") {
+      const removed = transaction((nextDb) => {
+        const row = nextDb.pendingKnowledgeItems.find((item) => item.id === itemId);
+        if (!row) return null;
+        nextDb.pendingKnowledgeItems = nextDb.pendingKnowledgeItems.filter((item) => item.id !== itemId);
+        nextDb.reviewRecords.unshift(makeReviewRecord({ user, kind, record: row, decision, note, result: "已拒绝并删除" }));
+        return row;
+      });
+      auditLog({ userId: user.id, action: "review.reject.delete", resourceType: kind, resourceId: itemId, projectId: record.projectId, detail: { note }, ip: req.socket.remoteAddress });
+      sendJson(res, 200, { item: removed, deleted: true }, cors);
+      return;
+    }
     const updated = transaction((nextDb) => {
       const row = nextDb[collectionKey].find((item) => item.id === itemId);
       if (!row) return null;

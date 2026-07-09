@@ -139,6 +139,7 @@ function renderKnowledge(root, project) {
   const items = byProject(state.knowledgeBase, project);
   const sourceDocs = byProject(state.sourceDocuments || [], project);
   const pending = byProject(state.pendingKnowledgeItems || [], project).filter((item) => item.reviewStatus === "待人工审核");
+  const canDelete = isSuperAdmin();
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
@@ -177,6 +178,7 @@ function renderKnowledge(root, project) {
               <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag gold">${esc(item.category || item.categoryLevel1 || "待分类")}</span></div>
               <p class="muted">${esc(item.summary || item.answer || "等待审核确认")}</p>
               <p class="small">风险：${esc(item.riskLevel || "低")}｜来源：${esc(item.sourceLocation || "-")}</p>
+              ${canDelete ? `<div class="button-row"><button class="danger small" type="button" data-del-pending-knowledge="${esc(item.id)}">删除</button></div>` : ""}
             </article>
           `).join("") : `<div class="empty">暂无待审核知识。</div>`}
         </div>
@@ -231,6 +233,18 @@ function renderKnowledge(root, project) {
       alert(`导入失败：${error.message}`);
     }
   });
+
+  $all("[data-del-pending-knowledge]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const item = state.pendingKnowledgeItems.find((candidate) => candidate.id === btn.dataset.delPendingKnowledge);
+    if (!confirm(`确认删除待审核知识「${item?.title || ""}」？`)) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/pending-knowledge/${btn.dataset.delPendingKnowledge}`);
+      state.pendingKnowledgeItems = state.pendingKnowledgeItems.filter((candidate) => candidate.id !== btn.dataset.delPendingKnowledge);
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`删除失败：${error.message}`);
+    }
+  }));
 }
 
 function fileToBase64(file) {
