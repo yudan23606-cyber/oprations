@@ -17,6 +17,16 @@ const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
+const DEFAULT_CONTENT_TYPES = {
+  微信公众号: "图文文章",
+  小红书: "短图文",
+  抖音: "短视频",
+  视频号: "短视频",
+  今日头条: "图文文章",
+  知乎: "问答/长文",
+  微博: "短图文",
+  网站: "网页文章"
+};
 
 function forbidden(res, cors, user, action, resourceType, projectId, ip) {
   auditLog({ userId: user.id, action: "denied", resourceType, projectId: projectId || "", detail: { attempted: action }, ip: ip || "" });
@@ -1066,15 +1076,17 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
 
     for (const platform of platforms) {
       try {
+        const platformAccount = (workflow.platformAccounts || []).find((item) => item.platform === platform) || {};
         const ai = await buildModelResult({
           taskType: "文案生成",
           input: {
             project,
             topic: topicItem,
             platform,
+            contentType: platformAccount.contentType || DEFAULT_CONTENT_TYPES[platform] || "图文文章",
             materialPack: materialPack.package,
             nodeAiConfig: workflow.nodeAiConfig?.content || {},
-            platformAccount: (workflow.platformAccounts || []).find((item) => item.platform === platform) || {}
+            platformAccount
           }
         });
         const content = {
@@ -1085,8 +1097,8 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
           workflowRunId: job.id,
           materialPackId: materialPack.id,
           platform,
-          platformAccount: (workflow.platformAccounts || []).find((item) => item.platform === platform)?.accountName || "",
-          contentType: platform === "公众号" ? "长文" : "图文 / 短视频",
+          platformAccount: platformAccount.accountName || "",
+          contentType: platformAccount.contentType || DEFAULT_CONTENT_TYPES[platform] || "图文文章",
           title: ai.output.title || `${platform}：${topicItem.title}`,
           body: ai.output.body || "",
           script: ai.output.script || "",
@@ -1886,14 +1898,18 @@ function createCollectionItem(collection, projectId, body, user) {
   }
   if (collection === "workflows") {
     const targetPlatforms = Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"];
-    const platformAccounts = Array.isArray(body.platformAccounts)
-      ? body.platformAccounts
+    const platformAccounts = (Array.isArray(body.platformAccounts)
+      ? body.platformAccounts.map((account) => ({
+          ...account,
+          contentType: account.contentType || DEFAULT_CONTENT_TYPES[account.platform] || "图文文章"
+        }))
       : targetPlatforms.map((platform) => ({
           platform,
           accountName: body[`${platform}Account`] || `${platform}人工发布账号`,
+          contentType: body[`${platform}ContentType`] || DEFAULT_CONTENT_TYPES[platform] || "图文文章",
           authStatus: "未授权",
           publishMode: "人工发布"
-        }));
+        })));
     return {
       id: id("workflow"),
       projectId,

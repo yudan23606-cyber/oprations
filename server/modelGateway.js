@@ -190,7 +190,7 @@ function userPromptForTask(taskType, input) {
     const materials = materialsFor(context);
     return [
       goalDirective(context),
-      "请基于以下项目、选题、已审核素材包、知识库资料和可用素材生成接近发布状态的成品草稿。只使用提供的资料，不要编造价格、承诺或案例；不同平台要做表达适配，不要原样复制。",
+      `请基于以下项目、选题、已审核素材包、知识库资料和可用素材生成接近发布状态的成品草稿。目标平台：${context.platform || "未指定"}；内容类型：${context.contentType || "未指定"}。只使用提供的资料，不要编造价格、承诺或案例；不同平台和内容类型要做表达适配，不要原样复制。`,
       JSON.stringify({ ...context, 知识库: materials.knowledge, 可用素材: materials.assets }, null, 2)
     ].filter(Boolean).join("\n\n");
   }
@@ -386,12 +386,13 @@ function mockOutput(taskType, input) {
   }
   const topic = input?.topic || {};
   const platform = input?.platform || "小红书";
+  const contentType = input?.contentType || "图文文章";
   const goal = goalOf(input) || input?.project?.shortTermGoal || "获取用户";
   const flavor = mockFlavor(goal);
   const materials = materialsFor(input);
   const kb = materials.knowledge[0];
   const assetName = materials.assets[0]?.title || "";
-  const title = topic.title ? `${platform}：${topic.title}` : "AI 生成内容草稿";
+  const title = topic.title ? `${platform}${contentType ? `/${contentType}` : ""}：${topic.title}` : "AI 生成内容草稿";
   const painPoint = topic.painPoint || "用户还没找到靠谱的判断标准";
   const hook = topic.hook || flavor.hook;
   const cta = topic.cta || flavor.cta;

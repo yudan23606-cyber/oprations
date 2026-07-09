@@ -5,6 +5,17 @@ const { config } = require("./config");
 
 const dbPath = path.join(config.dataDir, "ops-platform-db.json");
 
+const DEFAULT_CONTENT_TYPES = {
+  微信公众号: "图文文章",
+  小红书: "短图文",
+  抖音: "短视频",
+  视频号: "短视频",
+  今日头条: "图文文章",
+  知乎: "问答/长文",
+  微博: "短图文",
+  网站: "网页文章"
+};
+
 function defaultDatabase() {
   const now = new Date().toISOString();
   const adminId = id("user");
@@ -238,6 +249,10 @@ function normalizeDatabase(db) {
     workflow.purpose ||= workflow.type === "数据复盘" ? "数据复盘" : "日常内容运营";
     workflow.runMode ||= "半自动";
     workflow.platformAccounts ||= [];
+    workflow.platformAccounts = workflow.platformAccounts.map((account) => ({
+      ...account,
+      contentType: account.contentType || DEFAULT_CONTENT_TYPES[account.platform] || "图文文章"
+    }));
     workflow.topicConfig ||= {};
     workflow.materialConfig ||= {};
     workflow.contentConfig ||= {};

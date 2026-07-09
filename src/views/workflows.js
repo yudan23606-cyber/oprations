@@ -6,6 +6,16 @@ const PURPOSES = ["日常内容运营", "产品推广", "活动推广", "品牌�
 const RUN_MODES = ["全人工", "AI辅助", "半自动", "全自动"];
 const TOPIC_SOURCES = ["从选题中心人工选择", "AI自动生成", "项目知识库", "用户问题库", "历史高表现内容", "手动输入", "多来源综合"];
 const MATERIAL_SOURCES = ["项目正式知识库", "原始资料库", "历史内容库", "素材库", "人工补充"];
+const DEFAULT_CONTENT_TYPES = {
+  微信公众号: "图文文章",
+  小红书: "短图文",
+  抖音: "短视频",
+  视频号: "短视频",
+  今日头条: "图文文章",
+  知乎: "问答/长文",
+  微博: "短图文",
+  网站: "网页文章"
+};
 
 export function renderWorkflows(root) {
   const project = currentProject();
@@ -43,10 +53,11 @@ export function renderWorkflows(root) {
               ${PLATFORMS.map((p, i) => `<label class="checkline"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} /> ${p}</label>`).join("")}
             </div>
           </label>
-          <label class="wide">平台账号（每行：平台=账号名称；未接入发布 API 时会进入人工发布）
-            <textarea name="platformAccountsText" rows="3">微信公众号=${project.name}
-小红书=${project.name}
-抖音=${project.name}</textarea>
+          <label class="wide">平台账号与内容类型（每行：平台=账号名称=内容类型）
+            <textarea name="platformAccountsText" rows="4">微信公众号=${project.name}=图文文章
+小红书=${project.name}=短图文
+抖音=${project.name}=短视频</textarea>
+            <span class="small muted">内容类型示例：图文文章、短图文、短视频、活动通知、问答/长文、网页文章。未接入发布 API 时会进入人工发布。</span>
           </label>
 
           <h3 class="wide">步骤3：触发规则</h3>
@@ -162,9 +173,11 @@ function parsePlatformAccounts(text, platforms) {
   const lines = String(text || "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
   return platforms.map((platform) => {
     const line = lines.find((item) => item.startsWith(`${platform}=`));
+    const parts = line ? line.split("=") : [];
     return {
       platform,
-      accountName: line ? line.split("=").slice(1).join("=").trim() : `${platform}人工发布账号`,
+      accountName: parts[1]?.trim() || `${platform}人工发布账号`,
+      contentType: parts.slice(2).join("=").trim() || DEFAULT_CONTENT_TYPES[platform] || "图文文章",
       authStatus: "未授权",
       publishMode: "人工发布"
     };
@@ -176,7 +189,7 @@ function workflowRow(item) {
   return `
     <tr>
       <td><strong>${esc(item.name)}</strong><br /><span class="small muted">${esc(item.purpose || item.type || "日常内容运营")}</span></td>
-      <td>${esc((item.targetPlatforms || []).join("、"))}</td>
+      <td>${esc((item.platformAccounts || []).map((account) => `${account.platform}/${account.contentType || DEFAULT_CONTENT_TYPES[account.platform] || "内容"}`).join("、") || (item.targetPlatforms || []).join("、"))}</td>
       <td>${esc(item.runMode || "半自动")}</td>
       <td><span class="tag ${statusClass}">${esc(item.status)}</span></td>
       <td>${esc(item.auditSummary || "未运行")}</td>
