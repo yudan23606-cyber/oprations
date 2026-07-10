@@ -9,8 +9,36 @@ export function renderMetrics(root) {
   }
   const snapshots = state.metricSnapshots.filter((item) => item.projectId === project.id);
   const reports = state.retroReports.filter((item) => item.projectId === project.id);
+  const connectedSnapshots = snapshots.filter((item) => item.source === "auto" || item.source === "ingest");
+  const ingestSnapshots = snapshots.filter((item) => item.source === "ingest");
+  const autoSnapshots = snapshots.filter((item) => item.source === "auto");
+  const latestConnected = connectedSnapshots
+    .slice()
+    .sort((a, b) => new Date(b.updatedAt || b.createdAt || b.date).getTime() - new Date(a.updatedAt || a.createdAt || a.date).getTime())[0];
+  const isBackendConnected = connectedSnapshots.length > 0;
+  const connectedLabel = isBackendConnected ? "已接入后台" : "待接入后台";
+  const connectedTag = isBackendConnected ? "green" : "gold";
+  const connectedSource = ingestSnapshots.length ? "后端回传" : autoSnapshots.length ? "前端自动采集" : "暂无数据";
+  const latestConnectedTime = latestConnected ? formatDateTime(latestConnected.updatedAt || latestConnected.createdAt || latestConnected.date) : "等待首次数据";
 
   root.innerHTML = `
+    <section class="card stack" style="margin-bottom:14px">
+      <div class="row">
+        <div>
+          <h2>项目接入状态</h2>
+          <p class="muted">${isBackendConnected ? "平台已检测到该项目的数据接入，后续复盘会优先使用自动采集与后端回传数据。" : "平台还没有检测到该项目的自动采集或后端回传数据，接入脚本/接口生效后这里会自动变为已接入。"}</p>
+        </div>
+        <span class="tag ${connectedTag}">${connectedLabel}</span>
+      </div>
+      <div class="three-col">
+        <div class="metric"><span>接入方式</span><strong>${esc(connectedSource)}</strong></div>
+        <div class="metric"><span>自动数据</span><strong>${connectedSnapshots.length}</strong></div>
+        <div class="metric"><span>最近同步</span><strong>${esc(latestConnectedTime)}</strong></div>
+        <div class="metric"><span>Tracking ID</span><strong>${esc(project.trackingId || project.id)}</strong></div>
+        <div class="metric"><span>前端采集</span><strong>${autoSnapshots.length}</strong></div>
+        <div class="metric"><span>后端回传</span><strong>${ingestSnapshots.length}</strong></div>
+      </div>
+    </section>
     <div class="two-col">
       <section class="form-card">
         <h2>手动录入数据</h2>

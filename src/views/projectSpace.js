@@ -12,6 +12,7 @@ const TABS = [
 
 let activeTab = "overview";
 let editingTopicId = null;
+let editingKnowledgeId = null;
 
 export function renderProjectSpace(root) {
   const project = currentProject();
@@ -139,22 +140,27 @@ function renderKnowledge(root, project) {
   const items = byProject(state.knowledgeBase, project);
   const sourceDocs = byProject(state.sourceDocuments || [], project);
   const pending = byProject(state.pendingKnowledgeItems || [], project).filter((item) => item.reviewStatus === "待人工审核");
+  const editing = editingKnowledgeId ? items.find((item) => item.id === editingKnowledgeId) : null;
+  if (editingKnowledgeId && !editing) editingKnowledgeId = null;
+  const categoryOptions = ["项目介绍", "产品服务", "价格体系", "用户画像", "服务流程", "常见问题", "风险规则", "案例资料", "内容禁区"];
+  const selectedCategory = editing?.category || categoryOptions[0];
   const canDelete = isSuperAdmin();
   root.innerHTML = `
     <div class="two-col">
       <section class="form-card">
-        <h2>新增知识条目</h2>
+        <h2>${editing ? "编辑知识条目" : "新增知识条目"}</h2>
         <form class="form-grid" id="knowledgeForm">
-          <label>分类<select name="category">${["项目介绍", "产品服务", "价格体系", "用户画像", "服务流程", "常见问题", "风险规则", "案例资料", "内容禁区"].map((item) => `<option>${item}</option>`).join("")}</select></label>
-          <label>标题<input name="title" required placeholder="例如：服务流程" /></label>
-          <label class="wide">内容<textarea name="content" required placeholder="项目资料、价格、规则或禁区"></textarea></label>
-          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>保存知识库</button>
+          <label>分类<select name="category">${categoryOptions.map((item) => `<option ${item === selectedCategory ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+          <label>标题<input name="title" required placeholder="例如：服务流程" value="${esc(editing?.title || "")}" /></label>
+          <label class="wide">内容<textarea name="content" required placeholder="项目资料、价格、规则或禁区">${esc(editing?.content || "")}</textarea></label>
+          <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>${editing ? "保存修改" : "保存知识库"}</button>
+          ${editing ? `<button class="ghost wide" type="button" id="cancelKnowledgeEditBtn">取消编辑</button>` : ""}
         </form>
         <div class="panel" style="margin-top:14px">
           <h3>文件导入与 AI 整理</h3>
           <p class="small muted">上传后会先保存原始资料，AI 拆分为知识卡片并进入审核队列；审核通过后才进入正式知识库。</p>
           <form class="form-grid" id="knowledgeImportForm">
-            <label>默认分类<select name="category">${["项目介绍", "产品服务", "价格体系", "用户画像", "服务流程", "常见问题", "风险规则", "案例资料", "内容禁区"].map((item) => `<option>${item}</option>`).join("")}</select></label>
+            <label>默认分类<select name="category">${categoryOptions.map((item) => `<option>${item}</option>`).join("")}</select></label>
             <label class="wide">选择文件<input name="files" type="file" multiple accept=".md,.txt,.docx" /></label>
             <button class="secondary wide" type="submit" ${session.connected ? "" : "disabled"}>导入并生成待审核知识</button>
           </form>
@@ -165,9 +171,13 @@ function renderKnowledge(root, project) {
         <div class="row"><h2>正式知识库</h2><span class="tag blue">${items.length} 条</span></div>
         <div class="list">
           ${items.length ? items.map((item) => `
-            <article class="list-item">
+            <article class="list-item ${item.id === editingKnowledgeId ? "focused" : ""}">
               <div class="item-top"><h3>${esc(item.title)}</h3><span class="tag">${esc(item.category)}</span></div>
               <p class="muted">${esc(item.content)}</p>
+              <div class="button-row">
+                <button class="ghost small" type="button" data-edit-knowledge="${esc(item.id)}">编辑</button>
+                ${canDelete ? `<button class="danger small" type="button" data-del-knowledge="${esc(item.id)}">删除</button>` : ""}
+              </div>
             </article>
           `).join("") : `<div class="empty">暂无知识条目。</div>`}
         </div>
@@ -191,13 +201,25 @@ function renderKnowledge(root, project) {
     const form = event.currentTarget;
     const data = Object.fromEntries(new FormData(form));
     try {
-      const response = await api.post(`/api/projects/${project.id}/knowledge`, data);
-      state.knowledgeBase.unshift(response.item);
-      form.reset();
+      if (editingKnowledgeId) {
+        const response = await api.patch(`/api/projects/${project.id}/knowledge/${editingKnowledgeId}`, data);
+        const index = state.knowledgeBase.findIndex((item) => item.id === editingKnowledgeId);
+        if (index >= 0) state.knowledgeBase[index] = response.item;
+        editingKnowledgeId = null;
+      } else {
+        const response = await api.post(`/api/projects/${project.id}/knowledge`, data);
+        state.knowledgeBase.unshift(response.item);
+        form.reset();
+      }
       renderProjectSpace(document.getElementById("viewRoot"));
     } catch (error) {
       alert(`保存失败：${error.message}`);
     }
+  });
+
+  root.querySelector("#cancelKnowledgeEditBtn")?.addEventListener("click", () => {
+    editingKnowledgeId = null;
+    renderProjectSpace(document.getElementById("viewRoot"));
   });
 
   root.querySelector("#knowledgeImportForm").addEventListener("submit", async (event) => {
@@ -233,6 +255,24 @@ function renderKnowledge(root, project) {
       alert(`导入失败：${error.message}`);
     }
   });
+
+  $all("[data-edit-knowledge]", root).forEach((btn) => btn.addEventListener("click", () => {
+    editingKnowledgeId = btn.dataset.editKnowledge;
+    renderProjectSpace(document.getElementById("viewRoot"));
+  }));
+
+  $all("[data-del-knowledge]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const item = state.knowledgeBase.find((candidate) => candidate.id === btn.dataset.delKnowledge);
+    if (!confirm(`确认删除知识条目「${item?.title || ""}」？此操作不可恢复。`)) return;
+    try {
+      await api.delete(`/api/projects/${project.id}/knowledge/${btn.dataset.delKnowledge}`);
+      state.knowledgeBase = state.knowledgeBase.filter((candidate) => candidate.id !== btn.dataset.delKnowledge);
+      if (editingKnowledgeId === btn.dataset.delKnowledge) editingKnowledgeId = null;
+      renderProjectSpace(document.getElementById("viewRoot"));
+    } catch (error) {
+      alert(`删除失败：${error.message}`);
+    }
+  }));
 
   $all("[data-del-pending-knowledge]", root).forEach((btn) => btn.addEventListener("click", async () => {
     const item = state.pendingKnowledgeItems.find((candidate) => candidate.id === btn.dataset.delPendingKnowledge);
