@@ -198,6 +198,9 @@ test("sanitizes additional credential-shaped keys", () => {
     idToken: "identity-secret",
     privateKey: "private-secret",
     signingPrivateKey: "signing-secret",
+    sessionToken: "session-secret",
+    csrfToken: "csrf-secret",
+    authToken: "auth-secret",
     safe: "visible"
   });
 

@@ -74,6 +74,13 @@ test("M1 account and AI configuration API contracts", async (t) => {
     provider: db.aiModels[0].provider,
     status: "enabled"
   });
+  db.modelRoutes.unshift({
+    id: "route_disabled_only",
+    capability: "disabled_only",
+    modelName: "missing-disabled-model",
+    provider: "test",
+    status: "disabled"
+  });
   db.projectMembers.push({ id: "pm_member", projectId, userId: member.id, role: ROLES.OPERATOR });
   db.sessions.push(
     { id: "session_admin", token: adminToken, userId: admin.id, expiresAt: "2999-01-01T00:00:00.000Z" },
@@ -113,6 +120,9 @@ test("M1 account and AI configuration API contracts", async (t) => {
       credentials: {
         accessToken: "nested-access-credential",
         refreshToken: "nested-refresh-credential",
+        sessionToken: "nested-session-credential",
+        csrfToken: "nested-csrf-credential",
+        authToken: "nested-auth-credential",
         clientSecret: "nested-client-credential",
         secret: "nested-generic-credential"
       }
@@ -147,6 +157,9 @@ test("M1 account and AI configuration API contracts", async (t) => {
   });
 
   await t.test("reads and updates project and account AI config with validation", async () => {
+    const initial = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-config`, memberToken);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.effective.disabled_only, undefined);
     const models = (await request(baseUrl, "GET", "/api/ai-models?capability=reasoning", memberToken)).body.items;
     const model = models[0];
     const account = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
@@ -198,12 +211,18 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(JSON.stringify(mutationAudits).includes("nested-refresh-credential"), false);
     assert.equal(JSON.stringify(mutationAudits).includes("nested-client-credential"), false);
     assert.equal(JSON.stringify(mutationAudits).includes("nested-generic-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-session-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-csrf-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-auth-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("must-not-persist"), false);
     assert.equal(JSON.stringify(persisted).includes("never-store"), false);
     assert.equal(JSON.stringify(persisted).includes("nested-access-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("nested-refresh-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("nested-client-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("nested-generic-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-session-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-csrf-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-auth-credential"), false);
   });
 
   await t.test("admin settings PATCH is independent from workflow account validation", async () => {

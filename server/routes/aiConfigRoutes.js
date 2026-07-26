@@ -70,13 +70,18 @@ function supportedCapabilities(db, projectId, accountId) {
   db.aiModels.forEach(addModel);
   db.projectAiConfigs.filter((item) => item.projectId === projectId).forEach(addConfig);
   db.accountAiConfigs.filter((item) => item.projectId === projectId && item.accountId === accountId).forEach(addConfig);
-  for (const route of db.modelRoutes) {
+  for (const route of db.modelRoutes.filter(isEnabledRoute)) {
     if (route.capability) result.add(route.capability);
     const model = db.aiModels.find((item) => item.id === route.modelId
       || (item.modelName === route.modelName && (!route.provider || item.provider === route.provider)));
     if (model) addModel(model);
   }
   return result;
+}
+
+function isEnabledRoute(route) {
+  return route?.status == null
+    || ["enabled", "active", "启用"].includes(String(route.status).toLowerCase());
 }
 
 function upsertConfig(collectionName, predicate, identity, patch) {
