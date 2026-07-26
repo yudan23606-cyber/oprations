@@ -1,3 +1,5 @@
+const { id } = require("./id");
+
 function requiredText(value, field) {
   const normalized = typeof value === "string" ? value.trim() : "";
   if (!normalized) throw new Error(`${field} is required`);
@@ -22,7 +24,6 @@ function createPlatformAccount(db, input = {}) {
   const platform = requiredText(input.platform, "platform");
   const accountName = requiredText(input.accountName, "accountName");
   const now = new Date().toISOString();
-  const { id } = require("./db");
   const account = {
     ...input,
     id: id("account"),

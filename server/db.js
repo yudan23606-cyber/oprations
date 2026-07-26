@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { config } = require("./config");
+const { id } = require("./id");
 
 const dbPath = path.join(config.dataDir, "ops-platform-db.json");
 
@@ -174,10 +175,6 @@ function backupDatabase() {
   if (excess > 0) {
     files.slice(0, excess).forEach((name) => fs.unlinkSync(path.join(backupsDir, name)));
   }
-}
-
-function id(prefix) {
-  return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 18)}`;
 }
 
 function hashPassword(password) {

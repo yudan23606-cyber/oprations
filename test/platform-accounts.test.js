@@ -1,5 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 const {
   listPlatformAccounts,
@@ -116,4 +118,29 @@ test("normalization deduplicates legacy accounts and backfills every workflow re
   assert.strictEqual(db.platformAccounts[0], existing);
   assert.equal(db.workflows[0].platformAccounts[0].accountId, "account_existing");
   assert.equal(db.workflows[1].platformAccounts[0].accountId, "account_existing");
+});
+
+test("platform account service creates accounts without loading the database module", () => {
+  const servicePath = path.join(__dirname, "..", "server", "platformAccounts.js");
+  const script = `
+    const Module = require("node:module");
+    const originalLoad = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (request === "./db" && parent && parent.filename === ${JSON.stringify(servicePath)}) {
+        throw new Error("platformAccounts loaded db");
+      }
+      return originalLoad.apply(this, arguments);
+    };
+    const { createPlatformAccount } = require(${JSON.stringify(servicePath)});
+    const account = createPlatformAccount({ platformAccounts: [] }, {
+      projectId: "project_a",
+      platform: "抖音",
+      accountName: "账号A"
+    });
+    if (!account.id.startsWith("account_")) process.exit(2);
+  `;
+
+  const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
 });
