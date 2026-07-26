@@ -6,6 +6,7 @@ const {
   validateModelSelection
 } = require("../server/ai/modelCatalog");
 const { resolveModelConfig } = require("../server/ai/modelResolver");
+const { defaultDatabase, normalizeDatabase } = require("../server/db");
 
 function model(id, capabilities = ["text_generation"], status = "enabled") {
   return { id, provider: "test", modelName: `${id}-name`, capabilities, status };
@@ -120,6 +121,39 @@ test("uses first compatible enabled model when no configured route resolves", ()
   assert.equal(result.source, "system-compatible");
 });
 
+test("prefers an exact task route over an earlier generic capability route", () => {
+  const db = fixtureDb();
+  db.modelRoutes = [
+    { capability: "text_generation", modelName: "compatible-name", provider: "test", status: "enabled" },
+    { taskType: "copy", modelName: "system-name", provider: "test", status: "enabled" }
+  ];
+
+  const result = resolveModelConfig(db, context({ projectId: "none", accountId: "none" }));
+  assert.deepEqual([result.primaryModel.id, result.source], ["system", "system-route"]);
+});
+
+test("does not read orphan account or project configs when context IDs are absent", () => {
+  const db = fixtureDb();
+  db.accountAiConfigs = [{ defaults: { text_generation: { primaryModelId: "account" } } }];
+  db.projectAiConfigs = [{ defaults: { text_generation: { primaryModelId: "project" } } }];
+
+  const result = resolveModelConfig(db, context({ projectId: undefined, accountId: undefined }));
+  assert.deepEqual([result.primaryModel.id, result.source], ["system", "system-route"]);
+});
+
+test("default database mock routes resolve through a seeded compatible catalog", () => {
+  const db = normalizeDatabase(defaultDatabase());
+  const route = db.modelRoutes[0];
+  const result = resolveModelConfig(db, {
+    capability: "text_generation",
+    taskType: route.taskType
+  });
+
+  assert.equal(result.source, "system-route");
+  assert.equal(result.primaryModel.modelName, route.modelName);
+  assert.equal(result.primaryModel.provider, "mock");
+});
+
 test("returns source, inherited fallback, and deterministic parameter overrides", () => {
   const result = resolveModelConfig(fixtureDb(), context({
     nodeConfig: { primaryModelId: "node", maxTokens: 4000, retryCount: 3 }
@@ -181,6 +215,21 @@ test("rejects invalid explicit fallbacks", () => {
       nodeConfig: { fallbackModelId: "review-only" }
     })),
     /review-only.*text_generation/i
+  );
+});
+
+test("rejects missing and disabled fallback selections", () => {
+  assert.throws(
+    () => resolveModelConfig(fixtureDb(), context({
+      nodeConfig: { fallbackModelId: "absent" }
+    })),
+    /absent.*text_generation/i
+  );
+  assert.throws(
+    () => resolveModelConfig(fixtureDb(), context({
+      nodeConfig: { fallbackModelId: "disabled" }
+    })),
+    /disabled.*text_generation/i
   );
 });
 

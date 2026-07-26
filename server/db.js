@@ -71,7 +71,7 @@ function defaultDatabase() {
     reviewRecords: [],
     exceptionTasks: [],
     agents: [],
-    aiModels: [],
+    aiModels: defaultMockModels(now),
     aiProviders: [],
     promptTemplates: [],
     templates: [],
@@ -225,6 +225,7 @@ function normalizeDatabase(db) {
   db.exceptionTasks ||= [];
   db.agents ||= [];
   db.aiModels ||= [];
+  seedLegacyMockModels(db);
   db.aiModels.forEach((model) => {
     model.capabilities ||= ["text_generation"];
     model.status ||= "启用";
@@ -273,6 +274,36 @@ function normalizeDatabase(db) {
   });
   require("./platformAccounts").migrateLegacyPlatformAccounts(db);
   return db;
+}
+
+function defaultMockModels(now = new Date().toISOString()) {
+  return ["mock-topic-planner", "mock-copywriter", "mock-risk-auditor", "mock-analyst"]
+    .map((modelName) => mockModel(modelName, now));
+}
+
+function seedLegacyMockModels(db) {
+  const routes = Array.isArray(db.modelRoutes) ? db.modelRoutes : [];
+  for (const route of routes) {
+    if ((route.provider || "mock") !== "mock" || !route.modelName) continue;
+    const exists = db.aiModels.some((model) => model.modelName === route.modelName
+      && (model.provider || "mock") === "mock");
+    if (!exists) db.aiModels.push(mockModel(route.modelName));
+  }
+}
+
+function mockModel(modelName, now = new Date().toISOString()) {
+  const suffix = crypto.createHash("sha256").update(modelName).digest("hex").slice(0, 16);
+  return {
+    id: `model_${suffix}`,
+    provider: "mock",
+    modelName,
+    displayName: modelName,
+    capabilities: ["text_generation", "reasoning", "vision", "image_generation", "video_generation", "review"],
+    status: "启用",
+    unitCost: 0,
+    createdAt: now,
+    updatedAt: now
+  };
 }
 
 function fallbackHash(value) {

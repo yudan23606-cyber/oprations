@@ -16,17 +16,17 @@ function resolveModelConfig(db, context = {}) {
   if (!capability) throw new Error("AI model capability is required");
 
   const nodeConfig = context.nodeConfig || {};
-  const accountConfig = configFor(
+  const accountConfig = context.accountId ? configFor(
     db?.accountAiConfigs,
     (item) => item.accountId === context.accountId
       && (!item.projectId || item.projectId === context.projectId),
     capability
-  );
-  const projectConfig = configFor(
+  ) : {};
+  const projectConfig = context.projectId ? configFor(
     db?.projectAiConfigs,
     (item) => item.projectId === context.projectId,
     capability
-  );
+  ) : {};
   const route = routeFor(db, context.taskType, capability);
   const levels = [
     { config: nodeConfig, source: "node" },
@@ -68,8 +68,8 @@ function configFor(collection, predicate, capability) {
 
 function routeFor(db, taskType, capability) {
   const routes = Array.isArray(db?.modelRoutes) ? db.modelRoutes : [];
-  return routes.find((route) => routeEnabled(route)
-      && (route.taskType === taskType || route.capability === capability))
+  return routes.find((route) => routeEnabled(route) && route.taskType === taskType)
+    || routes.find((route) => routeEnabled(route) && route.capability === capability)
     || {};
 }
 
