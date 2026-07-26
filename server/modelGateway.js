@@ -102,8 +102,10 @@ async function runResolvedModel({ db, context, request, invoke, now, persistData
   return result;
 }
 
-async function buildModelResult({ taskType, input }) {
-  const route = routeFor(taskType);
+async function buildModelResult({ taskType, input, model }) {
+  const route = model
+    ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
+    : routeFor(taskType);
   const providerStatus = providerRuntimeStatus(route.provider);
   const prompt = typeof input === "string" ? input : JSON.stringify(input);
   const estimatedTokens = estimateTokens(prompt);

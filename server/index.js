@@ -7,7 +7,7 @@ const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, up
 const { auditLog } = require("./audit");
 const { extractDocxText } = require("./docx");
 const { buildModelResult, costLogFromResult, runModel } = require("./modelGateway");
-const { assessContentRisk } = require("./risk");
+const { assessContentRisk, forbiddenWordHits } = require("./risk");
 const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
@@ -16,6 +16,8 @@ const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
 const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
+const { executeWorkflowNode, resolveWorkflowAccounts } = require("./workflowAi");
+const { sanitizeSensitive } = require("./sanitize");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -101,6 +103,30 @@ function recordExceptionTask({ projectId, workflowId, workflowRunId, node, type,
       updatedAt: new Date().toISOString()
     });
   });
+}
+
+async function assessWorkflowContentRisk({ db, workflow, workflowRunId, accountId, project, text }) {
+  const modelResult = await executeWorkflowNode({
+    db,
+    workflow,
+    workflowRunId,
+    accountId,
+    nodeKey: "review",
+    taskType: "风险审核",
+    capability: "review",
+    input: text
+  });
+  const hits = forbiddenWordHits(project, text);
+  const output = modelResult.output || {};
+  return {
+    risk: {
+      level: hits.length ? "高风险" : (output.riskLevel || "低风险"),
+      summary: hits.length ? `命中禁词：${hits.join("、")}。${output.summary || ""}`.trim() : (output.summary || "未发现明显风险"),
+      hits,
+      suggestions: output.suggestions || []
+    },
+    modelResult
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -250,7 +276,8 @@ async function route(req, res, cors) {
       auditLogs: scopedAuditLogs(user, db).slice(0, 200),
       modelRoutes: requireRole(user, ROLES.SUPER_ADMIN) ? db.modelRoutes : [],
       agents: db.agents.filter((item) => !item.projectId || allowed === null || allowed.has(item.projectId)),
-      aiModels: requireRole(user, ROLES.SUPER_ADMIN) ? db.aiModels : [],
+      platformAccounts: db.platformAccounts.filter(inScope),
+      aiModels: db.aiModels.map(sanitizeSensitive),
       templates: db.templates,
       settings: publicSettings(db.settings),
       goalOptions: goalValues()
@@ -672,6 +699,11 @@ async function routeAdminSettings(req, res, cors, user) {
 
   if (req.method === "PATCH") {
     const body = await parseBody(req);
+    if (collection === "workflows" && Array.isArray(body.platformAccountIds)) {
+      const resolved = resolveWorkflowAccounts(readDatabase(), projectId, body.platformAccountIds);
+      body.platformAccountIds = resolved.platformAccountIds;
+      body.platformAccounts = resolved.platformAccounts;
+    }
     const settings = transaction((db) => {
       db.settings ||= {};
       if (body.apiMode !== undefined) db.settings.apiMode = String(body.apiMode);
@@ -883,7 +915,7 @@ async function routeProjectCollection(req, res, cors, user, projectId, collectio
   if (req.method === "POST") {
     const body = await parseBody(req);
     const item = transaction((db) => {
-      const created = createCollectionItem(collection, projectId, body, user);
+      const created = createCollectionItem(collection, projectId, body, user, db);
       // 手动新建的选题/内容也遵循环节审核开关。
       if (collection === "topics" && created.status === "备选") {
         created.status = gates.initialTopicStatus(db.settings);
@@ -1038,7 +1070,13 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
     let materialPack = readDatabase().materialPacks.find((item) => item.workflowId === workflowId && item.topicId === topicItem.id && item.status === "素材通过");
     if (!materialPack) {
       try {
-        const materialAi = await buildModelResult({
+        const materialAi = await executeWorkflowNode({
+          db: readDatabase(),
+          workflow,
+          workflowRunId: job.id,
+          accountId: workflow.platformAccountIds?.[0] || workflow.platformAccounts?.[0]?.accountId || "",
+          nodeKey: "material",
+          capability: "text_generation",
           taskType: "素材整理",
           input: {
             project,
@@ -1064,7 +1102,6 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
         };
         transaction((nextDb) => {
           nextDb.materialPacks.unshift(materialPack);
-          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, materialAi));
         });
         materialPackIds.push(materialPack.id);
       } catch (error) {
@@ -1092,7 +1129,13 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
     for (const platform of platforms) {
       try {
         const platformAccount = (workflow.platformAccounts || []).find((item) => item.platform === platform) || {};
-        const ai = await buildModelResult({
+        const ai = await executeWorkflowNode({
+          db: readDatabase(),
+          workflow,
+          workflowRunId: job.id,
+          accountId: platformAccount.accountId || "",
+          nodeKey: "content",
+          capability: "text_generation",
           taskType: "文案生成",
           input: {
             project,
@@ -1124,7 +1167,14 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
           createdAt: new Date().toISOString()
         };
         const riskText = [content.title, content.body, content.script, content.coverText].filter(Boolean).join("\n");
-        const { risk, modelResult: riskResult } = await assessContentRisk({ project, text: riskText });
+        const { risk } = await assessWorkflowContentRisk({
+          db: readDatabase(),
+          workflow,
+          workflowRunId: job.id,
+          accountId: platformAccount.accountId || "",
+          project,
+          text: riskText
+        });
         content.risk = risk;
 
         transaction((nextDb) => {
@@ -1132,8 +1182,6 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
           const publishRecord = applyPublishGate(nextDb.settings, content);
           nextDb.contentItems.unshift(content);
           if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
-          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, ai));
-          nextDb.aiCostLogs.unshift(costLogFromResult(workflow.projectId, riskResult));
         });
         generatedContentIds.push(content.id);
       } catch (error) {
@@ -1635,9 +1683,15 @@ function buildRetroInput(workflowId, note) {
   return { workflow, project, snapshots, publishedContent, note };
 }
 
-async function runRetroAnalysis({ workflow, project, snapshots, publishedContent, note }) {
+async function runRetroAnalysis({ workflow, project, snapshots, publishedContent, note, workflowRunId }) {
   const currentGoal = project?.shortTermGoal || "";
-  const ai = await buildModelResult({
+  const ai = await executeWorkflowNode({
+    db: readDatabase(),
+    workflow,
+    workflowRunId,
+    accountId: workflow.platformAccountIds?.[0] || workflow.platformAccounts?.[0]?.accountId || "",
+    nodeKey: "retro",
+    capability: "reasoning",
     taskType: "数据复盘",
     input: { project, snapshots, publishedContent, note: note || "", currentGoal, goalOptions: goalValues() }
   });
@@ -1667,7 +1721,7 @@ async function runRetroAnalysis({ workflow, project, snapshots, publishedContent
 jobs.registerHandler("retro.run", async (job) => {
   const { workflowId } = job.payload;
   const context = buildRetroInput(workflowId, "");
-  const [report, ai] = await runRetroAnalysis(context);
+  const [report] = await runRetroAnalysis({ ...context, workflowRunId: job.id });
   const result = transaction((nextDb) => {
     report.status = gates.initialRetroStatus(nextDb.settings);
     // 复盘环节关闭时，报告自动确认并把建议选题转成新选题。
@@ -1677,7 +1731,6 @@ jobs.registerHandler("retro.run", async (job) => {
       autoTopics.forEach((topicItem) => nextDb.topics.unshift(topicItem));
     }
     nextDb.retroReports.unshift(report);
-    nextDb.aiCostLogs.unshift(costLogFromResult(context.workflow.projectId, ai));
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
     if (nextWorkflow) {
       nextWorkflow.status = "已完成";
@@ -1698,12 +1751,11 @@ jobs.registerHandler("retro.revise", async (job) => {
   const original = db.retroReports.find((item) => item.id === originalId);
   if (!original) throw new Error("原复盘报告不存在");
   const context = buildRetroInput(original.workflowId, note);
-  const [report, ai] = await runRetroAnalysis(context);
+  const [report] = await runRetroAnalysis({ ...context, workflowRunId: job.id });
   report.revisionOf = originalId;
   report.revisionNote = note;
   transaction((nextDb) => {
     nextDb.retroReports.unshift(report);
-    nextDb.aiCostLogs.unshift(costLogFromResult(context.workflow.projectId, ai));
   });
   return { newReportId: report.id };
 });
@@ -1985,7 +2037,7 @@ async function routeIngestKeyDelete(req, res, cors, user, projectId, keyId) {
   sendJson(res, 200, { ok: true }, cors);
 }
 
-function createCollectionItem(collection, projectId, body, user) {
+function createCollectionItem(collection, projectId, body, user, database) {
   const now = new Date().toISOString();
   if (collection === "knowledge") {
     return { id: id("kb"), projectId, category: body.category || "项目介绍", title: required(body.title, "title"), content: required(body.content, "content"), version: 1, status: "启用", updatedAt: now };
@@ -2039,7 +2091,7 @@ function createCollectionItem(collection, projectId, body, user) {
   }
   if (collection === "workflows") {
     const targetPlatforms = Array.isArray(body.targetPlatforms) ? body.targetPlatforms : ["小红书", "抖音", "视频号"];
-    const platformAccounts = (Array.isArray(body.platformAccounts)
+    const legacyPlatformAccounts = (Array.isArray(body.platformAccounts)
       ? body.platformAccounts.map((account) => ({
           ...account,
           contentType: account.contentType || DEFAULT_CONTENT_TYPES[account.platform] || "图文文章"
@@ -2051,6 +2103,16 @@ function createCollectionItem(collection, projectId, body, user) {
           authStatus: "未授权",
           publishMode: "人工发布"
         })));
+    const resolvedAccounts = resolveWorkflowAccounts(
+      database || readDatabase(),
+      projectId,
+      Array.isArray(body.platformAccountIds) ? body.platformAccountIds : undefined,
+      legacyPlatformAccounts
+    );
+    const platformAccounts = resolvedAccounts.platformAccounts.map((account) => ({
+      ...account,
+      contentType: account.contentType || account.contentTypes?.[0] || DEFAULT_CONTENT_TYPES[account.platform] || "内容"
+    }));
     return {
       id: id("workflow"),
       projectId,
@@ -2120,6 +2182,7 @@ function createCollectionItem(collection, projectId, body, user) {
         retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "" }
       },
       targetPlatforms,
+      platformAccountIds: resolvedAccounts.platformAccountIds,
       platformAccounts,
       steps: ["基础信息", "平台账号", "选题配置", "选题审核", "素材整理", "素材审核", "成品生成", "成品审核", "发布任务", "数据复盘"].map((name) => ({ name, status: "等待" })),
       status: "待运行",
@@ -2182,7 +2245,7 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccounts", "status"],
+    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccountIds", "platformAccounts", "status"],
     metrics: ["platform", "date", "metrics"],
     materials: ["package", "status", "reviewNote"],
     "pending-knowledge": ["title", "category", "categoryLevel1", "categoryLevel2", "knowledgeType", "question", "answer", "summary", "keywords", "tags", "riskLevel", "importance", "allowRewrite", "allowExpand", "mustQuoteOriginal", "status", "reviewStatus"],

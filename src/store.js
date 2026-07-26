@@ -16,6 +16,7 @@ const UI_KEY = "opsPlatform:ui";
 export const state = {
   user: null,
   projects: [],
+  platformAccounts: [],
   projectMembers: [],
   users: [],
   knowledgeBase: [],
@@ -125,6 +126,7 @@ export async function loadBootstrap() {
   Object.assign(state, {
     user: payload.user,
     projects: payload.projects || [],
+    platformAccounts: payload.platformAccounts || [],
     projectMembers: payload.projectMembers || [],
     users: payload.users || [],
     knowledgeBase: payload.knowledgeBase || [],
