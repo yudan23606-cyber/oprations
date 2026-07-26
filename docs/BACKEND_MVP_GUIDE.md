@@ -343,3 +343,62 @@ CORS_ORIGIN
 5. 工作流改为调用后端任务接口
 6. 审核操作写入审计日志
 7. 成本中心读取后端 `aiCostLogs`
+
+## 13. M1 平台账号与 AI 模型编排
+
+M1 将平台账号提升为项目资产，并提供以下项目级接口：
+
+```text
+GET/POST /api/projects/:projectId/platform-accounts
+PATCH    /api/projects/:projectId/platform-accounts/:accountId
+GET      /api/ai-models?capability=text_generation
+GET/PATCH /api/projects/:projectId/ai-config
+GET/PATCH /api/projects/:projectId/platform-accounts/:accountId/ai-config
+GET      /api/projects/:projectId/ai-executions
+```
+
+创建账号示例：
+
+```json
+{
+  "platform": "douyin",
+  "accountName": "银行求职账号",
+  "contentTypes": ["short_video"],
+  "publishMode": "manual"
+}
+```
+
+项目或账号 AI 配置使用相同结构：
+
+```json
+{
+  "defaults": {
+    "text_generation": {
+      "primaryModelId": "model_xxx",
+      "fallbackModelId": "model_yyy",
+      "temperature": 0.7,
+      "maxTokens": 2000,
+      "timeoutMs": 60000,
+      "retryCount": 1
+    }
+  }
+}
+```
+
+实际调用优先级固定为：工作流节点显式配置 > 账号默认 > 项目默认 > 启用的系统路由 > 首个启用且能力匹配的模型。显式选择不存在、停用或能力不匹配的模型会返回错误，不会静默切换 Mock。主模型按 `retryCount` 重试后，才调用有效的备用模型；每次尝试均写入脱敏后的 `aiExecutionLogs`。
+
+普通项目成员只能访问其有权项目的账号、配置与执行日志；AI 模型目录可读，模型新增和修改仅限超级管理员。API Key、Authorization、各类 token、密码、client secret 和 private key 只能来自服务器环境变量，不得放入请求体、响应或审计/执行日志。
+
+## 14. M1 数据迁移与回滚
+
+迁移前先设置正确的 `DATA_DIR`，再执行：
+
+```bash
+node server/migrate.js
+```
+
+命令在写入前将当前数据库复制到 `DATA_DIR/backups/db-<timestamp>.json`，并输出备份路径、创建账号数和回填引用数。重复执行是安全的，第二次正常应显示两个计数均为 0。
+
+回滚步骤：停止服务；保留当前文件用于排查；将输出的备份文件复制回 `DATA_DIR/ops-platform-db.json`；重新启动并执行健康检查。旧工作流的 `platformAccounts` 快照保留一个兼容版本，新写入同时保存稳定的 `platformAccountIds` 和兼容快照。
+
+M1 仍使用 JSON repository，以降低领域改造风险；它不承诺多进程写入或数据库级事务。未来 PostgreSQL 迁移必须保持本节 API 契约和 service/repository 边界，不能要求前端改变账号 ID、模型配置或执行日志格式。

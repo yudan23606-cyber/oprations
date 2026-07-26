@@ -10,7 +10,8 @@ const cleanup = {
   userIds: [],
   topicIds: [],
   workflowIds: [],
-  contentIds: []
+  contentIds: [],
+  accountIds: []
 };
 
 async function request(path, options = {}, token = "") {
@@ -54,6 +55,12 @@ async function cleanupCreatedData() {
   for (const topicId of cleanup.topicIds) {
     await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/topics/${topicId}`, { method: "DELETE" }, cleanup.token));
   }
+  for (const accountId of cleanup.accountIds) {
+    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/platform-accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "disabled" })
+    }, cleanup.token));
+  }
   for (const userId of cleanup.userIds) {
     await ignore(() => requestOk(`/api/users/${userId}`, {
       method: "PATCH",
@@ -94,6 +101,42 @@ async function main() {
   const projectId = bootstrap.projects[0].id;
   cleanup.projectId = projectId;
 
+  // Keep the end-to-end smoke deterministic instead of pausing at review gates.
+  await requestOk("/api/admin/settings", {
+    method: "PATCH",
+    body: JSON.stringify({
+      autoMode: true,
+      reviewGates: { topic: false, material: false, content: false, publish: false, retro: false }
+    })
+  }, token);
+
+  // M1: reusable account plus project/account model inheritance.
+  const models = await requestOk("/api/ai-models?capability=text_generation", {}, token);
+  assert.ok(models.items.length > 0);
+  const modelId = models.items[0].id;
+  const account = await requestOk(`/api/projects/${projectId}/platform-accounts`, {
+    method: "POST",
+    body: JSON.stringify({
+      platform: "douyin",
+      accountName: `M1 smoke account ${Date.now()}`,
+      contentTypes: ["short_video"],
+      bearerToken: "must-never-persist"
+    })
+  }, token);
+  assert.ok(account.item.id);
+  assert.equal(account.item.bearerToken, undefined);
+  cleanup.accountIds.push(account.item.id);
+
+  const modelDefaults = { defaults: { text_generation: { primaryModelId: modelId, retryCount: 0 } } };
+  const projectAi = await requestOk(`/api/projects/${projectId}/ai-config`, {
+    method: "PATCH", body: JSON.stringify(modelDefaults)
+  }, token);
+  assert.equal(projectAi.effective.text_generation.primaryModel.id, modelId);
+  const accountAi = await requestOk(`/api/projects/${projectId}/platform-accounts/${account.item.id}/ai-config`, {
+    method: "PATCH", body: JSON.stringify(modelDefaults)
+  }, token);
+  assert.equal(accountAi.effective.text_generation.source, "account");
+
   // --- 越权 403：运营人员账号不能管理用户 ---
   const opPhone = `tester_${Date.now()}`;
   const createdOperator = await requestOk("/api/users", {
@@ -127,19 +170,25 @@ async function main() {
     body: JSON.stringify({
       name: `端口验收工作流 ${Date.now()}`,
       topicCount: 1,
-      targetPlatforms: ["小红书", "视频号"]
+      targetPlatforms: ["douyin"],
+      platformAccountIds: [account.item.id]
     })
   }, token);
   assert.ok(workflow.item.id);
+  assert.deepEqual(workflow.item.platformAccountIds, [account.item.id]);
   cleanup.workflowIds.push(workflow.item.id);
 
   const queued = await requestOk(`/api/workflows/${workflow.item.id}/run`, { method: "POST" }, token);
   assert.ok(queued.jobId);
   const job = await pollJob(queued.jobId, token);
   assert.equal(job.status, "成功");
-  assert.ok(job.result.generatedContentIds.length >= 2);
+  assert.ok(job.result.generatedContentIds.length >= 1, JSON.stringify(job.result));
   cleanup.contentIds.push(...job.result.generatedContentIds);
   const contentId = job.result.generatedContentIds[0];
+
+  const executions = await requestOk(`/api/projects/${projectId}/ai-executions`, {}, token);
+  assert.ok(executions.items.some((item) => item.workflowId === workflow.item.id));
+  assert.equal(JSON.stringify(executions.items).includes("must-never-persist"), false);
 
   // --- 队列出现卡片 ---
   const queue = await requestOk("/api/review-queue", {}, token);
@@ -177,7 +226,7 @@ async function main() {
     method: "POST",
     body: JSON.stringify({ decision: "approve" })
   }, token);
-  assert.equal(approve.item.status, "审核通过");
+  assert.ok(["审核通过", "已发布"].includes(approve.item.status));
 
   const ai = await requestOk("/api/ai/generate", {
     method: "POST",
@@ -202,7 +251,9 @@ async function main() {
     revisedContentId: newContentId,
     approvedContentId: approvableContentId,
     riskLevel: ai.output.riskLevel,
-    auditLogs: audits.auditLogs.length
+    auditLogs: audits.auditLogs.length,
+    accountId: account.item.id,
+    aiExecutions: executions.items.length
   }, null, 2));
   } finally {
     await cleanupCreatedData();

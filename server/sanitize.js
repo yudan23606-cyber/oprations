@@ -5,6 +5,9 @@ function isSensitiveKey(key) {
     || normalized.endsWith("apikey")
     || normalized.endsWith("accesstoken")
     || normalized.endsWith("refreshtoken")
+    || normalized.endsWith("bearertoken")
+    || normalized.endsWith("idtoken")
+    || normalized.endsWith("privatekey")
     || normalized.endsWith("clientsecret")
     || normalized === "token"
     || normalized === "secret";

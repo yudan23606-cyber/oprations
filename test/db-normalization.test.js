@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { defaultDatabase, normalizeDatabase } = require("../server/db");
+const { migrateDatabase } = require("../server/migrate");
 
 test("default database includes M1 account and AI collections", () => {
   const db = defaultDatabase();
@@ -38,4 +39,33 @@ test("normalization adds M1 collections without replacing existing arrays", () =
   assert.strictEqual(db.projectAiConfigs, projectAiConfigs);
   assert.strictEqual(db.accountAiConfigs, accountAiConfigs);
   assert.strictEqual(db.aiExecutionLogs, aiExecutionLogs);
+});
+
+test("M1 migration is idempotent, backfills legacy accounts, and preserves unrelated data", () => {
+  const untouched = {
+    contentItems: [{ id: "content_1", title: "existing", nested: { value: 7 } }],
+    modelRoutes: [{ id: "route_1", taskType: "copy", modelName: "legacy-model", status: "enabled" }],
+    auditLogs: [{ id: "audit_1", detail: { existing: true } }]
+  };
+  const db = {
+    meta: { version: 1 }, settings: {}, projects: [{ id: "project_1" }],
+    ...structuredClone(untouched),
+    platformAccounts: [], projectAiConfigs: [], accountAiConfigs: [], aiExecutionLogs: [],
+    workflows: [{
+      id: "workflow_1", projectId: "project_1",
+      platformAccounts: [{ platform: "douyin", accountName: "Account A", contentType: "short-video" }]
+    }]
+  };
+
+  const first = migrateDatabase(db);
+  const second = migrateDatabase(db);
+
+  assert.deepEqual(first, { createdAccounts: 1, backfilledReferences: 1 });
+  assert.deepEqual(second, { createdAccounts: 0, backfilledReferences: 0 });
+  assert.equal(db.platformAccounts.length, 1);
+  assert.equal(db.workflows[0].platformAccounts[0].accountId, db.platformAccounts[0].id);
+  assert.deepEqual(
+    { contentItems: db.contentItems, modelRoutes: db.modelRoutes, auditLogs: db.auditLogs },
+    untouched
+  );
 });

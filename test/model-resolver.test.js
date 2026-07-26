@@ -77,6 +77,19 @@ test("catalog lists only enabled models supporting the requested capability", ()
   assert.equal(validateModelSelection(db, "node", "text_generation").id, "node");
 });
 
+test("disabled system routes are ignored when deriving a compatible default", () => {
+  const db = fixtureDb();
+  db.projectAiConfigs = [];
+  db.accountAiConfigs = [];
+  db.modelRoutes = [{
+    taskType: "copy", provider: "test", modelName: "system-name", status: "disabled"
+  }];
+
+  const resolved = resolveModelConfig(db, context({ accountId: "" }));
+  assert.notEqual(resolved.source, "system-route");
+  assert.notEqual(resolved.primaryModel.id, "system");
+});
+
 test("an explicit enabled false flag disables a legacy model without status", () => {
   const db = fixtureDb();
   db.aiModels.push({ id: "legacy-off", enabled: false, capabilities: ["text_generation"] });

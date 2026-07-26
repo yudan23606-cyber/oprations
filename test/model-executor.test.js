@@ -192,6 +192,18 @@ test("sanitizes recursive secrets and truncates strings above 8000 characters", 
   assert.equal(JSON.stringify(snapshot).includes("secret"), false);
 });
 
+test("sanitizes additional credential-shaped keys", () => {
+  const snapshot = sanitizeExecutionSnapshot({
+    bearerToken: "bearer-secret",
+    idToken: "identity-secret",
+    privateKey: "private-secret",
+    signingPrivateKey: "signing-secret",
+    safe: "visible"
+  });
+
+  assert.deepEqual(snapshot, { safe: "visible" });
+});
+
 test("logs full execution context, sanitized snapshots, usage, cost, and a deterministic prompt hash", async () => {
   const db = fixtureDb();
   const request = {

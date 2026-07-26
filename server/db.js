@@ -163,11 +163,12 @@ function transaction(mutator) {
 }
 
 function backupDatabase() {
-  if (!fs.existsSync(dbPath)) return;
+  if (!fs.existsSync(dbPath)) return null;
   const backupsDir = path.join(config.dataDir, "backups");
   fs.mkdirSync(backupsDir, { recursive: true });
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  fs.copyFileSync(dbPath, path.join(backupsDir, `db-${timestamp}.json`));
+  const backupPath = path.join(backupsDir, `db-${timestamp}.json`);
+  fs.copyFileSync(dbPath, backupPath);
   const files = fs.readdirSync(backupsDir)
     .filter((name) => name.startsWith("db-") && name.endsWith(".json"))
     .sort();
@@ -175,6 +176,7 @@ function backupDatabase() {
   if (excess > 0) {
     files.slice(0, excess).forEach((name) => fs.unlinkSync(path.join(backupsDir, name)));
   }
+  return backupPath;
 }
 
 function hashPassword(password) {
