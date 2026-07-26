@@ -205,4 +205,53 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(JSON.stringify(persisted).includes("nested-client-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("nested-generic-credential"), false);
   });
+
+  await t.test("admin settings PATCH is independent from workflow account validation", async () => {
+    const response = await request(baseUrl, "PATCH", "/api/admin/settings", adminToken, {
+      autoMode: true,
+      featureFlags: { auditLog: true }
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.settings.autoMode, true);
+  });
+
+  await t.test("workflow PATCH resolves account snapshots and rejects invalid references", async () => {
+    const active = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "douyin", accountName: "Workflow Active", status: "active"
+    })).body.item;
+    const replacement = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "wechat", accountName: "Workflow Replacement", status: "active"
+    })).body.item;
+    const inactive = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "xiaohongshu", accountName: "Workflow Inactive", status: "inactive"
+    })).body.item;
+    const workflow = await request(baseUrl, "POST", `/api/projects/${projectId}/workflows`, memberToken, {
+      name: "M1 workflow patch contract",
+      targetPlatforms: ["douyin"],
+      platformAccountIds: [active.id]
+    });
+    assert.equal(workflow.status, 201);
+
+    for (const accountId of ["account_other", inactive.id, "account_missing"]) {
+      const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/workflows/${workflow.body.item.id}`, memberToken, {
+        platformAccountIds: [accountId]
+      });
+      assert.equal(invalid.status, 400, accountId);
+    }
+
+    const updated = await request(baseUrl, "PATCH", `/api/projects/${projectId}/workflows/${workflow.body.item.id}`, memberToken, {
+      platformAccountIds: [replacement.id]
+    });
+    assert.equal(updated.status, 200);
+    assert.deepEqual(updated.body.item.platformAccountIds, [replacement.id]);
+    assert.equal(updated.body.item.platformAccounts[0].accountId, replacement.id);
+    assert.equal(updated.body.item.platformAccounts[0].accountName, "Workflow Replacement");
+
+    assert.equal((await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${replacement.id}`, memberToken, {
+      status: "inactive"
+    })).status, 200);
+    const rejectedRun = await request(baseUrl, "POST", `/api/workflows/${workflow.body.item.id}/run`, memberToken, {});
+    assert.equal(rejectedRun.status, 400);
+    assert.match(rejectedRun.body.error, new RegExp(`${replacement.id}.*inactive|inactive.*${replacement.id}`, "i"));
+  });
 });

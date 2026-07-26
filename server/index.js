@@ -699,11 +699,6 @@ async function routeAdminSettings(req, res, cors, user) {
 
   if (req.method === "PATCH") {
     const body = await parseBody(req);
-    if (collection === "workflows" && Array.isArray(body.platformAccountIds)) {
-      const resolved = resolveWorkflowAccounts(readDatabase(), projectId, body.platformAccountIds);
-      body.platformAccountIds = resolved.platformAccountIds;
-      body.platformAccounts = resolved.platformAccounts;
-    }
     const settings = transaction((db) => {
       db.settings ||= {};
       if (body.apiMode !== undefined) db.settings.apiMode = String(body.apiMode);
@@ -950,6 +945,11 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
 
   if (req.method === "PATCH") {
     const body = await parseBody(req);
+    if (collection === "workflows" && Array.isArray(body.platformAccountIds)) {
+      const resolved = resolveWorkflowAccounts(readDatabase(), projectId, body.platformAccountIds);
+      body.platformAccountIds = resolved.platformAccountIds;
+      body.platformAccounts = resolved.platformAccounts;
+    }
     if (collection === "contents" && RESTRICTED_CONTENT_STATUSES.includes(body.status) && !requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
       forbidden(res, cors, user, "content:review", collection, projectId, req.socket.remoteAddress);
       return;
@@ -1011,6 +1011,13 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
     forbidden(res, cors, user, "workflow:run", "workflow", workflow.projectId, req.socket.remoteAddress);
     return;
   }
+
+  resolveWorkflowAccounts(
+    db,
+    workflow.projectId,
+    Array.isArray(workflow.platformAccountIds) ? workflow.platformAccountIds : undefined,
+    Array.isArray(workflow.platformAccounts) ? workflow.platformAccounts : []
+  );
 
   const job = jobs.createJob({
     type: workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
