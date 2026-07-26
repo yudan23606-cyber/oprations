@@ -1,5 +1,5 @@
 const ENABLED_STATUSES = new Set(["enabled", "active", "启用"]);
-const SECRET_KEY = /apiKey|authorization|password|token/i;
+const { sanitizeSensitive } = require("../sanitize");
 
 function isEnabled(model) {
   if (model?.enabled === false) return false;
@@ -16,17 +16,7 @@ function supportsCapability(model, capability) {
 }
 
 function publicModel(model) {
-  return sanitizeValue(model);
-}
-
-function sanitizeValue(value) {
-  if (Array.isArray(value)) return value.map(sanitizeValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter(([key]) => !SECRET_KEY.test(key))
-      .map(([key, nested]) => [key, sanitizeValue(nested)])
-  );
+  return sanitizeSensitive(model);
 }
 
 function listCompatibleModels(db, capability) {

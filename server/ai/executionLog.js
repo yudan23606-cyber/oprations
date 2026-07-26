@@ -1,7 +1,7 @@
 const crypto = require("node:crypto");
 const { id } = require("../id");
+const { isSensitiveKey } = require("../sanitize");
 
-const SECRET_KEY = /apiKey|authorization|password|token/i;
 const MAX_SNAPSHOT_STRING_LENGTH = 8000;
 
 function sanitizeExecutionSnapshot(value) {
@@ -12,7 +12,7 @@ function sanitizeExecutionSnapshot(value) {
 
   return Object.fromEntries(
     Object.entries(value)
-      .filter(([key]) => !SECRET_KEY.test(key))
+      .filter(([key]) => !isSensitiveKey(key))
       .map(([key, nested]) => [key, sanitizeExecutionSnapshot(nested)])
   );
 }

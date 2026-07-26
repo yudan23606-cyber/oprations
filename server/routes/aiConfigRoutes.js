@@ -46,12 +46,37 @@ function validateConfig(db, config) {
   }
 }
 
-function effectiveConfig(db, projectId, accountId, config) {
-  const defaults = config?.defaults || config?.capabilities || {};
-  return Object.fromEntries(Object.keys(defaults).map((capability) => [
+function effectiveConfig(db, projectId, accountId) {
+  const capabilities = supportedCapabilities(db, projectId, accountId);
+  return Object.fromEntries([...capabilities].sort().map((capability) => [
     capability,
     resolveModelConfig(db, { projectId, accountId, capability })
   ]));
+}
+
+function supportedCapabilities(db, projectId, accountId) {
+  const result = new Set();
+  const addConfig = (config) => {
+    for (const capability of Object.keys(config?.defaults || config?.capabilities || {})) result.add(capability);
+  };
+  const addModel = (model) => {
+    if (!isEnabled(model)) return;
+    if (Array.isArray(model.capabilities)) model.capabilities.forEach((capability) => result.add(capability));
+    else if (model.capabilities && typeof model.capabilities === "object") {
+      Object.entries(model.capabilities).forEach(([capability, enabled]) => { if (enabled) result.add(capability); });
+    }
+  };
+
+  db.aiModels.forEach(addModel);
+  db.projectAiConfigs.filter((item) => item.projectId === projectId).forEach(addConfig);
+  db.accountAiConfigs.filter((item) => item.projectId === projectId && item.accountId === accountId).forEach(addConfig);
+  for (const route of db.modelRoutes) {
+    if (route.capability) result.add(route.capability);
+    const model = db.aiModels.find((item) => item.id === route.modelId
+      || (item.modelName === route.modelName && (!route.provider || item.provider === route.provider)));
+    if (model) addModel(model);
+  }
+  return result;
 }
 
 function upsertConfig(collectionName, predicate, identity, patch) {
@@ -181,7 +206,7 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
     return false;
   }
 
-  sendJson(res, 200, { config: sanitize(config), effective: effectiveConfig(db, projectId, accountId, config) }, cors);
+  sendJson(res, 200, { config: sanitize(config), effective: effectiveConfig(db, projectId, accountId) }, cors);
   return true;
 }
 

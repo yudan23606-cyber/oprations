@@ -7,16 +7,7 @@ const {
   listPlatformAccounts,
   updatePlatformAccount
 } = require("../platformAccounts");
-
-const SECRET_KEY = /api.?key|authorization|password|(^|_)token$/i;
-
-function sanitize(value) {
-  if (Array.isArray(value)) return value.map(sanitize);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !SECRET_KEY.test(key))
-    .map(([key, nested]) => [key, sanitize(nested)]));
-}
+const { sanitizeSensitive: sanitize } = require("../sanitize");
 
 function deny(req, res, cors, user, projectId, action) {
   auditLog({

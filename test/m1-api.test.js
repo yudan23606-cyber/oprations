@@ -66,6 +66,14 @@ test("M1 account and AI configuration API contracts", async (t) => {
   const memberToken = "token_member";
   db.users.push(member);
   db.projects.push({ id: otherProjectId, name: "Other", ownerId: admin.id, status: "active" });
+  db.platformAccounts.push({ id: "account_other", projectId: otherProjectId, platform: "douyin", accountName: "Other account", status: "active" });
+  db.modelRoutes.unshift({
+    id: "route_reasoning",
+    capability: "reasoning",
+    modelName: db.aiModels[0].modelName,
+    provider: db.aiModels[0].provider,
+    status: "enabled"
+  });
   db.projectMembers.push({ id: "pm_member", projectId, userId: member.id, role: ROLES.OPERATOR });
   db.sessions.push(
     { id: "session_admin", token: adminToken, userId: admin.id, expiresAt: "2999-01-01T00:00:00.000Z" },
@@ -101,11 +109,18 @@ test("M1 account and AI configuration API contracts", async (t) => {
       platform: "douyin",
       accountName: "Account A",
       contentTypes: ["short_video"],
-      apiKey: "must-not-persist"
+      apiKey: "must-not-persist",
+      credentials: {
+        accessToken: "nested-access-credential",
+        refreshToken: "nested-refresh-credential",
+        clientSecret: "nested-client-credential",
+        secret: "nested-generic-credential"
+      }
     });
     assert.equal(created.status, 201);
     assert.equal(created.body.item.projectId, projectId);
     assert.equal(created.body.item.apiKey, undefined);
+    assert.deepEqual(created.body.item.credentials, {});
 
     const updated = await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${created.body.item.id}`, memberToken, { status: "disabled", token: "secret" });
     assert.equal(updated.status, 200);
@@ -150,6 +165,18 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(accountUpdate.body.effective.reasoning.source, "account");
     assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/${account.id}/ai-config`, memberToken)).status, 403);
 
+    const inheritedAccount = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "wechat", accountName: "Inherited Account"
+    })).body.item;
+    const inherited = await request(baseUrl, "GET", `/api/projects/${projectId}/platform-accounts/${inheritedAccount.id}/ai-config`, memberToken);
+    assert.equal(inherited.status, 200);
+    assert.equal(inherited.body.effective.reasoning.source, "project");
+    assert.equal(inherited.body.effective.reasoning.primaryModel.id, model.id);
+
+    const systemInherited = await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/account_other/ai-config`, adminToken);
+    assert.equal(systemInherited.status, 200);
+    assert.equal(systemInherited.body.effective.reasoning.source, "system-route");
+
     const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
       defaults: { video_generation: { primaryModelId: "model_missing" } }
     });
@@ -167,7 +194,15 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.ok(mutationAudits.length >= 4);
     assert.equal(JSON.stringify(mutationAudits).includes("must-not-persist"), false);
     assert.equal(JSON.stringify(mutationAudits).includes("never-store"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-access-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-refresh-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-client-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-generic-credential"), false);
     assert.equal(JSON.stringify(persisted).includes("must-not-persist"), false);
     assert.equal(JSON.stringify(persisted).includes("never-store"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-access-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-refresh-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-client-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-generic-credential"), false);
   });
 });
