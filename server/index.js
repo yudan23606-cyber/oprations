@@ -14,6 +14,8 @@ const jobs = require("./jobs");
 const scheduler = require("./scheduler");
 const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
+const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
+const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -188,6 +190,9 @@ async function route(req, res, cors) {
     sendJson(res, 200, { ok: true }, cors);
     return;
   }
+
+  if (await handleAiConfigRoutes(req, res, cors, user, url)) return;
+  if (await handlePlatformAccountRoutes(req, res, cors, user, pathname)) return;
 
   // 任何登录用户都能改自己的密码：校验旧密码 + 新密码强度。
   if (req.method === "POST" && pathname === "/api/me/password") {
