@@ -225,6 +225,10 @@ function normalizeDatabase(db) {
   db.exceptionTasks ||= [];
   db.agents ||= [];
   db.aiModels ||= [];
+  db.aiModels.forEach((model) => {
+    model.capabilities ||= ["text_generation"];
+    model.status ||= "启用";
+  });
   db.aiProviders ||= [];
   db.promptTemplates ||= [];
   db.leads ||= [];
