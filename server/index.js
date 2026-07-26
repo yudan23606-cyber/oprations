@@ -16,7 +16,7 @@ const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
 const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
-const { executeWorkflowNode, resolveWorkflowAccounts } = require("./workflowAi");
+const { executeWorkflowNode, resolveWorkflowAccounts, validateWorkflowExecutionAccounts } = require("./workflowAi");
 const { sanitizeSensitive } = require("./sanitize");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
@@ -1043,6 +1043,7 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
+  validateWorkflowExecutionAccounts(db, workflow);
   const project = db.projects.find((item) => item.id === workflow.projectId);
   const selectedIds = Array.isArray(workflow.topicIds) ? workflow.topicIds : [];
   const topics = selectedIds.length
@@ -1728,6 +1729,7 @@ async function runRetroAnalysis({ workflow, project, snapshots, publishedContent
 jobs.registerHandler("retro.run", async (job) => {
   const { workflowId } = job.payload;
   const context = buildRetroInput(workflowId, "");
+  validateWorkflowExecutionAccounts(readDatabase(), context.workflow);
   const [report] = await runRetroAnalysis({ ...context, workflowRunId: job.id });
   const result = transaction((nextDb) => {
     report.status = gates.initialRetroStatus(nextDb.settings);

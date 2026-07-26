@@ -42,6 +42,16 @@ function nodeConfigFor(workflow, nodeKey) {
   };
 }
 
+function validateWorkflowExecutionAccounts(db, workflow) {
+  if (!workflow?.id || !workflow?.projectId) throw new Error("Workflow identity is required");
+  return resolveWorkflowAccounts(
+    db,
+    workflow.projectId,
+    Array.isArray(workflow.platformAccountIds) ? workflow.platformAccountIds : undefined,
+    Array.isArray(workflow.platformAccounts) ? workflow.platformAccounts : []
+  );
+}
+
 async function executeWorkflowNode({
   db,
   workflow,
@@ -99,4 +109,9 @@ async function executeWorkflowNode({
   };
 }
 
-module.exports = { executeWorkflowNode, nodeConfigFor, resolveWorkflowAccounts };
+module.exports = {
+  executeWorkflowNode,
+  nodeConfigFor,
+  resolveWorkflowAccounts,
+  validateWorkflowExecutionAccounts
+};

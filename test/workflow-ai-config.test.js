@@ -5,7 +5,8 @@ const path = require("node:path");
 
 const {
   executeWorkflowNode,
-  resolveWorkflowAccounts
+  resolveWorkflowAccounts,
+  validateWorkflowExecutionAccounts
 } = require("../server/workflowAi");
 
 function model(id, capabilities = ["text_generation", "review"]) {
@@ -132,4 +133,34 @@ test("workflow execution routes all four M1 nodes through resolved orchestration
     assert.match(source, new RegExp(`nodeKey: "${nodeKey}"`));
   }
   assert.match(source, /platformAccountIds: resolvedAccounts\.platformAccountIds/);
+});
+
+test("scheduler-queued workflow and retro handlers validate live accounts before models", () => {
+  const db = fixtureDb();
+  db.platformAccounts.find((item) => item.id === "account-a").status = "inactive";
+  const workflow = {
+    id: "workflow-a",
+    projectId: "project-a",
+    platformAccountIds: ["account-a"],
+    platformAccounts: [{ accountId: "account-a", platform: "douyin" }]
+  };
+  assert.throws(
+    () => validateWorkflowExecutionAccounts(db, workflow),
+    /account-a.*inactive|inactive.*account-a/i
+  );
+
+  const source = fs.readFileSync(path.join(__dirname, "..", "server", "index.js"), "utf8");
+  const workflowHandler = source.slice(
+    source.indexOf('jobs.registerHandler("workflow.run"'),
+    source.indexOf('jobs.registerHandler("topic.revise"')
+  );
+  assert.ok(workflowHandler.indexOf("validateWorkflowExecutionAccounts(db, workflow)") >= 0);
+  assert.ok(workflowHandler.indexOf("validateWorkflowExecutionAccounts(db, workflow)") < workflowHandler.indexOf("executeWorkflowNode"));
+
+  const retroHandler = source.slice(
+    source.indexOf('jobs.registerHandler("retro.run"'),
+    source.indexOf('jobs.registerHandler("retro.revise"')
+  );
+  assert.ok(retroHandler.indexOf("validateWorkflowExecutionAccounts") >= 0);
+  assert.ok(retroHandler.indexOf("validateWorkflowExecutionAccounts") < retroHandler.indexOf("runRetroAnalysis"));
 });
