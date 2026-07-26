@@ -270,6 +270,7 @@ function normalizeDatabase(db) {
     workflow.exceptionConfig ||= {};
     workflow.nodeAiConfig ||= {};
   });
+  require("./platformAccounts").migrateLegacyPlatformAccounts(db);
   return db;
 }
 
