@@ -17,8 +17,42 @@ const TABS = [
 let activeTab = "overview";
 let editingTopicId = null;
 let editingKnowledgeId = null;
+const projectAiLoads = new Map();
 
-export function renderProjectSpace(root) {
+export function ensureProjectAiData(projectId, loader = loadProjectAiData) {
+  if (state.projectAiConfigs[projectId]) return Promise.resolve(state.projectAiConfigs[projectId]);
+  const existing = projectAiLoads.get(projectId);
+  if (existing?.status === "loading" || existing?.status === "loaded") return existing.promise;
+  const entry = { status: "loading", error: "", promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => loader(projectId))
+    .then((value) => {
+      entry.status = "loaded";
+      return value;
+    })
+    .catch((error) => {
+      entry.status = "error";
+      entry.error = error?.message || "加载失败";
+      throw error;
+    });
+  projectAiLoads.set(projectId, entry);
+  return entry.promise;
+}
+
+function renderProjectAiLoading(root, project, projectAiLoader) {
+  const entry = projectAiLoads.get(project.id);
+  if (entry?.status === "error") {
+    root.innerHTML = `<div class="empty"><p>项目 AI 配置加载失败：${esc(entry.error)}</p><button class="secondary" type="button" id="retryProjectAiLoad">重新加载</button></div>`;
+    root.querySelector("#retryProjectAiLoad")?.addEventListener("click", () => {
+      projectAiLoads.delete(project.id);
+      renderProjectSpace(document.getElementById("viewRoot"), { projectAiLoader });
+    });
+    return;
+  }
+  root.innerHTML = `<div class="empty">正在加载当前项目的账号和 AI 配置…</div>`;
+}
+
+export function renderProjectSpace(root, { projectAiLoader = loadProjectAiData } = {}) {
   const project = currentProject();
   if (!project) {
     root.innerHTML = `<div class="empty-state">还没有可访问的项目，请先新建项目。</div>`;
@@ -36,19 +70,26 @@ export function renderProjectSpace(root) {
     <div id="projectTabRoot"></div>
   `;
 
-  $all("[data-tab]", root).forEach((btn) => btn.addEventListener("click", async () => {
+  $all("[data-tab]", root).forEach((btn) => btn.addEventListener("click", () => {
     activeTab = btn.dataset.tab;
-    if (["accounts", "ai-config"].includes(activeTab)) {
-      try {
-        await loadProjectAiData(project.id);
-      } catch (error) {
-        alert(`加载项目 AI 配置失败：${error.message}`);
-      }
-    }
-    renderProjectSpace(root);
+    renderProjectSpace(root, { projectAiLoader });
   }));
 
   const tabRoot = root.querySelector("#projectTabRoot");
+  if (["accounts", "ai-config"].includes(activeTab) && !state.projectAiConfigs[project.id]) {
+    const entry = projectAiLoads.get(project.id);
+    if (!entry || entry.status === "loaded") {
+      ensureProjectAiData(project.id, projectAiLoader)
+        .then(() => {
+          if (currentProject()?.id === project.id && ["accounts", "ai-config"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
+        })
+        .catch(() => {
+          if (currentProject()?.id === project.id && ["accounts", "ai-config"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
+        });
+    }
+    renderProjectAiLoading(tabRoot, project, projectAiLoader);
+    return;
+  }
   if (activeTab === "overview") renderOverview(tabRoot, project);
   else if (activeTab === "knowledge") renderKnowledge(tabRoot, project);
   else if (activeTab === "topics") renderTopics(tabRoot, project);

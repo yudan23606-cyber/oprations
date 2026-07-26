@@ -12,15 +12,23 @@ const CAPABILITY_LABELS = {
   review: "内容审核"
 };
 
+function capabilityEnabled(capabilities, capability) {
+  if (Array.isArray(capabilities)) return capabilities.includes(capability);
+  return Boolean(capabilities && typeof capabilities === "object" && capabilities[capability] === true);
+}
+
 function modelSupports(model, capability) {
   const status = String(model.status || "enabled").toLowerCase();
   return !["disabled", "inactive", "停用"].includes(status)
-    && Array.isArray(model.capabilities)
-    && model.capabilities.includes(capability);
+    && capabilityEnabled(model.capabilities, capability);
+}
+
+export function compatibleModels(models, capability) {
+  return models.filter((model) => modelSupports(model, capability));
 }
 
 function optionsFor(capability, selected, inheritedLabel) {
-  const models = state.aiModels.filter((model) => modelSupports(model, capability));
+  const models = compatibleModels(state.aiModels, capability);
   return `<option value="">${esc(inheritedLabel)}</option>${models.map((model) => {
     const value = model.id;
     const label = model.displayName || model.modelName || model.id;
@@ -37,7 +45,11 @@ function effectiveLabel(effective) {
 
 function capabilitiesFor(payload) {
   const result = new Set(Object.keys(payload?.effective || {}));
-  state.aiModels.forEach((model) => (model.capabilities || []).forEach((item) => result.add(item)));
+  state.aiModels.forEach((model) => {
+    const capabilities = model.capabilities || [];
+    if (Array.isArray(capabilities)) capabilities.forEach((item) => result.add(item));
+    else Object.entries(capabilities).forEach(([item, enabled]) => { if (enabled === true) result.add(item); });
+  });
   return [...result].sort();
 }
 
