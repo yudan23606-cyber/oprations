@@ -54,6 +54,10 @@ function defaultDatabase() {
     projectMembers: [
       { id: id("pm"), projectId, userId: adminId, role: "项目负责人", permissions: ["project:admin", "content:review", "model:use"], createdAt: now }
     ],
+    platformAccounts: [],
+    projectAiConfigs: [],
+    accountAiConfigs: [],
+    aiExecutionLogs: [],
     knowledgeBase: [
       { id: id("kb"), projectId, category: "风险规则", title: "内容禁区", content: "不得承诺包过、保证录取、内部渠道、官方合作；不能虚构价格和服务规则。", version: 1, status: "启用", updatedAt: now }
     ],
@@ -229,6 +233,10 @@ function normalizeDatabase(db) {
   db.leads ||= [];
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
+  db.platformAccounts ||= [];
+  db.projectAiConfigs ||= [];
+  db.accountAiConfigs ||= [];
+  db.aiExecutionLogs ||= [];
   db.jobs ||= [];
   db.ingestKeys ||= [];
   db.metricSnapshots ||= [];
@@ -280,5 +288,6 @@ module.exports = {
   verifyPassword,
   isLegacyHash,
   defaultDatabase,
-  defaultSettings
+  defaultSettings,
+  normalizeDatabase
 };
