@@ -1,6 +1,7 @@
 const { config } = require("./config");
 const { id, readDatabase, transaction } = require("./db");
 const { goalHint } = require("./goals-catalog");
+const { executeModel } = require("./ai/modelExecutor");
 
 // 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
 function goalOf(input) {
@@ -62,13 +63,34 @@ function routeFor(taskType) {
   return route;
 }
 
-async function runModel({ projectId, taskType, input }) {
+async function runModel(options) {
+  if (options?.db && options?.context && typeof options?.invoke === "function") {
+    return runResolvedModel(options);
+  }
+
+  const { projectId, taskType, input } = options;
   const result = await buildModelResult({ taskType, input });
 
   transaction((db) => {
     db.aiCostLogs.unshift(costLogFromResult(projectId, result));
   });
 
+  return result;
+}
+
+async function runResolvedModel({ db, context, request, invoke, now }) {
+  const result = await executeModel({ db, context, request, invoke, now });
+  db.aiCostLogs ||= [];
+  db.aiCostLogs.unshift({
+    id: id("cost"),
+    projectId: context.projectId || "",
+    taskType: context.taskType || "",
+    modelName: result.model.modelName,
+    provider: result.model.provider,
+    tokens: result.usage?.total_tokens ?? result.usage?.tokens ?? 0,
+    cost: result.cost ?? 0,
+    createdAt: new Date().toISOString()
+  });
   return result;
 }
 
