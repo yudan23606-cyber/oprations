@@ -1,10 +1,14 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const { executeModel } = require("../server/ai/modelExecutor");
 const { sanitizeExecutionSnapshot } = require("../server/ai/executionLog");
 const { runModel } = require("../server/modelGateway");
+const { createTempDataDir } = require("./helpers/temp-db");
 
 function model(id, overrides = {}) {
   return {
@@ -152,6 +156,25 @@ test("all failures throw an error carrying every persisted attempt log", async (
   );
 });
 
+test("persists after every attempt, including each failure before fallback", async () => {
+  const db = fixtureDb();
+  const persistedLengths = [];
+
+  const result = await executeModel({
+    db,
+    context: fixtureContext(),
+    request: { prompt: "persist attempts" },
+    invoke: async (selected) => {
+      if (selected.id === "primary") throw new Error("primary failed");
+      return { output: "fallback worked" };
+    },
+    persistAttempt: () => persistedLengths.push(db.aiExecutionLogs.length)
+  });
+
+  assert.equal(result.output, "fallback worked");
+  assert.deepEqual(persistedLengths, [1, 2, 3]);
+});
+
 test("sanitizes recursive secrets and truncates strings above 8000 characters", () => {
   const snapshot = sanitizeExecutionSnapshot({
     apiKey: "top-secret",
@@ -244,7 +267,8 @@ test("gateway executes an explicit orchestration request and preserves legacy co
       output: { text: "gateway output" },
       usage: { total_tokens: 20 },
       cost: 0.75
-    })
+    }),
+    persistDatabase: () => {}
   });
 
   assert.deepEqual(result.output, { text: "gateway output" });
@@ -268,4 +292,63 @@ test("gateway executes an explicit orchestration request and preserves legacy co
       cost: 0.75
     }
   );
+});
+
+test("gateway audit logs survive database reload after success and total failure", () => {
+  const temp = createTempDataDir();
+  try {
+    const script = `
+      const { defaultDatabase, writeDatabase } = require("./server/db");
+      const { runModel } = require("./server/modelGateway");
+      const db = defaultDatabase();
+      db.aiModels = [
+        { id: "primary", provider: "test", modelName: "primary-name", capabilities: ["text_generation"], status: "enabled" },
+        { id: "fallback", provider: "test", modelName: "fallback-name", capabilities: ["text_generation"], status: "enabled" }
+      ];
+      db.projectAiConfigs = [];
+      db.accountAiConfigs = [];
+      db.modelRoutes = [];
+      db.aiExecutionLogs = [];
+      db.aiCostLogs = [];
+      writeDatabase(db);
+      const context = {
+        projectId: "project-1", accountId: "account-1", workflowId: "workflow-1",
+        workflowRunId: "run-1", nodeKey: "script", taskType: "copy",
+        capability: "text_generation",
+        nodeConfig: { primaryModelId: "primary", fallbackModelId: "fallback", retryCount: 1 }
+      };
+      (async () => {
+        await runModel({ db, context, request: { prompt: "success" }, invoke: async () => ({ output: "ok", usage: { total_tokens: 2 }, cost: 0.1 }) });
+        try {
+          await runModel({ db, context, request: { prompt: "failure" }, invoke: async () => { throw new Error("offline"); } });
+        } catch {}
+      })().catch((error) => { console.error(error); process.exitCode = 1; });
+    `;
+    execFileSync(process.execPath, ["-e", script], {
+      cwd: path.resolve(__dirname, ".."),
+      env: { ...process.env, DATA_DIR: temp.dataDir },
+      stdio: "pipe"
+    });
+
+    const reloadScript = `
+      const { readDatabase } = require("./server/db");
+      const db = readDatabase();
+      process.stdout.write(JSON.stringify({ aiExecutionLogs: db.aiExecutionLogs, aiCostLogs: db.aiCostLogs }));
+    `;
+    const reloaded = JSON.parse(execFileSync(process.execPath, ["-e", reloadScript], {
+      cwd: path.resolve(__dirname, ".."),
+      env: { ...process.env, DATA_DIR: temp.dataDir },
+      encoding: "utf8"
+    }));
+
+    assert.deepEqual(
+      reloaded.aiExecutionLogs.map((entry) => entry.status),
+      ["success", "failed", "failed", "failed"]
+    );
+    assert.equal(reloaded.aiCostLogs.length, 1);
+    assert.equal(reloaded.aiCostLogs[0].cost, 0.1);
+    assert.equal(fs.existsSync(path.join(temp.dataDir, "ops-platform-db.json.tmp")), false);
+  } finally {
+    temp.cleanup();
+  }
 });

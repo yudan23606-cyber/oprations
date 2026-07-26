@@ -1,5 +1,5 @@
 const { config } = require("./config");
-const { id, readDatabase, transaction } = require("./db");
+const { id, readDatabase, transaction, writeDatabase } = require("./db");
 const { goalHint } = require("./goals-catalog");
 const { executeModel } = require("./ai/modelExecutor");
 
@@ -78,8 +78,15 @@ async function runModel(options) {
   return result;
 }
 
-async function runResolvedModel({ db, context, request, invoke, now }) {
-  const result = await executeModel({ db, context, request, invoke, now });
+async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase }) {
+  const result = await executeModel({
+    db,
+    context,
+    request,
+    invoke,
+    now,
+    persistAttempt: () => persistDatabase(db)
+  });
   db.aiCostLogs ||= [];
   db.aiCostLogs.unshift({
     id: id("cost"),
@@ -91,6 +98,7 @@ async function runResolvedModel({ db, context, request, invoke, now }) {
     cost: result.cost ?? 0,
     createdAt: new Date().toISOString()
   });
+  await persistDatabase(db);
   return result;
 }
 

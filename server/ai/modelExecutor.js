@@ -1,7 +1,7 @@
 const { resolveModelConfig } = require("./modelResolver");
 const { executionLog } = require("./executionLog");
 
-async function executeModel({ db, context, request, invoke, now = () => new Date() }) {
+async function executeModel({ db, context, request, invoke, now = () => new Date(), persistAttempt }) {
   if (!db || typeof db !== "object") throw new Error("AI model execution requires a database");
   if (typeof invoke !== "function") throw new Error("AI model execution requires an invoke function");
 
@@ -15,20 +15,31 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
   let lastError;
   for (const selectedModel of sequence) {
     const startedAt = asDate(now());
+    let response;
+    let attemptError;
     try {
-      const response = await invoke(selectedModel, request);
-      const finishedAt = asDate(now());
-      const log = executionLog({
-        context,
-        model: selectedModel,
-        configSource: resolved.source,
-        request,
-        response,
-        startedAt,
-        durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime())
-      });
-      db.aiExecutionLogs.push(log);
-      logs.push(log);
+      response = await invoke(selectedModel, request);
+    } catch (error) {
+      lastError = error;
+      attemptError = error;
+    }
+
+    const finishedAt = asDate(now());
+    const log = executionLog({
+      context,
+      model: selectedModel,
+      configSource: resolved.source,
+      request,
+      response,
+      error: attemptError,
+      startedAt,
+      durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime())
+    });
+    db.aiExecutionLogs.push(log);
+    logs.push(log);
+    if (typeof persistAttempt === "function") await persistAttempt(db, log);
+
+    if (!attemptError) {
       return {
         output: response?.output,
         usage: response?.usage,
@@ -36,20 +47,6 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
         model: selectedModel,
         logs
       };
-    } catch (error) {
-      lastError = error;
-      const finishedAt = asDate(now());
-      const log = executionLog({
-        context,
-        model: selectedModel,
-        configSource: resolved.source,
-        request,
-        error,
-        startedAt,
-        durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime())
-      });
-      db.aiExecutionLogs.push(log);
-      logs.push(log);
     }
   }
 
