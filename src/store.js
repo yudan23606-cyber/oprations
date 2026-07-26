@@ -17,6 +17,8 @@ export const state = {
   user: null,
   projects: [],
   platformAccounts: [],
+  projectAiConfigs: {},
+  accountAiConfigs: {},
   projectMembers: [],
   users: [],
   knowledgeBase: [],
@@ -169,6 +171,28 @@ export function currentProject() {
 export function setCurrentProject(projectId) {
   ui.projectId = projectId;
   saveUiPrefs();
+}
+
+export async function loadProjectAiData(projectId) {
+  if (!projectId) return;
+  const [accounts, projectConfig, models] = await Promise.all([
+    api.get(`/api/projects/${projectId}/platform-accounts`),
+    api.get(`/api/projects/${projectId}/ai-config`),
+    api.get("/api/ai-models")
+  ]);
+  state.platformAccounts = [
+    ...state.platformAccounts.filter((item) => item.projectId !== projectId),
+    ...(accounts.items || [])
+  ];
+  state.projectAiConfigs[projectId] = projectConfig;
+  state.aiModels = models.items || [];
+  return { accounts: accounts.items || [], projectConfig, models: state.aiModels };
+}
+
+export async function loadAccountAiConfig(projectId, accountId) {
+  const response = await api.get(`/api/projects/${projectId}/platform-accounts/${accountId}/ai-config`);
+  state.accountAiConfigs[accountId] = response;
+  return response;
 }
 
 export function hasRole(...roles) {

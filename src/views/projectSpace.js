@@ -1,5 +1,7 @@
 import { esc, $all, formatDateTime } from "../render.js";
-import { api, currentProject, isSuperAdmin, session, setCurrentProject, state } from "../store.js";
+import { api, currentProject, isSuperAdmin, loadProjectAiData, session, setCurrentProject, state } from "../store.js";
+import { renderProjectAccounts } from "./projectAccounts.js";
+import { renderProjectAiConfig } from "./projectAiConfig.js";
 
 const TABS = [
   ["overview", "概览"],
@@ -7,6 +9,8 @@ const TABS = [
   ["topics", "选题"],
   ["leads", "客户线索"],
   ["assets", "素材库"],
+  ["accounts", "平台账号"],
+  ["ai-config", "AI配置"],
   ["ingest", "数据接口"]
 ];
 
@@ -32,8 +36,15 @@ export function renderProjectSpace(root) {
     <div id="projectTabRoot"></div>
   `;
 
-  $all("[data-tab]", root).forEach((btn) => btn.addEventListener("click", () => {
+  $all("[data-tab]", root).forEach((btn) => btn.addEventListener("click", async () => {
     activeTab = btn.dataset.tab;
+    if (["accounts", "ai-config"].includes(activeTab)) {
+      try {
+        await loadProjectAiData(project.id);
+      } catch (error) {
+        alert(`加载项目 AI 配置失败：${error.message}`);
+      }
+    }
     renderProjectSpace(root);
   }));
 
@@ -43,6 +54,8 @@ export function renderProjectSpace(root) {
   else if (activeTab === "topics") renderTopics(tabRoot, project);
   else if (activeTab === "leads") renderLeads(tabRoot, project);
   else if (activeTab === "assets") renderAssets(tabRoot, project);
+  else if (activeTab === "accounts") renderProjectAccounts(tabRoot, project);
+  else if (activeTab === "ai-config") renderProjectAiConfig(tabRoot, project);
   else if (activeTab === "ingest") renderIngest(tabRoot, project);
 }
 
