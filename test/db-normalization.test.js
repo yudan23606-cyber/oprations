@@ -3,10 +3,13 @@ const assert = require("node:assert/strict");
 const { defaultDatabase, normalizeDatabase } = require("../server/db");
 const { migrateDatabase } = require("../server/migrate");
 
-test("default database includes M1 account and AI collections", () => {
+test("default database includes M1 account, AI, and M2 character collections", () => {
   const db = defaultDatabase();
 
-  for (const key of ["platformAccounts", "projectAiConfigs", "accountAiConfigs", "aiExecutionLogs"]) {
+  for (const key of [
+    "platformAccounts", "projectAiConfigs", "accountAiConfigs", "aiExecutionLogs",
+    "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"
+  ]) {
     assert.deepEqual(db[key], []);
   }
 });
@@ -39,6 +42,36 @@ test("normalization adds M1 collections without replacing existing arrays", () =
   assert.strictEqual(db.projectAiConfigs, projectAiConfigs);
   assert.strictEqual(db.accountAiConfigs, accountAiConfigs);
   assert.strictEqual(db.aiExecutionLogs, aiExecutionLogs);
+});
+
+test("normalization adds M2 character collections without replacing existing arrays", () => {
+  const characters = [{ id: "character_1" }];
+  const characterPromptVersions = [{ id: "version_1" }];
+  const characterReferences = [{ id: "reference_1" }];
+  const characterGrants = [{ id: "grant_1" }];
+  const characterUsageLogs = [{ id: "usage_1" }];
+  const db = {
+    settings: {},
+    projects: [],
+    characters,
+    characterPromptVersions,
+    characterReferences,
+    characterGrants,
+    characterUsageLogs
+  };
+
+  assert.strictEqual(normalizeDatabase(db), db);
+  assert.strictEqual(db.characters, characters);
+  assert.strictEqual(db.characterPromptVersions, characterPromptVersions);
+  assert.strictEqual(db.characterReferences, characterReferences);
+  assert.strictEqual(db.characterGrants, characterGrants);
+  assert.strictEqual(db.characterUsageLogs, characterUsageLogs);
+
+  const legacy = { settings: {}, projects: [] };
+  normalizeDatabase(legacy);
+  for (const key of ["characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"]) {
+    assert.deepEqual(legacy[key], []);
+  }
 });
 
 test("M1 migration is idempotent, backfills legacy accounts, and preserves unrelated data", () => {

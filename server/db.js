@@ -56,6 +56,11 @@ function defaultDatabase() {
       { id: id("pm"), projectId, userId: adminId, role: "项目负责人", permissions: ["project:admin", "content:review", "model:use"], createdAt: now }
     ],
     platformAccounts: [],
+    characters: [],
+    characterPromptVersions: [],
+    characterReferences: [],
+    characterGrants: [],
+    characterUsageLogs: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
     aiExecutionLogs: [],
@@ -238,6 +243,11 @@ function normalizeDatabase(db) {
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
   db.platformAccounts ||= [];
+  db.characters ||= [];
+  db.characterPromptVersions ||= [];
+  db.characterReferences ||= [];
+  db.characterGrants ||= [];
+  db.characterUsageLogs ||= [];
   db.projectAiConfigs ||= [];
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];
