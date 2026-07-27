@@ -10,6 +10,7 @@ const {
   validateWorkflowExecutionCharacter
 } = require("../server/characterPrompt");
 const { executeWorkflowNode } = require("../server/workflowAi");
+const { callRealModel } = require("../server/modelGateway");
 const { createTempDataDir } = require("./helpers/temp-db");
 
 function model(id) {
@@ -73,13 +74,15 @@ function fixtureDb() {
         appearance: "calm",
         clothing: "portrait final.svg",
         assetPath: "C:\\private\\portrait.png",
-        apiSecret: "API-SECRET-LEAK"
+        apiSecret: "API-SECRET-LEAK",
+        appearanceSummary: "private folder/portrait final.svg"
       },
       voiceConfig: {
         style: "warm",
         provider: ".voice",
         emotion: "private/voice.json",
         voiceSecret: "VOICE-SECRET-LEAK",
+        voiceId: "sk-live-credential-value",
         apiToken: "voice-secret",
         sampleBytes: Buffer.from("private"),
         sample: { type: "Buffer", data: [112, 114, 105, 118, 97, 116, 101] }
@@ -295,6 +298,9 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
   assert.match(requests[0].systemContext, /"title"/);
   assert.doesNotMatch(requests[0].systemContext, /OWNER KNOWLEDGE MUST NOT LEAK/);
   assert.doesNotMatch(requests[0].systemContext, /OWNER BRAND MUST NOT LEAK/);
+  assert.equal(JSON.stringify(requests[0].input).includes("OWNER KNOWLEDGE MUST NOT LEAK"), false);
+  assert.equal(JSON.stringify(requests[0].input).includes("OWNER BRAND MUST NOT LEAK"), false);
+  assert.equal(requests[0].input.project.id, "consumer-project");
 
   assert.equal(db.characterUsageLogs.length, 1);
   const usage = db.characterUsageLogs[0];
@@ -330,8 +336,89 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
   assert.equal(serializedUsage.includes('"data"'), false);
   assert.equal(serializedUsage.includes("API-SECRET-LEAK"), false);
   assert.equal(serializedUsage.includes("VOICE-SECRET-LEAK"), false);
-  assert.deepEqual(usage.snapshot.visualIdentity, { appearance: "calm" });
-  assert.deepEqual(usage.snapshot.voiceConfig, { style: "warm" });
+  assert.deepEqual(usage.snapshot, {
+    schemaVersion: 1,
+    characterId: "character-1",
+    promptVersionId: "prompt-v1",
+    ownerAccountId: "owner-account",
+    hasVisualIdentity: true,
+    hasVoiceConfig: true,
+    prohibitedExpressionCount: 1
+  });
+});
+
+test("default real gateway sends only the consumer-safe character projection", async () => {
+  const db = fixtureDb();
+  let payload;
+  await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "gateway-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "文案生成",
+    capability: "text_generation",
+    input: {
+      project: db.projects[0],
+      knowledge: [{ content: "OWNER KNOWLEDGE MUST NOT LEAK" }],
+      brandRules: "OWNER BRAND MUST NOT LEAK",
+      topic: { id: "topic-1", title: "Safe topic" },
+      platform: "wechat"
+    },
+    invoke: async (_model, request) => callRealModel({
+      route: { provider: "openai", modelName: "test-model" },
+      taskType: request.taskType,
+      input: request.input,
+      systemContext: request.systemContext,
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async (_url, options) => {
+        payload = JSON.parse(options.body);
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok","body":"","script":"","coverPrompt":"","assetSuggestion":""}' } }],
+            usage: { total_tokens: 1 }
+          })
+        };
+      }
+    }),
+    persistDatabase: () => {}
+  });
+
+  assert.deepEqual(payload.messages.map((item) => item.role), ["system", "user"]);
+  const serializedMessages = JSON.stringify(payload.messages);
+  assert.equal(serializedMessages.includes("OWNER KNOWLEDGE MUST NOT LEAK"), false);
+  assert.equal(serializedMessages.includes("OWNER BRAND MUST NOT LEAK"), false);
+  assert.match(serializedMessages, /CONSUMER KNOWLEDGE/);
+  assert.match(serializedMessages, /CONSUMER BRAND/);
+});
+
+test("creates idempotent usage before the first successful-attempt persistence", async () => {
+  const db = fixtureDb();
+  let failPersistence = true;
+  const options = {
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "recoverable-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-recovery" }, platform: "wechat" },
+    invoke: async () => ({ output: "ok", usage: { total_tokens: 1 } }),
+    persistDatabase: () => {
+      if (failPersistence) {
+        failPersistence = false;
+        throw new Error("disk unavailable");
+      }
+    }
+  };
+
+  await assert.rejects(executeWorkflowNode(options), /disk unavailable/);
+  assert.equal(db.characterUsageLogs.length, 1);
+  await executeWorkflowNode(options);
+  assert.equal(db.characterUsageLogs.length, 1);
 });
 
 test("revalidates before each retry and logs the prompt version used by the successful attempt", async () => {

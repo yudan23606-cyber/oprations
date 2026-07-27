@@ -1,7 +1,9 @@
 const { buildModelResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
+const crypto = require("node:crypto");
 const {
   characterUsageLog,
+  consumerSafeInput,
   contextForExecution,
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
@@ -126,6 +128,7 @@ async function executeWorkflowNode({
     : null;
   const executionAccountId = initialCharacterAccess?.consumerAccount.id || accountId || "";
   let successfulCharacterAccess = null;
+  let successfulCharacterInput = null;
   const invokeAttempt = workflow.characterId
     ? async (model, request) => {
         let access;
@@ -139,19 +142,22 @@ async function executeWorkflowNode({
           error.stopModelExecution = true;
           throw error;
         }
+        const safeInput = consumerSafeInput(db, workflow, access, input);
         const response = await invokeSelected(model, {
           ...request,
+          input: safeInput,
           systemContext: contextForExecution(
             db,
             workflow,
             executionAccountId,
             nodeKey,
             taskType,
-            input,
+            safeInput,
             access
           )
         });
         successfulCharacterAccess = access;
+        successfulCharacterInput = safeInput;
         return response;
       }
     : invokeSelected;
@@ -169,21 +175,27 @@ async function executeWorkflowNode({
     },
     request: { taskType, input },
     invoke: invokeAttempt,
+    onSuccessfulAttempt: workflow.characterId
+      ? () => {
+          const usage = characterUsageLog(
+            db,
+            workflow,
+            workflowRunId,
+            executionAccountId,
+            nodeKey,
+            successfulCharacterAccess,
+            crypto.createHash("sha256")
+              .update(JSON.stringify(successfulCharacterInput))
+              .digest("hex")
+          );
+          db.characterUsageLogs ||= [];
+          if (!db.characterUsageLogs.some((item) => item.id === usage.id)) {
+            db.characterUsageLogs.push(usage);
+          }
+        }
+      : undefined,
     persistDatabase: persistExecutionDatabase
   });
-  if (successfulCharacterAccess) {
-    refreshCharacterState();
-    db.characterUsageLogs ||= [];
-    db.characterUsageLogs.push(characterUsageLog(
-      db,
-      workflow,
-      workflowRunId,
-      executionAccountId,
-      nodeKey,
-      successfulCharacterAccess
-    ));
-    await persistExecutionDatabase();
-  }
   return {
     ...result,
     source: result.model?.provider === "mock" ? "mock" : "real",

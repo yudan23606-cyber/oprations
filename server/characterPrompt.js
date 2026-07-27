@@ -1,16 +1,8 @@
-const { id } = require("./id");
 const { resolveCharacterAccess } = require("./characterAccess");
-const { isSensitiveKey } = require("./sanitize");
 const { systemPromptForTask } = require("./modelGateway");
+const crypto = require("node:crypto");
 
 const INACTIVE_STATUSES = new Set(["inactive", "disabled", "stopped"]);
-const SNAPSHOT_BLOCKED_KEY = /(prompt|credential|path|location|bytes|buffer|file|content)/i;
-const VISUAL_IDENTITY_FIELDS = [
-  "appearance", "clothing", "colors", "scenePreferences", "cameraPreferences", "negativePrompts"
-];
-const VOICE_CONFIG_FIELDS = ["provider", "voiceId", "style", "speed", "pitch", "emotion"];
-const WINDOWS_ABSOLUTE_PATH = /^[a-z]:[\\/]/i;
-const POSIX_ABSOLUTE_PATH = /^\//;
 
 function contextText(value) {
   if (value === undefined || value === null || value === "") return "(none)";
@@ -118,6 +110,50 @@ function safeTaskInput(input) {
   return taskInput;
 }
 
+const SAFE_TASK_FIELDS = new Set([
+  "topic", "platform", "contentType", "materialPack", "nodeAiConfig", "materialConfig",
+  "snapshots", "publishedContent", "note", "currentGoal", "goalOptions", "outputFormat",
+  "prompt", "text"
+]);
+
+function consumerProjectInput(project) {
+  return {
+    id: project.id,
+    name: project.name || "",
+    type: project.type || "",
+    description: project.description || "",
+    targetUsers: project.targetUsers || "",
+    businessGoal: project.businessGoal || "",
+    businessGoals: project.businessGoals || [],
+    stageFocus: project.stageFocus || "",
+    brandTone: project.brandTone || "",
+    forbiddenWords: project.forbiddenWords || "",
+    shortTermGoal: project.shortTermGoal || ""
+  };
+}
+
+function consumerSafeInput(db, workflow, access, input) {
+  if (typeof input === "string") return input;
+  const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const projected = Object.fromEntries(Object.entries(source)
+    .filter(([key]) => SAFE_TASK_FIELDS.has(key))
+    .map(([key, value]) => [key, structuredClone(value)]));
+  const project = consumerProject(db, workflow.projectId);
+  return {
+    ...projected,
+    project: consumerProjectInput(project),
+    knowledge: activeKnowledge(db, workflow.projectId),
+    platformAccount: structuredClone(access.consumerAccount),
+    workflow: {
+      id: workflow.id,
+      projectId: workflow.projectId,
+      purpose: workflow.purpose || "",
+      materialConfig: structuredClone(workflow.materialConfig || {}),
+      contentConfig: structuredClone(workflow.contentConfig || {})
+    }
+  };
+}
+
 function contextForExecution(db, workflow, accountId, nodeKey, taskType, input, access) {
   const project = consumerProject(db, workflow.projectId);
   return composeCharacterContext({
@@ -145,60 +181,21 @@ function contextForExecution(db, workflow, accountId, nodeKey, taskType, input, 
   });
 }
 
-function pathLike(value) {
-  if (typeof value !== "string") return false;
-  return WINDOWS_ABSOLUTE_PATH.test(value)
-    || POSIX_ABSOLUTE_PATH.test(value)
-    || /^file:\/\//i.test(value)
-    || /^[^\s]+[\\/][^\s]+$/.test(value)
-    || /^[^\\/]+\.[a-z0-9]{1,12}$/i.test(value)
-    || /^\.[a-z0-9_-]+$/i.test(value);
-}
-
-function blockedSnapshotKey(key) {
-  const normalized = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return isSensitiveKey(key)
-    || SNAPSHOT_BLOCKED_KEY.test(key)
-    || normalized.includes("secret")
-    || normalized.includes("credential")
-    || normalized.includes("password")
-    || normalized.includes("authorization")
-    || normalized.includes("token")
-    || normalized.endsWith("key");
-}
-
-function sanitizeRoleSnapshotValue(value, key = "") {
-  if (value === undefined || value === null) return value;
-  if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return undefined;
-  if (value && typeof value === "object"
-    && value.type === "Buffer"
-    && Array.isArray(value.data)) return undefined;
-  if (blockedSnapshotKey(key)) return undefined;
-  if (pathLike(value)) return undefined;
-  if (Array.isArray(value)) {
-    return value
-      .map((item) => sanitizeRoleSnapshotValue(item))
-      .filter((item) => item !== undefined);
-  }
-  if (typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value)
-    .map(([nestedKey, nested]) => [nestedKey, sanitizeRoleSnapshotValue(nested, nestedKey)])
-    .filter(([, nested]) => nested !== undefined));
-}
-
-function allowedFields(value, fields) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return Object.fromEntries(fields
-    .filter((field) => Object.hasOwn(value, field))
-    .map((field) => [field, value[field]]));
-}
-
-function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, access, createdAt = new Date()) {
+function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, access, invocationKey = "", createdAt = new Date()) {
   const owner = (Array.isArray(db?.characters) ? db.characters : [])
     .find((item) => item.id === access.character.id);
   if (!owner) throw new Error("Character not found");
+  const identity = JSON.stringify({
+    characterId: access.character.id,
+    promptVersionId: access.promptVersion.id,
+    workflowId: workflow.id,
+    workflowRunId: workflowRunId || "",
+    accountId,
+    nodeKey,
+    invocationKey
+  });
   return {
-    id: id("character_usage"),
+    id: `character_usage_${crypto.createHash("sha256").update(identity).digest("hex").slice(0, 24)}`,
     characterId: access.character.id,
     promptVersionId: access.promptVersion.id,
     ownerProjectId: owner.projectId,
@@ -209,13 +206,19 @@ function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, acce
     workflowRunId: workflowRunId || "",
     nodeKey,
     grantId: access.grant?.id || "",
-    snapshot: sanitizeRoleSnapshotValue({
-      characterName: access.character.name,
-      type: access.character.type,
-      visualIdentity: allowedFields(access.character.visualIdentity, VISUAL_IDENTITY_FIELDS),
-      voiceConfig: allowedFields(access.character.voiceConfig, VOICE_CONFIG_FIELDS),
-      prohibitedExpressions: access.character.prohibitedExpressions || []
-    }),
+    snapshot: {
+      schemaVersion: 1,
+      characterId: access.character.id,
+      promptVersionId: access.promptVersion.id,
+      ownerAccountId: access.ownerAccount.id,
+      hasVisualIdentity: Boolean(access.character.visualIdentity
+        && Object.keys(access.character.visualIdentity).length),
+      hasVoiceConfig: Boolean(access.character.voiceConfig
+        && Object.keys(access.character.voiceConfig).length),
+      prohibitedExpressionCount: Array.isArray(access.character.prohibitedExpressions)
+        ? access.character.prohibitedExpressions.length
+        : 0
+    },
     createdAt: (createdAt instanceof Date ? createdAt : new Date(createdAt)).toISOString()
   };
 }
@@ -223,6 +226,7 @@ function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, acce
 module.exports = {
   characterUsageLog,
   composeCharacterContext,
+  consumerSafeInput,
   contextForExecution,
   resolveWorkflowCharacterSelection,
   validateWorkflowExecutionCharacter

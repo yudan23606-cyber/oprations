@@ -78,13 +78,14 @@ async function runModel(options) {
   return result;
 }
 
-async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase }) {
+async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt }) {
   const result = await executeModel({
     db,
     context,
     request,
     invoke,
     now,
+    onSuccessfulAttempt,
     persistAttempt: () => persistDatabase(db)
   });
   db.aiCostLogs ||= [];
@@ -142,10 +143,18 @@ async function buildModelResult({ taskType, input, systemContext, model }) {
   };
 }
 
-async function callRealModel({ route, taskType, input, systemContext }) {
+async function callRealModel({
+  route,
+  taskType,
+  input,
+  systemContext,
+  fetchImpl = fetch,
+  providerApiKey,
+  providerBaseUrl
+}) {
   const provider = route.provider || "mock";
-  const apiKey = keyForProvider(provider);
-  const baseUrl = baseUrlForProvider(provider);
+  const apiKey = providerApiKey || keyForProvider(provider);
+  const baseUrl = providerBaseUrl || baseUrlForProvider(provider);
   if (!apiKey) throw new Error(`${provider} API Key 未配置`);
   if (!baseUrl) throw new Error(`${provider} Base URL 未配置`);
 
@@ -153,7 +162,7 @@ async function callRealModel({ route, taskType, input, systemContext }) {
   const timeoutHandle = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response;
   try {
-    response = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+    response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -463,6 +472,7 @@ function mockGoalSuggestion(goal, snapshots, opts) {
 
 module.exports = {
   buildModelResult,
+  callRealModel,
   costLogFromResult,
   providerRuntimeStatus,
   routeFor,

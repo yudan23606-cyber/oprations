@@ -1,7 +1,7 @@
 const { resolveModelConfig } = require("./modelResolver");
 const { executionLog } = require("./executionLog");
 
-async function executeModel({ db, context, request, invoke, now = () => new Date(), persistAttempt }) {
+async function executeModel({ db, context, request, invoke, now = () => new Date(), persistAttempt, onSuccessfulAttempt }) {
   if (!db || typeof db !== "object") throw new Error("AI model execution requires a database");
   if (typeof invoke !== "function") throw new Error("AI model execution requires an invoke function");
 
@@ -26,6 +26,9 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
     }
 
     const finishedAt = asDate(now());
+    if (!attemptError && typeof onSuccessfulAttempt === "function") {
+      await onSuccessfulAttempt({ model: selectedModel, request, response, startedAt, finishedAt });
+    }
     const log = executionLog({
       context,
       model: selectedModel,

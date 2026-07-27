@@ -146,7 +146,11 @@ function usagePublic(value) {
   ]);
   const snapshot = value && value.snapshot;
   item.snapshot = apiSafe({
-    ...pick(snapshot, ["characterName", "prompt", "prohibitedExpressions"]),
+    ...pick(snapshot, [
+      "schemaVersion", "characterId", "promptVersionId", "ownerAccountId",
+      "hasVisualIdentity", "hasVoiceConfig", "prohibitedExpressionCount",
+      "characterName", "prompt", "prohibitedExpressions"
+    ]),
     visualIdentity: structuredProjection(snapshot && snapshot.visualIdentity, VISUAL_IDENTITY_FIELDS),
     voiceConfig: structuredProjection(snapshot && snapshot.voiceConfig, VOICE_CONFIG_FIELDS)
   });
