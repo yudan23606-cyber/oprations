@@ -213,7 +213,7 @@ test("M2 character API contracts", async (t) => {
     grantId: "grant_revoked",
     snapshot: {
       characterName: "Seed role",
-      prompt: "Seed prompt",
+      prompt: "templates/prompt.md",
       apiToken: "must-not-leak",
       absolutePath: "C:\\secret\\asset.png",
       diagnostic: { location: "private/usage.json" }
@@ -260,7 +260,7 @@ test("M2 character API contracts", async (t) => {
   let secondVersion;
   let activeGrant;
   let reference;
-  const secretPrompt = "Prompt V1 private audit text";
+  const secretPrompt = "templates/prompt.md";
   const referenceBytes = Buffer.from("safe-image-bytes");
 
   await t.test("malformed JSON is a stable client error", async () => {
@@ -346,6 +346,13 @@ test("M2 character API contracts", async (t) => {
       diagnostic: { location: "private/voice.json" },
       extraField: "must-not-persist",
       apiToken: "character-token",
+      knowledgeRules: [{
+        sourceUrl: "https://example.com/knowledge/guide.md",
+        rule: "Keep source URLs intact",
+        relativePath: "assets/private/guide.md",
+        absolutePath: "C:\\private\\guide.md",
+        cachePath: "runtime/cache/guide.md"
+      }],
       voiceConfig: {
         provider: "voice-provider",
         style: "calm",
@@ -361,6 +368,11 @@ test("M2 character API contracts", async (t) => {
     assert.equal(created.body.item.voiceConfig.sampleLocation, undefined);
     assert.equal(created.body.item.diagnostic, undefined);
     assert.equal(created.body.item.extraField, undefined);
+    assert.equal(created.body.item.knowledgeRules[0].sourceUrl, "https://example.com/knowledge/guide.md");
+    assert.equal(created.body.item.knowledgeRules[0].rule, "Keep source URLs intact");
+    assert.equal(created.body.item.knowledgeRules[0].relativePath, undefined);
+    assert.equal(created.body.item.knowledgeRules[0].absolutePath, undefined);
+    assert.equal(created.body.item.knowledgeRules[0].cachePath, undefined);
     createdCharacter = created.body.item;
 
     const detail = await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}`, tokens.ownerMember);
@@ -396,6 +408,7 @@ test("M2 character API contracts", async (t) => {
     assert.equal(initial.status, 200);
     assert.equal(initial.body.items.length, 1);
     initialVersion = initial.body.items[0];
+    assert.equal(initialVersion.prompt, "templates/prompt.md");
 
     assert.equal((await request(baseUrl, "POST", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/prompt-versions`, tokens.ownerMember, {
       prompt: "Denied V2",
@@ -560,7 +573,7 @@ test("M2 character API contracts", async (t) => {
     const usage = await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters/${seededCharacterId}/usage`, tokens.ownerAdmin);
     assert.equal(usage.status, 200);
     assert.equal(usage.body.items.length, 1);
-    assert.equal(usage.body.items[0].snapshot.prompt, "Seed prompt");
+    assert.equal(usage.body.items[0].snapshot.prompt, "templates/prompt.md");
     assert.equal(usage.body.items[0].snapshot.apiToken, undefined);
     assert.equal(usage.body.items[0].snapshot.absolutePath, undefined);
     assert.equal(usage.body.items[0].snapshot.diagnostic, undefined);
@@ -604,4 +617,14 @@ test("API sanitizer rejects binary containers before object recursion", () => {
   assert.equal(apiSafe(Buffer.from("secret-bytes")), undefined);
   assert.equal(apiSafe(new Uint8Array([1, 2, 3])), undefined);
   assert.deepEqual(apiSafe({ safe: "value", nested: Buffer.from("secret") }), { safe: "value" });
+  assert.deepEqual(apiSafe({
+    prompt: "templates/prompt.md",
+    sourceUrl: "https://example.com/knowledge/guide.md",
+    relativePath: "assets/private/guide.md",
+    absolutePath: "C:\\private\\guide.md",
+    cachePath: "runtime/cache/guide.md"
+  }), {
+    prompt: "templates/prompt.md",
+    sourceUrl: "https://example.com/knowledge/guide.md"
+  });
 });

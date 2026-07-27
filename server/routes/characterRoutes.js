@@ -1,4 +1,3 @@
-const path = require("node:path");
 const { config } = require("../config");
 const { readDatabase, transaction } = require("../db");
 const { parseBody, sendJson } = require("../http");
@@ -34,25 +33,15 @@ const VISUAL_IDENTITY_FIELDS = [
   "personalityStyle", "visualStyle", "defaultSceneStyle"
 ];
 const VOICE_CONFIG_FIELDS = ["provider", "voiceId", "style", "speed", "pitch", "emotion"];
-
 function isBinary(value) {
   return Buffer.isBuffer(value)
     || value instanceof ArrayBuffer
     || ArrayBuffer.isView(value);
 }
 
-function looksLikePath(value) {
-  if (typeof value !== "string") return false;
-  if (path.win32.isAbsolute(value) || path.posix.isAbsolute(value) || value.includes("\\")) return true;
-  return !/\s/.test(value)
-    && value.includes("/")
-    && (/(^|\/)\.\.?($|\/)/.test(value) || /\.[a-z0-9]{1,12}(?:$|[?#])/i.test(value));
-}
-
 function apiSafe(value) {
   if (isBinary(value)) return undefined;
   if (value instanceof Date) return value.toISOString();
-  if (looksLikePath(value)) return undefined;
   if (Array.isArray(value)) return value.map(apiSafe).filter((item) => item !== undefined);
   if (!value || typeof value !== "object") return value;
   const entries = [];
@@ -182,7 +171,7 @@ function stableError(statusCode, message) {
 
 function safeRouteError(error) {
   if (Number.isInteger(error && error.statusCode)) {
-    if (error.statusCode >= 500 || looksLikePath(error.message)) {
+    if (error.statusCode >= 500) {
       return stableError(500, "Internal Server Error");
     }
     return error;
