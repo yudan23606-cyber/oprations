@@ -1,0 +1,194 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  createCharacter,
+  updateCharacter,
+  createPromptVersion,
+  rollbackPromptVersion
+} = require("../server/characters");
+const {
+  createCharacterGrant,
+  updateCharacterGrant,
+  listCharacterGrants,
+  listAvailableCharacters,
+  resolveCharacterAccess
+} = require("../server/characterAccess");
+
+const owner = { id: "owner-user" };
+const consumer = { id: "consumer-user" };
+
+function database() {
+  return {
+    projects: [{ id: "owner-project" }, { id: "consumer-project" }, { id: "third-project" }],
+    projectMembers: [
+      { projectId: "owner-project", userId: owner.id },
+      { projectId: "consumer-project", userId: consumer.id }
+    ],
+    platformAccounts: [
+      { id: "owner-account", projectId: "owner-project", status: "active", accountName: "Owner" },
+      { id: "consumer-account", projectId: "consumer-project", status: "active", accountName: "Consumer" },
+      { id: "consumer-account-2", projectId: "consumer-project", status: "active", accountName: "Consumer 2" },
+      { id: "consumer-inactive", projectId: "consumer-project", status: "inactive", accountName: "Inactive" },
+      { id: "third-account", projectId: "third-project", status: "active", accountName: "Third" }
+    ],
+    characters: [],
+    characterPromptVersions: [],
+    characterGrants: []
+  };
+}
+
+function create(db, patch = {}) {
+  return createCharacter(db, {
+    projectId: "owner-project",
+    ownerAccountId: "owner-account",
+    name: "Character A",
+    type: "creator",
+    prompt: "Stay helpful.",
+    ...patch
+  }, owner);
+}
+
+function context(character, patch = {}) {
+  return {
+    characterId: character.id,
+    consumerProjectId: "consumer-project",
+    consumerAccountId: "consumer-account",
+    ...patch
+  };
+}
+
+function expectsInvalidUse(run) {
+  assert.throws(run, (error) => error.statusCode === 400);
+}
+
+function expectsNotFound(run) {
+  assert.throws(run, (error) => error.statusCode === 404 && /not found/i.test(error.message));
+}
+
+test("creates owner-authorized grants only for existing target-project accounts and deduplicates restrictions", () => {
+  const db = database();
+  const character = create(db);
+
+  assert.throws(() => createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "missing-project"
+  }, owner), /target project/i);
+  assert.throws(() => createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["third-account"]
+  }, owner), /allowed account/i);
+  assert.throws(() => createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, consumer), /owner/i);
+
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["consumer-account", "consumer-account", "consumer-account-2"]
+  }, owner);
+
+  assert.deepEqual(grant.allowedAccountIds, ["consumer-account", "consumer-account-2"]);
+  assert.equal(grant.status, "active");
+  assert.deepEqual(listCharacterGrants(db, "owner-project", character.id), [grant]);
+});
+
+test("updates and revokes grants only through the owning project authority", () => {
+  const db = database();
+  const character = create(db);
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, owner);
+
+  assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    allowedAccountIds: ["consumer-account"]
+  }, consumer), /owner/i);
+
+  const revoked = updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    status: "revoked"
+  }, owner);
+  assert.equal(revoked.status, "revoked");
+  assert.equal(revoked.revokedBy, owner.id);
+  assert.ok(revoked.revokedAt);
+});
+
+test("a granted-project member cannot edit, version, roll back, or regrant the owner character", () => {
+  const db = database();
+  const character = create(db);
+  const version = db.characterPromptVersions[0];
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, owner);
+
+  assert.throws(() => updateCharacter(db, "owner-project", character.id, { name: "Changed" }, consumer), /authority/i);
+  assert.throws(() => createPromptVersion(db, "owner-project", character.id, {
+    prompt: "Changed",
+    expectedCurrentVersionId: version.id
+  }, consumer), /authority/i);
+  assert.throws(() => rollbackPromptVersion(db, "owner-project", character.id, version.id, version.id, consumer), /authority/i);
+  assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    status: "revoked"
+  }, consumer), /authority/i);
+});
+
+test("resolves owned and granted characters while exposing only access-safe records", () => {
+  const db = database();
+  const character = create(db);
+  createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, owner);
+
+  const granted = resolveCharacterAccess(db, context(character));
+  assert.equal(granted.source, "granted");
+  assert.equal(granted.character.id, character.id);
+  assert.equal(granted.promptVersion.prompt, "Stay helpful.");
+  assert.equal(granted.ownerAccount.id, "owner-account");
+  assert.equal(granted.consumerAccount.id, "consumer-account");
+  assert.equal(granted.character.projectId, undefined);
+  assert.equal(granted.ownerAccount.projectId, undefined);
+
+  const owned = resolveCharacterAccess(db, context(character, {
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  }));
+  assert.equal(owned.source, "owned");
+  assert.equal(owned.grant, null);
+
+  const available = listAvailableCharacters(db, "consumer-project", "consumer-account");
+  assert.equal(available.length, 1);
+  assert.equal(available[0].source, "granted");
+});
+
+test("enforces account restrictions and uses invalid-use or not-found semantics for the access matrix", () => {
+  const db = database();
+  const character = create(db);
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["consumer-account"]
+  }, owner);
+
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character, { consumerAccountId: "consumer-account-2" })));
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character, { consumerAccountId: "consumer-inactive" })));
+  expectsNotFound(() => resolveCharacterAccess(db, context(character, {
+    consumerProjectId: "third-project",
+    consumerAccountId: "third-account"
+  })));
+
+  db.platformAccounts.find((account) => account.id === "owner-account").status = "inactive";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+  db.platformAccounts.find((account) => account.id === "owner-account").status = "active";
+
+  character.status = "inactive";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+  character.status = "active";
+
+  grant.startsAt = "2030-01-01T00:00:00.000Z";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character, { now: "2029-01-01T00:00:00.000Z" })));
+  grant.startsAt = null;
+  grant.expiresAt = "2020-01-01T00:00:00.000Z";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character, { now: "2021-01-01T00:00:00.000Z" })));
+  grant.expiresAt = null;
+  grant.status = "revoked";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+  grant.status = "active";
+  grant.revokedAt = "2025-01-01T00:00:00.000Z";
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+});

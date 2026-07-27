@@ -1,4 +1,5 @@
 const { id } = require("./id");
+const { canAccessProject } = require("./permissions");
 
 function requiredText(value, field) {
   const normalized = typeof value === "string" ? value.trim() : "";
@@ -41,6 +42,14 @@ function findCharacter(db, projectId, characterId) {
   return character;
 }
 
+function assertProjectAuthority(db, projectId, actor = {}) {
+  if (!Array.isArray(db.projectMembers)) return;
+  if (canAccessProject(actor, projectId, db)) return;
+  const error = new Error("Owner project authority is required");
+  error.statusCode = 403;
+  throw error;
+}
+
 function appendPromptVersion(db, character, input, actor, sourceVersionId = null) {
   const versions = ensureCollection(db, "characterPromptVersions");
   const now = new Date().toISOString();
@@ -73,6 +82,7 @@ function createCharacter(db, input = {}, actor = {}) {
   const characters = ensureCollection(db, "characters");
   ensureCollection(db, "characterPromptVersions");
   const projectId = requiredText(input.projectId, "projectId");
+  assertProjectAuthority(db, projectId, actor);
   const ownerAccountId = requiredText(input.ownerAccountId, "ownerAccountId");
   ownedAccount(db, projectId, ownerAccountId);
   const prompt = requiredText(input.prompt, "prompt");
@@ -122,6 +132,7 @@ function getOwnedCharacter(db, projectId, characterId) {
 
 function updateCharacter(db, projectId, characterId, patch = {}, actor = {}) {
   const character = findCharacter(db, projectId, characterId);
+  assertProjectAuthority(db, character.projectId, actor);
   const changes = { ...patch };
   for (const field of [
     "id", "projectId", "ownerAccountId", "currentPromptVersionId", "sourceVersionId", "promptVersionId", "prompt"
@@ -143,6 +154,7 @@ function updateCharacter(db, projectId, characterId, patch = {}, actor = {}) {
 
 function createPromptVersion(db, projectId, characterId, input = {}, actor = {}) {
   const character = findCharacter(db, projectId, characterId);
+  assertProjectAuthority(db, character.projectId, actor);
   if (requiredText(input.expectedCurrentVersionId, "expectedCurrentVersionId") !== character.currentPromptVersionId) {
     throw versionConflict();
   }
@@ -151,6 +163,7 @@ function createPromptVersion(db, projectId, characterId, input = {}, actor = {})
 
 function rollbackPromptVersion(db, projectId, characterId, sourceVersionId, expectedCurrentVersionId, actor = {}) {
   const character = findCharacter(db, projectId, characterId);
+  assertProjectAuthority(db, character.projectId, actor);
   if (requiredText(expectedCurrentVersionId, "expectedCurrentVersionId") !== character.currentPromptVersionId) {
     throw versionConflict();
   }
@@ -170,5 +183,6 @@ module.exports = {
   createCharacter,
   updateCharacter,
   createPromptVersion,
-  rollbackPromptVersion
+  rollbackPromptVersion,
+  assertProjectAuthority
 };
