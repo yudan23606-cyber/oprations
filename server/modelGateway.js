@@ -1,6 +1,7 @@
 const { config } = require("./config");
-const { id, readDatabase, transaction } = require("./db");
+const { id, readDatabase, transaction, writeDatabase } = require("./db");
 const { goalHint } = require("./goals-catalog");
+const { executeModel } = require("./ai/modelExecutor");
 
 // 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
 function goalOf(input) {
@@ -62,7 +63,12 @@ function routeFor(taskType) {
   return route;
 }
 
-async function runModel({ projectId, taskType, input }) {
+async function runModel(options) {
+  if (options?.db && options?.context && typeof options?.invoke === "function") {
+    return runResolvedModel(options);
+  }
+
+  const { projectId, taskType, input } = options;
   const result = await buildModelResult({ taskType, input });
 
   transaction((db) => {
@@ -72,8 +78,34 @@ async function runModel({ projectId, taskType, input }) {
   return result;
 }
 
-async function buildModelResult({ taskType, input }) {
-  const route = routeFor(taskType);
+async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase }) {
+  const result = await executeModel({
+    db,
+    context,
+    request,
+    invoke,
+    now,
+    persistAttempt: () => persistDatabase(db)
+  });
+  db.aiCostLogs ||= [];
+  db.aiCostLogs.unshift({
+    id: id("cost"),
+    projectId: context.projectId || "",
+    taskType: context.taskType || "",
+    modelName: result.model.modelName,
+    provider: result.model.provider,
+    tokens: result.usage?.total_tokens ?? result.usage?.tokens ?? 0,
+    cost: result.cost ?? 0,
+    createdAt: new Date().toISOString()
+  });
+  await persistDatabase(db);
+  return result;
+}
+
+async function buildModelResult({ taskType, input, model }) {
+  const route = model
+    ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
+    : routeFor(taskType);
   const providerStatus = providerRuntimeStatus(route.provider);
   const prompt = typeof input === "string" ? input : JSON.stringify(input);
   const estimatedTokens = estimateTokens(prompt);

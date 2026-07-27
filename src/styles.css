@@ -481,6 +481,32 @@ textarea:focus {
   gap: 12px;
 }
 
+.account-management-grid {
+  display: grid;
+  grid-template-columns: minmax(300px, 0.8fr) minmax(0, 1.2fr);
+  gap: 14px;
+}
+
+.ai-config-list {
+  display: grid;
+  gap: 10px;
+}
+
+.ai-config-row {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) minmax(180px, 1fr) minmax(180px, 1fr);
+  gap: 12px;
+  align-items: end;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcfd;
+}
+
+.ai-config-row .inherited {
+  margin-top: 5px;
+}
+
 label {
   display: grid;
   gap: 6px;
@@ -612,6 +638,8 @@ dialog::backdrop {
   .project-strip,
   .two-col,
   .three-col,
+  .account-management-grid,
+  .ai-config-row,
   .kanban {
     grid-template-columns: 1fr;
   }

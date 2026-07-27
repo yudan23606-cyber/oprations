@@ -1,0 +1,276 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const { createTempDataDir } = require("./helpers/temp-db");
+
+async function availablePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+async function waitForServer(baseUrl, child) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode}`);
+    try {
+      const response = await fetch(`${baseUrl}/api/health`);
+      if (response.ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("server did not become ready");
+}
+
+async function request(baseUrl, method, pathname, token, body) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" })
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const payload = response.status === 204 ? null : await response.json();
+  return { status: response.status, body: payload };
+}
+
+test("M1 account and AI configuration API contracts", async (t) => {
+  const temp = createTempDataDir();
+  const originalDataDir = process.env.DATA_DIR;
+  process.env.DATA_DIR = temp.dataDir;
+  const { defaultDatabase, hashPassword } = require("../server/db");
+  const { ROLES } = require("../server/permissions");
+  const db = defaultDatabase();
+  const admin = db.users[0];
+  const member = {
+    id: "user_member",
+    name: "Member",
+    phone: "member",
+    passwordHash: hashPassword("member-password"),
+    role: ROLES.OPERATOR,
+    status: admin.status,
+    createdAt: new Date().toISOString()
+  };
+  const projectId = db.projects[0].id;
+  const otherProjectId = "project_other";
+  const adminToken = "token_admin";
+  const memberToken = "token_member";
+  db.users.push(member);
+  db.projects.push({ id: otherProjectId, name: "Other", ownerId: admin.id, status: "active" });
+  db.platformAccounts.push({ id: "account_other", projectId: otherProjectId, platform: "douyin", accountName: "Other account", status: "active" });
+  db.modelRoutes.unshift({
+    id: "route_reasoning",
+    capability: "reasoning",
+    modelName: db.aiModels[0].modelName,
+    provider: db.aiModels[0].provider,
+    status: "enabled"
+  });
+  db.modelRoutes.unshift({
+    id: "route_disabled_only",
+    capability: "disabled_only",
+    modelName: "missing-disabled-model",
+    provider: "test",
+    status: "disabled"
+  });
+  db.projectMembers.push({ id: "pm_member", projectId, userId: member.id, role: ROLES.OPERATOR });
+  db.sessions.push(
+    { id: "session_admin", token: adminToken, userId: admin.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session_member", token: memberToken, userId: member.id, expiresAt: "2999-01-01T00:00:00.000Z" }
+  );
+  fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
+
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.join(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    child.kill();
+    await new Promise((resolve) => child.once("exit", resolve));
+    temp.cleanup();
+    if (originalDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = originalDataDir;
+  });
+  await waitForServer(baseUrl, child).catch((error) => {
+    throw new Error(`${error.message}\n${stderr}`);
+  });
+
+  await t.test("lists, creates, updates, and isolates platform accounts", async () => {
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${projectId}/platform-accounts`, memberToken)).status, 200);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts`, memberToken)).status, 403);
+
+    const created = await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "douyin",
+      accountName: "Account A",
+      contentTypes: ["short_video"],
+      apiKey: "must-not-persist",
+      credentials: {
+        accessToken: "nested-access-credential",
+        refreshToken: "nested-refresh-credential",
+        sessionToken: "nested-session-credential",
+        csrfToken: "nested-csrf-credential",
+        authToken: "nested-auth-credential",
+        clientSecret: "nested-client-credential",
+        secret: "nested-generic-credential"
+      }
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.item.projectId, projectId);
+    assert.equal(created.body.item.apiKey, undefined);
+    assert.deepEqual(created.body.item.credentials, {});
+
+    const updated = await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${created.body.item.id}`, memberToken, { status: "disabled", token: "secret" });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.item.status, "disabled");
+    assert.equal(updated.body.item.token, undefined);
+    assert.equal((await request(baseUrl, "PATCH", `/api/projects/${otherProjectId}/platform-accounts/${created.body.item.id}`, memberToken, { status: "active" })).status, 403);
+  });
+
+  await t.test("lists compatible models and restricts model mutations", async () => {
+    const listed = await request(baseUrl, "GET", "/api/ai-models?capability=reasoning", memberToken);
+    assert.equal(listed.status, 200);
+    assert.ok(listed.body.items.length > 0);
+    assert.ok(listed.body.items.every((item) => item.capabilities.includes("reasoning")));
+
+    assert.equal((await request(baseUrl, "POST", "/api/ai-models", memberToken, {
+      provider: "openai", modelName: "member-model", capabilities: ["reasoning"]
+    })).status, 403);
+    const created = await request(baseUrl, "POST", "/api/ai-models", adminToken, {
+      provider: "openai", modelName: "admin-model", displayName: "Admin Model", capabilities: ["reasoning"], apiKey: "secret"
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.item.apiKey, undefined);
+    assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${created.body.item.id}`, adminToken, { status: "disabled" })).status, 200);
+  });
+
+  await t.test("reads and updates project and account AI config with validation", async () => {
+    const initial = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-config`, memberToken);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.effective.disabled_only, undefined);
+    const models = (await request(baseUrl, "GET", "/api/ai-models?capability=reasoning", memberToken)).body.items;
+    const model = models[0];
+    const account = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "xiaohongshu", accountName: "Account B"
+    })).body.item;
+    const config = { defaults: { reasoning: { primaryModelId: model.id, retryCount: 2 } }, apiKey: "never-store" };
+
+    const projectUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, config);
+    assert.equal(projectUpdate.status, 200);
+    assert.equal(projectUpdate.body.config.apiKey, undefined);
+    assert.equal(projectUpdate.body.effective.reasoning.primaryModel.id, model.id);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-config`, memberToken)).status, 403);
+
+    const accountUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${account.id}/ai-config`, memberToken, config);
+    assert.equal(accountUpdate.status, 200);
+    assert.equal(accountUpdate.body.effective.reasoning.source, "account");
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/${account.id}/ai-config`, memberToken)).status, 403);
+
+    const inheritedAccount = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "wechat", accountName: "Inherited Account"
+    })).body.item;
+    const inherited = await request(baseUrl, "GET", `/api/projects/${projectId}/platform-accounts/${inheritedAccount.id}/ai-config`, memberToken);
+    assert.equal(inherited.status, 200);
+    assert.equal(inherited.body.effective.reasoning.source, "project");
+    assert.equal(inherited.body.effective.reasoning.primaryModel.id, model.id);
+
+    const systemInherited = await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/account_other/ai-config`, adminToken);
+    assert.equal(systemInherited.status, 200);
+    assert.equal(systemInherited.body.effective.reasoning.source, "system-route");
+
+    const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
+      defaults: { video_generation: { primaryModelId: "model_missing" } }
+    });
+    assert.equal(invalid.status, 400);
+  });
+
+  await t.test("lists only project execution logs and audits mutations without secrets", async () => {
+    const ownLogs = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-executions`, memberToken);
+    assert.equal(ownLogs.status, 200);
+    assert.ok(ownLogs.body.items.every((item) => item.projectId === projectId));
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-executions`, memberToken)).status, 403);
+
+    const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+    const mutationAudits = persisted.auditLogs.filter((item) => ["platformAccount", "aiConfig", "aiModel"].includes(item.resourceType));
+    assert.ok(mutationAudits.length >= 4);
+    assert.equal(JSON.stringify(mutationAudits).includes("must-not-persist"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("never-store"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-access-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-refresh-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-client-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-generic-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-session-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-csrf-credential"), false);
+    assert.equal(JSON.stringify(mutationAudits).includes("nested-auth-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("must-not-persist"), false);
+    assert.equal(JSON.stringify(persisted).includes("never-store"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-access-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-refresh-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-client-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-generic-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-session-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-csrf-credential"), false);
+    assert.equal(JSON.stringify(persisted).includes("nested-auth-credential"), false);
+  });
+
+  await t.test("admin settings PATCH is independent from workflow account validation", async () => {
+    const response = await request(baseUrl, "PATCH", "/api/admin/settings", adminToken, {
+      autoMode: true,
+      featureFlags: { auditLog: true }
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.settings.autoMode, true);
+  });
+
+  await t.test("workflow PATCH resolves account snapshots and rejects invalid references", async () => {
+    const active = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "douyin", accountName: "Workflow Active", status: "active"
+    })).body.item;
+    const replacement = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "wechat", accountName: "Workflow Replacement", status: "active"
+    })).body.item;
+    const inactive = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
+      platform: "xiaohongshu", accountName: "Workflow Inactive", status: "inactive"
+    })).body.item;
+    const workflow = await request(baseUrl, "POST", `/api/projects/${projectId}/workflows`, memberToken, {
+      name: "M1 workflow patch contract",
+      targetPlatforms: ["douyin"],
+      platformAccountIds: [active.id]
+    });
+    assert.equal(workflow.status, 201);
+
+    for (const accountId of ["account_other", inactive.id, "account_missing"]) {
+      const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/workflows/${workflow.body.item.id}`, memberToken, {
+        platformAccountIds: [accountId]
+      });
+      assert.equal(invalid.status, 400, accountId);
+    }
+
+    const updated = await request(baseUrl, "PATCH", `/api/projects/${projectId}/workflows/${workflow.body.item.id}`, memberToken, {
+      platformAccountIds: [replacement.id]
+    });
+    assert.equal(updated.status, 200);
+    assert.deepEqual(updated.body.item.platformAccountIds, [replacement.id]);
+    assert.equal(updated.body.item.platformAccounts[0].accountId, replacement.id);
+    assert.equal(updated.body.item.platformAccounts[0].accountName, "Workflow Replacement");
+
+    assert.equal((await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${replacement.id}`, memberToken, {
+      status: "inactive"
+    })).status, 200);
+    const rejectedRun = await request(baseUrl, "POST", `/api/workflows/${workflow.body.item.id}/run`, memberToken, {});
+    assert.equal(rejectedRun.status, 400);
+    assert.match(rejectedRun.body.error, new RegExp(`${replacement.id}.*inactive|inactive.*${replacement.id}`, "i"));
+  });
+});

@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { config } = require("./config");
+const { id } = require("./id");
 
 const dbPath = path.join(config.dataDir, "ops-platform-db.json");
 
@@ -54,6 +55,10 @@ function defaultDatabase() {
     projectMembers: [
       { id: id("pm"), projectId, userId: adminId, role: "项目负责人", permissions: ["project:admin", "content:review", "model:use"], createdAt: now }
     ],
+    platformAccounts: [],
+    projectAiConfigs: [],
+    accountAiConfigs: [],
+    aiExecutionLogs: [],
     knowledgeBase: [
       { id: id("kb"), projectId, category: "风险规则", title: "内容禁区", content: "不得承诺包过、保证录取、内部渠道、官方合作；不能虚构价格和服务规则。", version: 1, status: "启用", updatedAt: now }
     ],
@@ -66,7 +71,7 @@ function defaultDatabase() {
     reviewRecords: [],
     exceptionTasks: [],
     agents: [],
-    aiModels: [],
+    aiModels: defaultMockModels(now),
     aiProviders: [],
     promptTemplates: [],
     templates: [],
@@ -158,11 +163,12 @@ function transaction(mutator) {
 }
 
 function backupDatabase() {
-  if (!fs.existsSync(dbPath)) return;
+  if (!fs.existsSync(dbPath)) return null;
   const backupsDir = path.join(config.dataDir, "backups");
   fs.mkdirSync(backupsDir, { recursive: true });
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  fs.copyFileSync(dbPath, path.join(backupsDir, `db-${timestamp}.json`));
+  const backupPath = path.join(backupsDir, `db-${timestamp}.json`);
+  fs.copyFileSync(dbPath, backupPath);
   const files = fs.readdirSync(backupsDir)
     .filter((name) => name.startsWith("db-") && name.endsWith(".json"))
     .sort();
@@ -170,10 +176,7 @@ function backupDatabase() {
   if (excess > 0) {
     files.slice(0, excess).forEach((name) => fs.unlinkSync(path.join(backupsDir, name)));
   }
-}
-
-function id(prefix) {
-  return `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 18)}`;
+  return backupPath;
 }
 
 function hashPassword(password) {
@@ -224,11 +227,20 @@ function normalizeDatabase(db) {
   db.exceptionTasks ||= [];
   db.agents ||= [];
   db.aiModels ||= [];
+  seedLegacyMockModels(db);
+  db.aiModels.forEach((model) => {
+    model.capabilities ||= ["text_generation"];
+    model.status ||= "启用";
+  });
   db.aiProviders ||= [];
   db.promptTemplates ||= [];
   db.leads ||= [];
   db.auditLogs ||= [];
   db.aiCostLogs ||= [];
+  db.platformAccounts ||= [];
+  db.projectAiConfigs ||= [];
+  db.accountAiConfigs ||= [];
+  db.aiExecutionLogs ||= [];
   db.jobs ||= [];
   db.ingestKeys ||= [];
   db.metricSnapshots ||= [];
@@ -262,7 +274,38 @@ function normalizeDatabase(db) {
     workflow.exceptionConfig ||= {};
     workflow.nodeAiConfig ||= {};
   });
+  require("./platformAccounts").migrateLegacyPlatformAccounts(db);
   return db;
+}
+
+function defaultMockModels(now = new Date().toISOString()) {
+  return ["mock-topic-planner", "mock-copywriter", "mock-risk-auditor", "mock-analyst"]
+    .map((modelName) => mockModel(modelName, now));
+}
+
+function seedLegacyMockModels(db) {
+  const routes = Array.isArray(db.modelRoutes) ? db.modelRoutes : [];
+  for (const route of routes) {
+    if ((route.provider || "mock") !== "mock" || !route.modelName) continue;
+    const exists = db.aiModels.some((model) => model.modelName === route.modelName
+      && (model.provider || "mock") === "mock");
+    if (!exists) db.aiModels.push(mockModel(route.modelName));
+  }
+}
+
+function mockModel(modelName, now = new Date().toISOString()) {
+  const suffix = crypto.createHash("sha256").update(modelName).digest("hex").slice(0, 16);
+  return {
+    id: `model_${suffix}`,
+    provider: "mock",
+    modelName,
+    displayName: modelName,
+    capabilities: ["text_generation", "reasoning", "vision", "image_generation", "video_generation", "review"],
+    status: "启用",
+    unitCost: 0,
+    createdAt: now,
+    updatedAt: now
+  };
 }
 
 function fallbackHash(value) {
@@ -280,5 +323,6 @@ module.exports = {
   verifyPassword,
   isLegacyHash,
   defaultDatabase,
-  defaultSettings
+  defaultSettings,
+  normalizeDatabase
 };

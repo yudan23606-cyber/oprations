@@ -17,6 +17,17 @@ const DEFAULT_CONTENT_TYPES = {
   网站: "网页文章"
 };
 
+function nodeModelSelector(nodeKey, label, capability) {
+  const models = state.aiModels.filter((model) => {
+    const enabled = model.status == null || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
+    return enabled && Array.isArray(model.capabilities) && model.capabilities.includes(capability);
+  });
+  return `<label>${label}<select name="${nodeKey}ModelId" data-capability="${capability}">
+    <option value="">继承账号/项目默认模型</option>
+    ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.displayName || model.modelName || model.id)}</option>`).join("")}
+  </select></label>`;
+}
+
 export function renderWorkflows(root) {
   const project = currentProject();
   if (!project) {
@@ -26,6 +37,7 @@ export function renderWorkflows(root) {
   const workflows = state.workflows.filter((item) => item.projectId === project.id);
   const runs = state.workflowRuns.filter((item) => item.projectId === project.id);
   const materials = state.materialPacks.filter((item) => item.projectId === project.id);
+  const platformAccounts = state.platformAccounts.filter((item) => item.projectId === project.id && !["inactive", "disabled", "停用", "已停用"].includes(String(item.status || "").toLowerCase()));
   const exceptions = state.exceptionTasks.filter((item) => item.projectId === project.id && item.status !== "已处理");
   const topics = state.topics.filter((item) => item.projectId === project.id && !["已删除", "已拒绝", "已废弃"].includes(item.status));
 
@@ -40,6 +52,17 @@ export function renderWorkflows(root) {
       <section class="form-card">
         <h2>新建工作流模板</h2>
         <form class="form-grid" id="workflowForm">
+          <h3 class="wide">平台账号（按项目筛选）</h3>
+          <div class="check-grid wide" data-platform-account-selector>
+            ${platformAccounts.length
+              ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
+              : `<span class="small muted">当前项目暂无启用的平台账号，请先在项目空间创建账号。</span>`}
+          </div>
+          <h3 class="wide">节点 AI 模型（只显示能力匹配的模型）</h3>
+          ${nodeModelSelector("material", "素材模型", "text_generation")}
+          ${nodeModelSelector("content", "成品模型", "text_generation")}
+          ${nodeModelSelector("review", "审核模型", "review")}
+          ${nodeModelSelector("retro", "复盘模型", "reasoning")}
           <h3 class="wide">步骤1：基础信息</h3>
           <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 标准运营工作流" /></label>
           <label>工作流用途<select name="purpose">${PURPOSES.map((item) => `<option>${item}</option>`).join("")}</select></label>
@@ -52,12 +75,6 @@ export function renderWorkflows(root) {
             <div class="check-grid">
               ${PLATFORMS.map((p, i) => `<label class="checkline"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} /> ${p}</label>`).join("")}
             </div>
-          </label>
-          <label class="wide">平台账号与内容类型（每行：平台=账号名称=内容类型）
-            <textarea name="platformAccountsText" rows="4">微信公众号=${project.name}=图文文章
-小红书=${project.name}=短图文
-抖音=${project.name}=短视频</textarea>
-            <span class="small muted">内容类型示例：图文文章、短图文、短视频、活动通知、问答/长文、网页文章。未接入发布 API 时会进入人工发布。</span>
           </label>
 
           <h3 class="wide">步骤3：触发规则</h3>
@@ -146,6 +163,7 @@ export function renderWorkflows(root) {
     data.targetPlatforms = formData.getAll("targetPlatforms");
     data.topicSources = formData.getAll("topicSources");
     data.materialSources = formData.getAll("materialSources");
+    data.platformAccountIds = formData.getAll("platformAccountIds");
     data.reviewTopic = formData.has("reviewTopic");
     data.reviewMaterial = formData.has("reviewMaterial");
     data.reviewContent = formData.has("reviewContent");
@@ -154,7 +172,6 @@ export function renderWorkflows(root) {
     data.allowAutoPublish = formData.has("allowAutoPublish");
     data.autoRetry = formData.has("autoRetry");
     data.notifyAdmin = formData.has("notifyAdmin");
-    data.platformAccounts = parsePlatformAccounts(data.platformAccountsText, data.targetPlatforms);
     data.trigger = `${data.triggerType}：${data.schedule || ""}`;
     try {
       const response = await api.post(`/api/projects/${project.id}/workflows`, data);
@@ -167,21 +184,6 @@ export function renderWorkflows(root) {
   });
 
   root.querySelectorAll("[data-run]").forEach((btn) => btn.addEventListener("click", () => runWorkflow(btn.dataset.run, root)));
-}
-
-function parsePlatformAccounts(text, platforms) {
-  const lines = String(text || "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
-  return platforms.map((platform) => {
-    const line = lines.find((item) => item.startsWith(`${platform}=`));
-    const parts = line ? line.split("=") : [];
-    return {
-      platform,
-      accountName: parts[1]?.trim() || `${platform}人工发布账号`,
-      contentType: parts.slice(2).join("=").trim() || DEFAULT_CONTENT_TYPES[platform] || "图文文章",
-      authStatus: "未授权",
-      publishMode: "人工发布"
-    };
-  });
 }
 
 function workflowRow(item) {
