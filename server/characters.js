@@ -1,5 +1,5 @@
 const { id } = require("./id");
-const { canAccessProject } = require("./permissions");
+const { ROLES } = require("./permissions");
 
 function requiredText(value, field) {
   const normalized = typeof value === "string" ? value.trim() : "";
@@ -43,8 +43,19 @@ function findCharacter(db, projectId, characterId) {
 }
 
 function assertProjectAuthority(db, projectId, actor = {}) {
-  if (!Array.isArray(db.projectMembers)) return;
-  if (canAccessProject(actor, projectId, db)) return;
+  const projects = ensureCollection(db, "projects");
+  const members = db.projectMembers;
+  const project = projects.find((item) => item.id === projectId);
+  const membership = Array.isArray(members)
+    ? members.find((item) => item.projectId === projectId && item.userId === actor.id)
+    : null;
+  const isProjectOwner = Boolean(project && project.ownerId === actor.id && membership);
+  const isProjectAdmin = Boolean(membership && (
+    membership.role === "项目负责人"
+    || (Array.isArray(membership.permissions) && membership.permissions.includes("project:admin"))
+  ));
+  const isSuperAdmin = actor.role === ROLES.SUPER_ADMIN && Array.isArray(members);
+  if (project && (isProjectOwner || isProjectAdmin || isSuperAdmin)) return;
   const error = new Error("Owner project authority is required");
   error.statusCode = 403;
   throw error;

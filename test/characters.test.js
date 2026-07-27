@@ -12,6 +12,8 @@ const {
 
 function database() {
   return {
+    projects: [{ id: "p1", ownerId: "u1" }, { id: "p2", ownerId: "u9" }],
+    projectMembers: [{ projectId: "p1", userId: "u1", role: "项目负责人", permissions: ["project:admin"] }],
     platformAccounts: [
       { id: "a1", projectId: "p1", status: "active" },
       { id: "a2", projectId: "p1", status: "active" },
@@ -36,6 +38,8 @@ function create(db, overrides = {}) {
 
 test("creates an account-owned character with Prompt V1", () => {
   const db = {
+    projects: [{ id: "p1", ownerId: "u1" }],
+    projectMembers: [{ projectId: "p1", userId: "u1", role: "项目负责人", permissions: ["project:admin"] }],
     platformAccounts: [{ id: "a1", projectId: "p1", status: "active" }],
     characters: [],
     characterPromptVersions: []
@@ -121,7 +125,7 @@ test("ordinary patches cannot change character ownership or prompt-version point
     visualIdentity: { hair: "短发" },
     prohibitedExpressions: ["夸张"],
     knowledgeRules: ["不得承诺"]
-  }, { id: "u2" });
+  }, { id: "u1" });
 
   assert.equal(updated.id, originalId);
   assert.equal(updated.projectId, "p1");
@@ -158,7 +162,7 @@ test("deeply clones structured configuration on character update", () => {
   const visualIdentity = { appearance: { hair: "black" } };
   const knowledgeRules = [{ topic: { name: "interviews" } }];
 
-  updateCharacter(db, "p1", character.id, { visualIdentity, knowledgeRules }, { id: "u2" });
+  updateCharacter(db, "p1", character.id, { visualIdentity, knowledgeRules }, { id: "u1" });
   visualIdentity.appearance.hair = "red";
   knowledgeRules[0].topic.name = "sales";
 
@@ -174,7 +178,7 @@ test("creates immutable incrementing prompt versions and rejects stale writes", 
     prompt: "V2",
     changeSummary: "更新表达",
     expectedCurrentVersionId: v1.id
-  }, { id: "u2" });
+  }, { id: "u1" });
 
   assert.equal(v2.version, 2);
   assert.equal(v1.prompt, "V1");
@@ -182,7 +186,7 @@ test("creates immutable incrementing prompt versions and rejects stale writes", 
   assert.throws(() => createPromptVersion(db, "p1", character.id, {
     prompt: "stale",
     expectedCurrentVersionId: v1.id
-  }, { id: "u3" }), (error) => error.statusCode === 409);
+  }, { id: "u1" }), (error) => error.statusCode === 409);
   assert.equal(db.characterPromptVersions.length, 2);
 });
 
@@ -193,9 +197,9 @@ test("rolls Prompt V1 back after V2 by creating V3", () => {
   const v2 = createPromptVersion(db, "p1", character.id, {
     prompt: "V2",
     expectedCurrentVersionId: v1.id
-  }, { id: "u2" });
+  }, { id: "u1" });
 
-  const v3 = rollbackPromptVersion(db, "p1", character.id, v1.id, v2.id, { id: "u3" });
+  const v3 = rollbackPromptVersion(db, "p1", character.id, v1.id, v2.id, { id: "u1" });
 
   assert.equal(v3.version, 3);
   assert.equal(v3.prompt, "V1");

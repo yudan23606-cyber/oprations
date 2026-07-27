@@ -16,14 +16,24 @@ const {
 } = require("../server/characterAccess");
 
 const owner = { id: "owner-user" };
+const projectAdmin = { id: "project-admin" };
+const ordinaryMember = { id: "ordinary-member" };
+const readOnlyMember = { id: "read-only-member" };
 const consumer = { id: "consumer-user" };
 
 function database() {
   return {
-    projects: [{ id: "owner-project" }, { id: "consumer-project" }, { id: "third-project" }],
+    projects: [
+      { id: "owner-project", ownerId: owner.id },
+      { id: "consumer-project", ownerId: consumer.id },
+      { id: "third-project", ownerId: "third-owner" }
+    ],
     projectMembers: [
-      { projectId: "owner-project", userId: owner.id },
-      { projectId: "consumer-project", userId: consumer.id }
+      { projectId: "owner-project", userId: owner.id, role: "operator", permissions: [] },
+      { projectId: "owner-project", userId: projectAdmin.id, role: "operator", permissions: ["project:admin"] },
+      { projectId: "owner-project", userId: ordinaryMember.id, role: "operator", permissions: [] },
+      { projectId: "owner-project", userId: readOnlyMember.id, role: "viewer", permissions: ["character:read"] },
+      { projectId: "consumer-project", userId: consumer.id, role: "operator", permissions: [] }
     ],
     platformAccounts: [
       { id: "owner-account", projectId: "owner-project", status: "active", accountName: "Owner" },
@@ -110,6 +120,67 @@ test("updates and revokes grants only through the owning project authority", () 
   assert.ok(revoked.revokedAt);
 });
 
+test("fails closed when owner project membership data is unavailable", () => {
+  const db = database();
+  delete db.projectMembers;
+
+  assert.throws(() => create(db), /authority/i);
+  assert.equal(db.characters.length, 0);
+});
+
+test("allows only the project owner or project admin to mutate characters and grants", () => {
+  const db = database();
+  const character = create(db);
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, owner);
+  const firstVersion = db.characterPromptVersions[0];
+
+  assert.doesNotThrow(() => updateCharacter(db, "owner-project", character.id, { name: "Owner changed" }, owner));
+  assert.doesNotThrow(() => updateCharacter(db, "owner-project", character.id, { name: "Admin changed" }, projectAdmin));
+  assert.doesNotThrow(() => createPromptVersion(db, "owner-project", character.id, {
+    prompt: "Admin version",
+    expectedCurrentVersionId: firstVersion.id
+  }, projectAdmin));
+  assert.doesNotThrow(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    allowedAccountIds: ["consumer-account"]
+  }, projectAdmin));
+
+  for (const actor of [ordinaryMember, readOnlyMember, consumer]) {
+    assert.throws(() => updateCharacter(db, "owner-project", character.id, { name: "Denied" }, actor), /authority/i);
+    assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+      status: "revoked"
+    }, actor), /authority/i);
+  }
+});
+
+test("keeps target-account restrictions safe when a grant changes projects", () => {
+  const db = database();
+  const character = create(db);
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["consumer-account"]
+  }, owner);
+
+  assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    targetProjectId: "third-project"
+  }, owner), /allowed account/i);
+  assert.equal(grant.targetProjectId, "consumer-project");
+  assert.deepEqual(grant.allowedAccountIds, ["consumer-account"]);
+
+  const moved = updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    targetProjectId: "third-project",
+    allowedAccountIds: ["third-account"]
+  }, owner);
+  assert.equal(moved.targetProjectId, "third-project");
+  assert.deepEqual(moved.allowedAccountIds, ["third-account"]);
+
+  const unrestricted = updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    allowedAccountIds: []
+  }, owner);
+  assert.deepEqual(unrestricted.allowedAccountIds, []);
+});
+
 test("a granted-project member cannot edit, version, roll back, or regrant the owner character", () => {
   const db = database();
   const character = create(db);
@@ -155,6 +226,18 @@ test("resolves owned and granted characters while exposing only access-safe reco
   const available = listAvailableCharacters(db, "consumer-project", "consumer-account");
   assert.equal(available.length, 1);
   assert.equal(available[0].source, "granted");
+});
+
+test("rejects a current prompt pointer that belongs to another character", () => {
+  const db = database();
+  const character = create(db);
+  const otherCharacter = create(db, { name: "Character B" });
+  createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project"
+  }, owner);
+  character.currentPromptVersionId = otherCharacter.currentPromptVersionId;
+
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
 });
 
 test("enforces account restrictions and uses invalid-use or not-found semantics for the access matrix", () => {
