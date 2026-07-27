@@ -24,7 +24,7 @@ function promptHash(request) {
   return crypto.createHash("sha256").update(source || "").digest("hex");
 }
 
-function executionLog({ context, model, configSource, request, response, error, startedAt, durationMs }) {
+function executionLog({ invocationId, context, model, configSource, request, response, error, startedAt, durationMs }) {
   const usage = response?.usage;
   const totalTokens = usage?.total_tokens ?? usage?.tokens;
   const derivedCost = Number.isFinite(totalTokens)
@@ -33,6 +33,7 @@ function executionLog({ context, model, configSource, request, response, error, 
 
   return {
     id: id("ai_exec"),
+    invocationId: invocationId || "",
     projectId: context.projectId || "",
     accountId: context.accountId || "",
     workflowId: context.workflowId || "",

@@ -1,6 +1,5 @@
 const { buildModelResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
-const crypto = require("node:crypto");
 const {
   characterUsageLog,
   consumerSafeInput,
@@ -128,7 +127,6 @@ async function executeWorkflowNode({
     : null;
   const executionAccountId = initialCharacterAccess?.consumerAccount.id || accountId || "";
   let successfulCharacterAccess = null;
-  let successfulCharacterInput = null;
   const invokeAttempt = workflow.characterId
     ? async (model, request) => {
         let access;
@@ -157,7 +155,6 @@ async function executeWorkflowNode({
           )
         });
         successfulCharacterAccess = access;
-        successfulCharacterInput = safeInput;
         return response;
       }
     : invokeSelected;
@@ -176,7 +173,7 @@ async function executeWorkflowNode({
     request: { taskType, input },
     invoke: invokeAttempt,
     onSuccessfulAttempt: workflow.characterId
-      ? () => {
+      ? ({ invocationId }) => {
           const usage = characterUsageLog(
             db,
             workflow,
@@ -184,9 +181,7 @@ async function executeWorkflowNode({
             executionAccountId,
             nodeKey,
             successfulCharacterAccess,
-            crypto.createHash("sha256")
-              .update(JSON.stringify(successfulCharacterInput))
-              .digest("hex")
+            invocationId
           );
           db.characterUsageLogs ||= [];
           if (!db.characterUsageLogs.some((item) => item.id === usage.id)) {

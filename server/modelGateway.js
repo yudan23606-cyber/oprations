@@ -91,6 +91,7 @@ async function runResolvedModel({ db, context, request, invoke, now, persistData
   db.aiCostLogs ||= [];
   db.aiCostLogs.unshift({
     id: id("cost"),
+    invocationId: result.invocationId || "",
     projectId: context.projectId || "",
     taskType: context.taskType || "",
     modelName: result.model.modelName,

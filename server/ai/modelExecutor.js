@@ -1,5 +1,6 @@
 const { resolveModelConfig } = require("./modelResolver");
 const { executionLog } = require("./executionLog");
+const { id } = require("../id");
 
 async function executeModel({ db, context, request, invoke, now = () => new Date(), persistAttempt, onSuccessfulAttempt }) {
   if (!db || typeof db !== "object") throw new Error("AI model execution requires a database");
@@ -14,11 +15,12 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
   const logs = [];
   let lastError;
   for (const selectedModel of sequence) {
+    const invocationId = id("ai_invocation");
     const startedAt = asDate(now());
     let response;
     let attemptError;
     try {
-      response = await invoke(selectedModel, request);
+      response = await invoke(selectedModel, request, { invocationId });
     } catch (error) {
       if (error?.stopModelExecution === true) throw error;
       lastError = error;
@@ -27,9 +29,10 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
 
     const finishedAt = asDate(now());
     if (!attemptError && typeof onSuccessfulAttempt === "function") {
-      await onSuccessfulAttempt({ model: selectedModel, request, response, startedAt, finishedAt });
+      await onSuccessfulAttempt({ invocationId, model: selectedModel, request, response, startedAt, finishedAt });
     }
     const log = executionLog({
+      invocationId,
       context,
       model: selectedModel,
       configSource: resolved.source,
@@ -49,6 +52,7 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
         usage: response?.usage,
         cost: response?.cost ?? response?.usage?.cost ?? log.cost,
         model: selectedModel,
+        invocationId,
         logs
       };
     }

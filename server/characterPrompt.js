@@ -181,7 +181,7 @@ function contextForExecution(db, workflow, accountId, nodeKey, taskType, input, 
   });
 }
 
-function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, access, invocationKey = "", createdAt = new Date()) {
+function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, access, invocationId, createdAt = new Date()) {
   const owner = (Array.isArray(db?.characters) ? db.characters : [])
     .find((item) => item.id === access.character.id);
   if (!owner) throw new Error("Character not found");
@@ -192,10 +192,11 @@ function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, acce
     workflowRunId: workflowRunId || "",
     accountId,
     nodeKey,
-    invocationKey
+    invocationId: invocationId || ""
   });
   return {
     id: `character_usage_${crypto.createHash("sha256").update(identity).digest("hex").slice(0, 24)}`,
+    invocationId: invocationId || "",
     characterId: access.character.id,
     promptVersionId: access.promptVersion.id,
     ownerProjectId: owner.projectId,

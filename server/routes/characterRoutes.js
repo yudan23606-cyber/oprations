@@ -141,7 +141,7 @@ function referencePublic(value) {
 
 function usagePublic(value) {
   const item = pick(value, [
-    "id", "characterId", "promptVersionId", "ownerProjectId", "ownerAccountId", "consumerProjectId",
+    "id", "invocationId", "characterId", "promptVersionId", "ownerProjectId", "ownerAccountId", "consumerProjectId",
     "consumerAccountId", "workflowId", "workflowRunId", "nodeKey", "grantId", "createdAt"
   ]);
   const snapshot = value && value.snapshot;

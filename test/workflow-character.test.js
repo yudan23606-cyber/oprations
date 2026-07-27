@@ -394,9 +394,10 @@ test("default real gateway sends only the consumer-safe character projection", a
   assert.match(serializedMessages, /CONSUMER BRAND/);
 });
 
-test("creates idempotent usage before the first successful-attempt persistence", async () => {
+test("creates usage before first persistence and replaying that invocation persistence does not duplicate it", async () => {
   const db = fixtureDb();
   let failPersistence = true;
+  let persistCalls = 0;
   const options = {
     db,
     workflow: characterWorkflow(),
@@ -408,6 +409,7 @@ test("creates idempotent usage before the first successful-attempt persistence",
     input: { topic: { id: "topic-recovery" }, platform: "wechat" },
     invoke: async () => ({ output: "ok", usage: { total_tokens: 1 } }),
     persistDatabase: () => {
+      persistCalls += 1;
       if (failPersistence) {
         failPersistence = false;
         throw new Error("disk unavailable");
@@ -417,8 +419,42 @@ test("creates idempotent usage before the first successful-attempt persistence",
 
   await assert.rejects(executeWorkflowNode(options), /disk unavailable/);
   assert.equal(db.characterUsageLogs.length, 1);
-  await executeWorkflowNode(options);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.match(db.characterUsageLogs[0].invocationId, /^ai_invocation_/);
+  assert.equal(db.characterUsageLogs[0].invocationId, db.aiExecutionLogs[0].invocationId);
+
+  await options.persistDatabase(db);
   assert.equal(db.characterUsageLogs.length, 1);
+  assert.equal(persistCalls, 2);
+});
+
+test("records separate linked usage for two successful provider invocations with identical input", async () => {
+  const db = fixtureDb();
+  const options = {
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "same-input-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "same-topic" }, platform: "wechat" },
+    invoke: async () => ({ output: "ok", usage: { total_tokens: 1 } }),
+    persistDatabase: () => {}
+  };
+
+  await executeWorkflowNode(options);
+  await executeWorkflowNode(options);
+
+  assert.equal(db.characterUsageLogs.length, 2);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  assert.equal(db.aiCostLogs.length, 2);
+  const invocationIds = db.characterUsageLogs.map((item) => item.invocationId);
+  assert.equal(new Set(invocationIds).size, 2);
+  for (const invocationId of invocationIds) {
+    assert.equal(db.aiExecutionLogs.filter((item) => item.invocationId === invocationId).length, 1);
+    assert.equal(db.aiCostLogs.filter((item) => item.invocationId === invocationId).length, 1);
+  }
 });
 
 test("revalidates before each retry and logs the prompt version used by the successful attempt", async () => {
