@@ -13,6 +13,14 @@ function ensureCollection(db, name) {
   return db[name];
 }
 
+function structuredObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? structuredClone(value) : {};
+}
+
+function structuredArray(value) {
+  return Array.isArray(value) ? structuredClone(value) : [];
+}
+
 function isActive(account) {
   return ["active", "enabled", "启用"].includes(account.status);
 }
@@ -67,6 +75,7 @@ function createCharacter(db, input = {}, actor = {}) {
   const projectId = requiredText(input.projectId, "projectId");
   const ownerAccountId = requiredText(input.ownerAccountId, "ownerAccountId");
   ownedAccount(db, projectId, ownerAccountId);
+  const prompt = requiredText(input.prompt, "prompt");
   const now = new Date().toISOString();
   const characterId = id("character");
   const {
@@ -87,16 +96,16 @@ function createCharacter(db, input = {}, actor = {}) {
     type: requiredText(input.type, "type"),
     status: input.status || "active",
     currentPromptVersionId: null,
-    visualIdentity: input.visualIdentity && typeof input.visualIdentity === "object" ? { ...input.visualIdentity } : {},
-    voiceConfig: input.voiceConfig && typeof input.voiceConfig === "object" ? { ...input.voiceConfig } : {},
-    prohibitedExpressions: Array.isArray(input.prohibitedExpressions) ? [...input.prohibitedExpressions] : [],
-    knowledgeRules: Array.isArray(input.knowledgeRules) ? [...input.knowledgeRules] : [],
+    visualIdentity: structuredObject(input.visualIdentity),
+    voiceConfig: structuredObject(input.voiceConfig),
+    prohibitedExpressions: structuredArray(input.prohibitedExpressions),
+    knowledgeRules: structuredArray(input.knowledgeRules),
     createdBy: actor.id,
     createdAt: now,
     updatedAt: now
   };
   characters.push(character);
-  appendPromptVersion(db, character, { ...input, changeSummary: input.changeSummary || "Initial prompt" }, actor);
+  appendPromptVersion(db, character, { ...input, prompt, changeSummary: input.changeSummary || "Initial prompt" }, actor);
   return character;
 }
 
@@ -120,13 +129,13 @@ function updateCharacter(db, projectId, characterId, patch = {}, actor = {}) {
   if (Object.hasOwn(changes, "name")) changes.name = requiredText(changes.name, "name");
   if (Object.hasOwn(changes, "type")) changes.type = requiredText(changes.type, "type");
   if (Object.hasOwn(changes, "visualIdentity")) {
-    changes.visualIdentity = changes.visualIdentity && typeof changes.visualIdentity === "object" ? { ...changes.visualIdentity } : {};
+    changes.visualIdentity = structuredObject(changes.visualIdentity);
   }
   if (Object.hasOwn(changes, "voiceConfig")) {
-    changes.voiceConfig = changes.voiceConfig && typeof changes.voiceConfig === "object" ? { ...changes.voiceConfig } : {};
+    changes.voiceConfig = structuredObject(changes.voiceConfig);
   }
   for (const field of ["prohibitedExpressions", "knowledgeRules"]) {
-    if (Object.hasOwn(changes, field)) changes[field] = Array.isArray(changes[field]) ? [...changes[field]] : [];
+    if (Object.hasOwn(changes, field)) changes[field] = structuredArray(changes[field]);
   }
   Object.assign(character, changes, { updatedAt: new Date().toISOString(), updatedBy: actor.id });
   return character;

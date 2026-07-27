@@ -73,6 +73,15 @@ test("requires an active owner account in the character project", () => {
   assert.equal(db.characterPromptVersions.length, 0);
 });
 
+test("rejects an invalid initial prompt without leaving an orphaned character", () => {
+  const db = database();
+
+  assert.throws(() => create(db, { prompt: "  " }), /prompt/i);
+
+  assert.equal(db.characters.length, 0);
+  assert.equal(db.characterPromptVersions.length, 0);
+});
+
 test("allows one account to own multiple characters and filters owned listings", () => {
   const db = database();
   const first = create(db, { name: "阿杰" });
@@ -122,6 +131,39 @@ test("ordinary patches cannot change character ownership or prompt-version point
   assert.deepEqual(updated.visualIdentity, { hair: "短发" });
   assert.deepEqual(updated.prohibitedExpressions, ["夸张"]);
   assert.deepEqual(updated.knowledgeRules, ["不得承诺"]);
+});
+
+test("deeply clones structured configuration on character creation", () => {
+  const db = database();
+  const visualIdentity = { appearance: { hair: "black" } };
+  const voiceConfig = { style: { energy: "calm" } };
+  const prohibitedExpressions = [{ phrase: "exaggerate" }];
+  const knowledgeRules = [{ topic: { name: "interviews" } }];
+
+  const character = create(db, { visualIdentity, voiceConfig, prohibitedExpressions, knowledgeRules });
+  visualIdentity.appearance.hair = "red";
+  voiceConfig.style.energy = "loud";
+  prohibitedExpressions[0].phrase = "promise";
+  knowledgeRules[0].topic.name = "sales";
+
+  assert.equal(character.visualIdentity.appearance.hair, "black");
+  assert.equal(character.voiceConfig.style.energy, "calm");
+  assert.equal(character.prohibitedExpressions[0].phrase, "exaggerate");
+  assert.equal(character.knowledgeRules[0].topic.name, "interviews");
+});
+
+test("deeply clones structured configuration on character update", () => {
+  const db = database();
+  const character = create(db);
+  const visualIdentity = { appearance: { hair: "black" } };
+  const knowledgeRules = [{ topic: { name: "interviews" } }];
+
+  updateCharacter(db, "p1", character.id, { visualIdentity, knowledgeRules }, { id: "u2" });
+  visualIdentity.appearance.hair = "red";
+  knowledgeRules[0].topic.name = "sales";
+
+  assert.equal(character.visualIdentity.appearance.hair, "black");
+  assert.equal(character.knowledgeRules[0].topic.name, "interviews");
 });
 
 test("creates immutable incrementing prompt versions and rejects stale writes", () => {
