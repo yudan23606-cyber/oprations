@@ -102,7 +102,7 @@ async function runResolvedModel({ db, context, request, invoke, now, persistData
   return result;
 }
 
-async function buildModelResult({ taskType, input, model }) {
+async function buildModelResult({ taskType, input, systemContext, model }) {
   const route = model
     ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
     : routeFor(taskType);
@@ -116,7 +116,7 @@ async function buildModelResult({ taskType, input, model }) {
 
   if (providerStatus.mode === "real-ready") {
     // 真实模式下调用失败不再静默回退 Mock：直接抛错，由调用方（job）标记失败。
-    const real = await callRealModel({ route, taskType, input });
+    const real = await callRealModel({ route, taskType, input, systemContext });
     output = real.output;
     actualTokens = real.usage?.total_tokens ?? null;
     runtime = { ...providerStatus, message: "已调用真实模型" };
@@ -142,7 +142,7 @@ async function buildModelResult({ taskType, input, model }) {
   };
 }
 
-async function callRealModel({ route, taskType, input }) {
+async function callRealModel({ route, taskType, input, systemContext }) {
   const provider = route.provider || "mock";
   const apiKey = keyForProvider(provider);
   const baseUrl = baseUrlForProvider(provider);
@@ -164,7 +164,7 @@ async function callRealModel({ route, taskType, input }) {
         temperature: taskType === "风险审核" ? 0.2 : 0.75,
         max_tokens: MAX_OUTPUT_TOKENS,
         messages: [
-          { role: "system", content: systemPromptForTask(taskType) },
+          { role: "system", content: systemContext || systemPromptForTask(taskType) },
           { role: "user", content: userPromptForTask(taskType, input) }
         ],
         response_format: { type: "json_object" }
@@ -461,4 +461,11 @@ function mockGoalSuggestion(goal, snapshots, opts) {
   return { action: "保持", recommendedGoal: goal, reason: "当前方向数据仍在积累，建议先保持并继续观察。" };
 }
 
-module.exports = { buildModelResult, costLogFromResult, providerRuntimeStatus, routeFor, runModel };
+module.exports = {
+  buildModelResult,
+  costLogFromResult,
+  providerRuntimeStatus,
+  routeFor,
+  runModel,
+  systemPromptForTask
+};

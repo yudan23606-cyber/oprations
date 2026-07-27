@@ -18,6 +18,10 @@ const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes"
 const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
 const { handleCharacterRoutes } = require("./routes/characterRoutes");
 const { executeWorkflowNode, resolveWorkflowAccounts, validateWorkflowExecutionAccounts } = require("./workflowAi");
+const {
+  resolveWorkflowCharacterSelection,
+  validateWorkflowExecutionCharacter
+} = require("./characterPrompt");
 const { sanitizeSensitive } = require("./sanitize");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
@@ -947,10 +951,25 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
 
   if (req.method === "PATCH") {
     const body = await parseBody(req);
-    if (collection === "workflows" && Array.isArray(body.platformAccountIds)) {
-      const resolved = resolveWorkflowAccounts(readDatabase(), projectId, body.platformAccountIds);
-      body.platformAccountIds = resolved.platformAccountIds;
-      body.platformAccounts = resolved.platformAccounts;
+    if (collection === "workflows") {
+      const workflowDb = readDatabase();
+      const existing = workflowDb.workflows.find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
+      const requestedCharacterUpdate = Object.hasOwn(body, "characterId");
+      delete body.characterSnapshot;
+      if (Array.isArray(body.platformAccountIds)) {
+        const resolved = resolveWorkflowAccounts(workflowDb, projectId, body.platformAccountIds);
+        body.platformAccountIds = resolved.platformAccountIds;
+        body.platformAccounts = resolved.platformAccounts;
+      }
+      if (existing) {
+        const prospective = { ...existing, ...body };
+        if (prospective.characterId) {
+          Object.assign(body, resolveWorkflowCharacterSelection(workflowDb, prospective));
+        } else if (requestedCharacterUpdate) {
+          body.characterId = "";
+          body.characterSnapshot = null;
+        }
+      }
     }
     if (collection === "contents" && RESTRICTED_CONTENT_STATUSES.includes(body.status) && !requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
       forbidden(res, cors, user, "content:review", collection, projectId, req.socket.remoteAddress);
@@ -1020,6 +1039,11 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
     Array.isArray(workflow.platformAccountIds) ? workflow.platformAccountIds : undefined,
     Array.isArray(workflow.platformAccounts) ? workflow.platformAccounts : []
   );
+  validateWorkflowExecutionCharacter(
+    db,
+    workflow,
+    workflow.platformAccountIds?.[0] || ""
+  );
 
   const job = jobs.createJob({
     type: workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
@@ -1046,6 +1070,11 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
   validateWorkflowExecutionAccounts(db, workflow);
+  validateWorkflowExecutionCharacter(
+    db,
+    workflow,
+    workflow.platformAccountIds?.[0] || ""
+  );
   const project = db.projects.find((item) => item.id === workflow.projectId);
   const selectedIds = Array.isArray(workflow.topicIds) ? workflow.topicIds : [];
   const topics = selectedIds.length
@@ -1732,6 +1761,11 @@ jobs.registerHandler("retro.run", async (job) => {
   const { workflowId } = job.payload;
   const context = buildRetroInput(workflowId, "");
   validateWorkflowExecutionAccounts(readDatabase(), context.workflow);
+  validateWorkflowExecutionCharacter(
+    readDatabase(),
+    context.workflow,
+    context.workflow.platformAccountIds?.[0] || ""
+  );
   const [report] = await runRetroAnalysis({ ...context, workflowRunId: job.id });
   const result = transaction((nextDb) => {
     report.status = gates.initialRetroStatus(nextDb.settings);
@@ -2124,6 +2158,14 @@ function createCollectionItem(collection, projectId, body, user, database) {
       ...account,
       contentType: account.contentType || account.contentTypes?.[0] || DEFAULT_CONTENT_TYPES[account.platform] || "内容"
     }));
+    const characterSelection = body.characterId
+      ? resolveWorkflowCharacterSelection(database || readDatabase(), {
+          id: "workflow-create",
+          projectId,
+          platformAccountIds: resolvedAccounts.platformAccountIds,
+          characterId: body.characterId
+        })
+      : null;
     return {
       id: id("workflow"),
       projectId,
@@ -2195,6 +2237,7 @@ function createCollectionItem(collection, projectId, body, user, database) {
       targetPlatforms,
       platformAccountIds: resolvedAccounts.platformAccountIds,
       platformAccounts,
+      ...(characterSelection || {}),
       steps: ["基础信息", "平台账号", "选题配置", "选题审核", "素材整理", "素材审核", "成品生成", "成品审核", "发布任务", "数据复盘"].map((name) => ({ name, status: "等待" })),
       status: "待运行",
       ownerId: user.id,
@@ -2256,7 +2299,7 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccountIds", "platformAccounts", "status"],
+    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccountIds", "platformAccounts", "characterId", "characterSnapshot", "status"],
     metrics: ["platform", "date", "metrics"],
     materials: ["package", "status", "reviewNote"],
     "pending-knowledge": ["title", "category", "categoryLevel1", "categoryLevel2", "knowledgeType", "question", "answer", "summary", "keywords", "tags", "riskLevel", "importance", "allowRewrite", "allowExpand", "mustQuoteOriginal", "status", "reviewStatus"],

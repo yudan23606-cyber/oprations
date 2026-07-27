@@ -1,4 +1,10 @@
 const { buildModelResult, runModel } = require("./modelGateway");
+const { readDatabase, writeDatabase } = require("./db");
+const {
+  characterUsageLog,
+  contextForExecution,
+  validateWorkflowExecutionCharacter
+} = require("./characterPrompt");
 
 const INACTIVE_STATUSES = new Set(["inactive", "disabled", "stopped", "停用", "已停用"]);
 
@@ -62,13 +68,46 @@ async function executeWorkflowNode({
   capability,
   input,
   invoke,
-  persistDatabase
+  persistDatabase,
+  loadDatabase
 }) {
   if (!workflow?.id || !workflow?.projectId) throw new Error("Workflow identity is required");
+  const effectivePersistDatabase = typeof persistDatabase === "function"
+    ? persistDatabase
+    : writeDatabase;
+  const effectiveLoadDatabase = typeof loadDatabase === "function"
+    ? loadDatabase
+    : typeof persistDatabase === "function"
+      ? () => db
+      : readDatabase;
+  const refreshCharacterState = () => {
+    const current = effectiveLoadDatabase();
+    if (!current || typeof current !== "object") throw new Error("Current database is required");
+    if (current !== db) {
+      const refreshed = structuredClone(current);
+      for (const collection of ["aiExecutionLogs", "aiCostLogs", "characterUsageLogs"]) {
+        refreshed[collection] ||= [];
+        const knownIds = new Set(refreshed[collection].map((item) => item?.id).filter(Boolean));
+        for (const item of Array.isArray(db[collection]) ? db[collection] : []) {
+          if (!item?.id || knownIds.has(item.id)) continue;
+          refreshed[collection].push(structuredClone(item));
+          knownIds.add(item.id);
+        }
+      }
+      for (const key of Object.keys(db)) delete db[key];
+      Object.assign(db, refreshed);
+    }
+    return db;
+  };
+  const persistExecutionDatabase = async () => {
+    if (workflow.characterId) refreshCharacterState();
+    await effectivePersistDatabase(db);
+  };
   const invokeSelected = invoke || (async (model, request) => {
     const result = await buildModelResult({
       taskType: request.taskType,
       input: request.input,
+      systemContext: request.systemContext,
       model
     });
     return {
@@ -82,11 +121,45 @@ async function executeWorkflowNode({
       route: result.route
     };
   });
+  const initialCharacterAccess = workflow.characterId
+    ? validateWorkflowExecutionCharacter(refreshCharacterState(), workflow, accountId)
+    : null;
+  const executionAccountId = initialCharacterAccess?.consumerAccount.id || accountId || "";
+  let successfulCharacterAccess = null;
+  const invokeAttempt = workflow.characterId
+    ? async (model, request) => {
+        let access;
+        try {
+          access = validateWorkflowExecutionCharacter(
+            refreshCharacterState(),
+            workflow,
+            executionAccountId
+          );
+        } catch (error) {
+          error.stopModelExecution = true;
+          throw error;
+        }
+        const response = await invokeSelected(model, {
+          ...request,
+          systemContext: contextForExecution(
+            db,
+            workflow,
+            executionAccountId,
+            nodeKey,
+            taskType,
+            input,
+            access
+          )
+        });
+        successfulCharacterAccess = access;
+        return response;
+      }
+    : invokeSelected;
   const result = await runModel({
     db,
     context: {
       projectId: workflow.projectId,
-      accountId: accountId || "",
+      accountId: executionAccountId,
       workflowId: workflow.id,
       workflowRunId: workflowRunId || "",
       nodeKey,
@@ -95,9 +168,22 @@ async function executeWorkflowNode({
       nodeConfig: nodeConfigFor(workflow, nodeKey)
     },
     request: { taskType, input },
-    invoke: invokeSelected,
-    persistDatabase
+    invoke: invokeAttempt,
+    persistDatabase: persistExecutionDatabase
   });
+  if (successfulCharacterAccess) {
+    refreshCharacterState();
+    db.characterUsageLogs ||= [];
+    db.characterUsageLogs.push(characterUsageLog(
+      db,
+      workflow,
+      workflowRunId,
+      executionAccountId,
+      nodeKey,
+      successfulCharacterAccess
+    ));
+    await persistExecutionDatabase();
+  }
   return {
     ...result,
     source: result.model?.provider === "mock" ? "mock" : "real",

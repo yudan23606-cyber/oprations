@@ -20,6 +20,7 @@ async function executeModel({ db, context, request, invoke, now = () => new Date
     try {
       response = await invoke(selectedModel, request);
     } catch (error) {
+      if (error?.stopModelExecution === true) throw error;
       lastError = error;
       attemptError = error;
     }
