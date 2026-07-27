@@ -1,0 +1,207 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { config } = require("./config");
+const { id } = require("./id");
+const { assertProjectAuthority } = require("./characters");
+const { resolveCharacterAccess } = require("./characterAccess");
+
+const FILE_TYPES = new Map([
+  ["image/png", { extension: "png", extensions: new Set([".png"]), maxBytes: () => config.characterReferenceImageMaxBytes }],
+  ["image/jpeg", { extension: "jpg", extensions: new Set([".jpg", ".jpeg"]), maxBytes: () => config.characterReferenceImageMaxBytes }],
+  ["image/webp", { extension: "webp", extensions: new Set([".webp"]), maxBytes: () => config.characterReferenceImageMaxBytes }],
+  ["video/mp4", { extension: "mp4", extensions: new Set([".mp4"]), maxBytes: () => config.characterReferenceVideoMaxBytes }],
+  ["video/webm", { extension: "webm", extensions: new Set([".webm"]), maxBytes: () => config.characterReferenceVideoMaxBytes }]
+]);
+
+function invalidUse(message) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+}
+
+function forbidden() {
+  const error = new Error("Owner project authority is required");
+  error.statusCode = 403;
+  return error;
+}
+
+function notFound() {
+  const error = new Error("Character reference not found");
+  error.statusCode = 404;
+  return error;
+}
+
+function requiredText(value, field) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  if (!normalized) throw invalidUse(`${field} is required`);
+  return normalized;
+}
+
+function safePathPart(value, field) {
+  const part = requiredText(value, field);
+  if (part === "." || part === ".." || /[\\\\/:]/.test(part) || path.basename(part) !== part || path.win32.basename(part) !== part) {
+    throw invalidUse(`${field} is invalid`);
+  }
+  return part;
+}
+
+function characterReferenceRoot(projectId, characterId) {
+  return path.join(
+    config.dataDir,
+    "assets",
+    "projects",
+    safePathPart(projectId, "projectId"),
+    "characters",
+    safePathPart(characterId, "characterId")
+  );
+}
+
+function ensureCollection(db) {
+  if (!db || typeof db !== "object") throw invalidUse("database is required");
+  db.characterReferences ||= [];
+  if (!Array.isArray(db.characterReferences)) throw invalidUse("characterReferences must be an array");
+  return db.characterReferences;
+}
+
+function decodeBase64(value) {
+  if (typeof value !== "string" || !value || value.length % 4 !== 0
+    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    throw invalidUse("contentBase64 must be valid base64");
+  }
+  const buffer = Buffer.from(value, "base64");
+  if (!buffer.length || buffer.toString("base64") !== value) throw invalidUse("contentBase64 must be valid base64");
+  return buffer;
+}
+
+function validateInput(input = {}) {
+  const mimeType = requiredText(input.mimeType, "mimeType").toLowerCase();
+  const fileType = FILE_TYPES.get(mimeType);
+  if (!fileType) throw invalidUse("mimeType is not allowed");
+  const filename = requiredText(input.filename, "filename");
+  if (filename !== path.basename(filename) || filename !== path.win32.basename(filename)
+    || /[\\\\/:]/.test(filename)) throw invalidUse("filename is invalid");
+  if (!fileType.extensions.has(path.extname(filename).toLowerCase())) {
+    throw invalidUse("filename extension does not match mimeType");
+  }
+  const buffer = decodeBase64(input.contentBase64);
+  if (buffer.length > fileType.maxBytes()) throw invalidUse("reference file exceeds allowed size");
+  return { filename, mimeType, referenceType: requiredText(input.referenceType, "referenceType"), buffer, fileType };
+}
+
+function storagePath(root, referenceId, extension) {
+  const candidate = path.resolve(root, `${referenceId}.${extension}`);
+  const relative = path.relative(path.resolve(root), candidate);
+  if (!relative || relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative)) {
+    throw invalidUse("reference path is invalid");
+  }
+  return candidate;
+}
+
+function safeReference(reference) {
+  const { relativePath, ...safe } = reference;
+  return structuredClone(safe);
+}
+
+function ownerCharacter(db, characterId) {
+  const character = Array.isArray(db && db.characters)
+    ? db.characters.find((item) => item.id === characterId)
+    : null;
+  if (!character) throw notFound();
+  return character;
+}
+
+function ownerMutationAccess(db, context, actor) {
+  const access = resolveCharacterAccess(db, context);
+  if (access.source !== "owned") throw forbidden();
+  const projectId = context.consumerProjectId || context.projectId;
+  assertProjectAuthority(db, projectId, actor);
+  return access;
+}
+
+function saveCharacterReference(db, context = {}, input = {}, actor = {}) {
+  const access = ownerMutationAccess(db, context, actor);
+  const { filename, mimeType, referenceType, buffer, fileType } = validateInput(input);
+  const references = ensureCollection(db);
+  const hash = crypto.createHash("sha256").update(buffer).digest("hex");
+  const existing = references.find((reference) => reference.characterId === access.character.id && reference.sha256 === hash);
+  if (existing) return safeReference(existing);
+  const activeCount = references.filter((reference) => reference.characterId === access.character.id && reference.status === "active").length;
+  if (activeCount >= config.characterReferenceMaxActive) throw invalidUse("maximum active character references reached");
+  const referenceId = id("character_reference");
+  const root = characterReferenceRoot(ownerCharacter(db, access.character.id).projectId, access.character.id);
+  const targetPath = storagePath(root, referenceId, fileType.extension);
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(targetPath, buffer, { flag: "wx" });
+  const relativePath = path.relative(config.dataDir, targetPath).split(path.sep).join("/");
+  const now = new Date().toISOString();
+  const reference = {
+    id: referenceId,
+    characterId: access.character.id,
+    filename,
+    mimeType,
+    referenceType,
+    sizeBytes: buffer.length,
+    sha256: hash,
+    relativePath,
+    status: "active",
+    createdBy: actor.id,
+    createdAt: now,
+    updatedAt: now
+  };
+  references.push(reference);
+  return safeReference(reference);
+}
+
+function listCharacterReferences(db, context = {}) {
+  const access = resolveCharacterAccess(db, context);
+  const references = ensureCollection(db).filter((reference) => reference.characterId === access.character.id);
+  return references
+    .filter((reference) => access.source === "owned" || reference.status === "active")
+    .map(safeReference);
+}
+
+function deactivateCharacterReference(db, context = {}, referenceId, actor = {}) {
+  const access = ownerMutationAccess(db, context, actor);
+  const reference = ensureCollection(db).find((item) => item.id === requiredText(referenceId, "referenceId")
+    && item.characterId === access.character.id);
+  if (!reference) throw notFound();
+  const now = new Date().toISOString();
+  reference.status = "inactive";
+  reference.deactivatedAt = now;
+  reference.deactivatedBy = actor.id;
+  reference.updatedAt = now;
+  return safeReference(reference);
+}
+
+function resolvedReferencePath(db, characterId, reference) {
+  if (typeof reference.relativePath !== "string" || !reference.relativePath
+    || reference.relativePath.includes("\\\\") || path.isAbsolute(reference.relativePath)
+    || path.win32.isAbsolute(reference.relativePath)) throw invalidUse("reference path is invalid");
+  const character = ownerCharacter(db, characterId);
+  const root = path.resolve(characterReferenceRoot(character.projectId, character.id));
+  const target = path.resolve(config.dataDir, ...reference.relativePath.split("/"));
+  const relative = path.relative(root, target);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw invalidUse("reference path is invalid");
+  }
+  return target;
+}
+
+function readCharacterReference(db, context = {}, referenceId) {
+  const access = resolveCharacterAccess(db, context);
+  const reference = ensureCollection(db).find((item) => item.id === requiredText(referenceId, "referenceId")
+    && item.characterId === access.character.id);
+  if (!reference || (access.source === "granted" && reference.status !== "active")) throw notFound();
+  const targetPath = resolvedReferencePath(db, access.character.id, reference);
+  if (!fs.existsSync(targetPath)) throw notFound();
+  return { reference: safeReference(reference), buffer: fs.readFileSync(targetPath) };
+}
+
+module.exports = {
+  saveCharacterReference,
+  listCharacterReferences,
+  deactivateCharacterReference,
+  readCharacterReference,
+  characterReferenceRoot
+};

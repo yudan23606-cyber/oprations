@@ -1,0 +1,188 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "operation-character-references-"));
+process.env.DATA_DIR = dataDir;
+process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES = "10";
+process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES = "20";
+delete require.cache[require.resolve("../server/config")];
+
+const { createCharacter } = require("../server/characters");
+const {
+  saveCharacterReference,
+  listCharacterReferences,
+  deactivateCharacterReference,
+  readCharacterReference,
+  characterReferenceRoot
+} = require("../server/characterReferences");
+const { createCharacterGrant } = require("../server/characterAccess");
+
+const owner = { id: "owner-user" };
+const consumer = { id: "consumer-user" };
+
+function database() {
+  return {
+    projects: [{ id: "owner-project", ownerId: owner.id }, { id: "consumer-project", ownerId: consumer.id }],
+    projectMembers: [
+      { projectId: "owner-project", userId: owner.id, role: "operator", permissions: [] },
+      { projectId: "consumer-project", userId: consumer.id, role: "operator", permissions: [] }
+    ],
+    platformAccounts: [
+      { id: "owner-account", projectId: "owner-project", status: "active" },
+      { id: "consumer-account", projectId: "consumer-project", status: "active" }
+    ],
+    characters: [],
+    characterPromptVersions: [],
+    characterReferences: [],
+    characterGrants: []
+  };
+}
+
+function create(db) {
+  return createCharacter(db, {
+    projectId: "owner-project",
+    ownerAccountId: "owner-account",
+    name: "Character A",
+    type: "creator",
+    prompt: "Stay helpful."
+  }, owner);
+}
+
+function context(character) {
+  return {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  };
+}
+
+function consumerContext(character) {
+  return {
+    characterId: character.id,
+    consumerProjectId: "consumer-project",
+    consumerAccountId: "consumer-account"
+  };
+}
+
+function payload(filename, mimeType, bytes = Buffer.from("asset")) {
+  return {
+    filename,
+    mimeType,
+    referenceType: "identity",
+    contentBase64: bytes.toString("base64")
+  };
+}
+
+test.after(() => {
+  fs.rmSync(dataDir, { recursive: true, force: true });
+  delete process.env.DATA_DIR;
+  delete process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES;
+  delete process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES;
+});
+
+test("stores allowed assets under the exact character root without persisting bytes or absolute paths", () => {
+  const db = database();
+  const character = create(db);
+  const reference = saveCharacterReference(db, context(character), payload("portrait.png", "image/png"), owner);
+  const stored = db.characterReferences[0];
+  const root = characterReferenceRoot("owner-project", character.id);
+
+  assert.equal(reference.mimeType, "image/png");
+  assert.equal(reference.relativePath, undefined);
+  assert.equal(reference.contentBase64, undefined);
+  assert.equal(reference.buffer, undefined);
+  assert.match(stored.relativePath, new RegExp(`^assets/projects/owner-project/characters/${character.id}/[^/]+\\.png$`));
+  assert.equal(path.isAbsolute(stored.relativePath), false);
+  assert.equal(stored.contentBase64, undefined);
+  assert.equal(stored.buffer, undefined);
+  assert.ok(fs.existsSync(path.join(root, path.basename(stored.relativePath))));
+});
+
+test("rejects invalid MIME-extension pairs, traversal names, malformed base64, and configured size limits", () => {
+  const db = database();
+  const character = create(db);
+  const run = (input) => saveCharacterReference(db, context(character), input, owner);
+
+  assert.throws(() => run(payload("portrait.jpg", "image/png")), /extension/i);
+  assert.throws(() => run(payload("..\\\\portrait.png", "image/png")), /filename/i);
+  assert.throws(() => run(payload("../portrait.png", "image/png")), /filename/i);
+  assert.throws(() => run({ ...payload("portrait.png", "image/png"), contentBase64: "not-base64!" }), /base64/i);
+  assert.throws(() => run(payload("portrait.png", "image/png", Buffer.alloc(11))), /size/i);
+  assert.throws(() => run(payload("clip.mp4", "video/mp4", Buffer.alloc(21))), /size/i);
+  assert.equal(db.characterReferences.length, 0);
+});
+
+test("accepts the supported image and video MIME types with their validated extensions", () => {
+  const db = database();
+  const character = create(db);
+  const supported = [
+    ["photo.png", "image/png", "png"],
+    ["photo.jpeg", "image/jpeg", "jpg"],
+    ["photo.webp", "image/webp", "webp"],
+    ["clip.mp4", "video/mp4", "mp4"],
+    ["clip.webm", "video/webm", "webm"]
+  ];
+
+  for (const [filename, mimeType, extension] of supported) {
+    const reference = saveCharacterReference(db, context(character), payload(filename, mimeType, Buffer.from(mimeType)), owner);
+    assert.equal(reference.mimeType, mimeType);
+    assert.match(db.characterReferences.at(-1).relativePath, new RegExp(`\\.${extension}$`));
+  }
+});
+
+test("reuses same-character content safely, limits active references, and keeps deactivation non-destructive", () => {
+  const db = database();
+  const character = create(db);
+  const first = saveCharacterReference(db, context(character), payload("first.png", "image/png", Buffer.from("first")), owner);
+  const duplicate = saveCharacterReference(db, context(character), payload("again.png", "image/png", Buffer.from("first")), owner);
+
+  assert.equal(duplicate.id, first.id);
+  assert.equal(db.characterReferences.length, 1);
+  assert.equal(fs.readdirSync(characterReferenceRoot("owner-project", character.id)).length, 1);
+
+  for (let index = 1; index < 20; index += 1) {
+    saveCharacterReference(db, context(character), payload(`asset-${index}.png`, "image/png", Buffer.from(String(index))), owner);
+  }
+  assert.equal(db.characterReferences.filter((reference) => reference.status === "active").length, 20);
+  assert.throws(() => saveCharacterReference(db, context(character), payload("too-many.png", "image/png", Buffer.from("too-many")), owner), /maximum/i);
+
+  const deactivated = deactivateCharacterReference(db, context(character), first.id, owner);
+  assert.equal(deactivated.status, "inactive");
+  assert.equal(db.characterReferences.length, 20);
+  assert.ok(fs.existsSync(path.join(characterReferenceRoot("owner-project", character.id), `${first.id}.png`)));
+});
+
+test("allows granted consumers to list and read active references but not mutate them", () => {
+  const db = database();
+  const character = create(db);
+  const first = saveCharacterReference(db, context(character), payload("portrait.png", "image/png", Buffer.from("portrait")), owner);
+  createCharacterGrant(db, "owner-project", character.id, { targetProjectId: "consumer-project" }, owner);
+
+  const listed = listCharacterReferences(db, consumerContext(character));
+  assert.deepEqual(listed.map((reference) => reference.id), [first.id]);
+  assert.equal(listed[0].relativePath, undefined);
+  const read = readCharacterReference(db, consumerContext(character), first.id);
+  assert.deepEqual(read.buffer, Buffer.from("portrait"));
+  assert.equal(read.reference.relativePath, undefined);
+  assert.equal(read.reference.contentBase64, undefined);
+
+  assert.throws(() => saveCharacterReference(db, consumerContext(character), payload("denied.png", "image/png"), consumer), (error) => error.statusCode === 403);
+  assert.throws(() => deactivateCharacterReference(db, consumerContext(character), first.id, consumer), (error) => error.statusCode === 403);
+
+  deactivateCharacterReference(db, context(character), first.id, owner);
+  assert.deepEqual(listCharacterReferences(db, consumerContext(character)), []);
+  assert.throws(() => readCharacterReference(db, consumerContext(character), first.id), (error) => error.statusCode === 404);
+  assert.deepEqual(listCharacterReferences(db, context(character)).map((reference) => reference.id), [first.id]);
+});
+
+test("rejects a persisted relative path that resolves outside the exact character root", () => {
+  const db = database();
+  const character = create(db);
+  const reference = saveCharacterReference(db, context(character), payload("portrait.png", "image/png"), owner);
+  db.characterReferences[0].relativePath = "assets/projects/owner-project/characters/../outside.png";
+
+  assert.throws(() => readCharacterReference(db, context(character), reference.id), (error) => error.statusCode === 400 && /path/i.test(error.message));
+});
