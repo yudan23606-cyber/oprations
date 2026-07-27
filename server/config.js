@@ -4,17 +4,26 @@ const { loadEnvFile } = require("./env");
 const rootDir = path.resolve(__dirname, "..");
 loadEnvFile(rootDir);
 
-function positiveInteger(value, fallback) {
+function boundedPositiveInteger(value, fallback, maximum) {
   const parsed = Number(value);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback;
+  return Math.min(parsed, maximum);
 }
 
 const config = {
   port: Number(process.env.PORT || 8787),
   dataDir: process.env.DATA_DIR || path.join(rootDir, "server", "data"),
-  characterReferenceMaxActive: positiveInteger(process.env.CHARACTER_REFERENCE_MAX_ACTIVE, 20),
-  characterReferenceImageMaxBytes: positiveInteger(process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES, 10 * 1024 * 1024),
-  characterReferenceVideoMaxBytes: positiveInteger(process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES, 100 * 1024 * 1024),
+  characterReferenceMaxActive: boundedPositiveInteger(process.env.CHARACTER_REFERENCE_MAX_ACTIVE, 20, 20),
+  characterReferenceImageMaxBytes: boundedPositiveInteger(
+    process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES,
+    10 * 1024 * 1024,
+    10 * 1024 * 1024
+  ),
+  characterReferenceVideoMaxBytes: boundedPositiveInteger(
+    process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES,
+    100 * 1024 * 1024,
+    100 * 1024 * 1024
+  ),
   aiProvider: process.env.AI_PROVIDER || "mock",
   aiApiKey: process.env.AI_API_KEY || "",
   openaiApiKey: process.env.OPENAI_API_KEY || process.env.AI_API_KEY || "",

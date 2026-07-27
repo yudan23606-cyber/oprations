@@ -65,9 +65,24 @@ function ensureCollection(db) {
 }
 
 function decodeBase64(value) {
-  if (typeof value !== "string" || !value || value.length % 4 !== 0
-    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== "string" || !value || value.length % 4 !== 0) {
     throw invalidUse("contentBase64 must be valid base64");
+  }
+  const paddingStart = value.indexOf("=");
+  const paddingLength = paddingStart === -1 ? 0 : value.length - paddingStart;
+  if (paddingLength > 2 || (paddingLength && value.slice(paddingStart) !== "=".repeat(paddingLength))) {
+    throw invalidUse("contentBase64 must be valid base64");
+  }
+  const contentLength = value.length - paddingLength;
+  if (!contentLength || (paddingLength === 1 && contentLength % 4 !== 3)
+    || (paddingLength === 2 && contentLength % 4 !== 2) || (paddingLength === 0 && contentLength % 4 !== 0)) {
+    throw invalidUse("contentBase64 must be valid base64");
+  }
+  for (let index = 0; index < contentLength; index += 1) {
+    const code = value.charCodeAt(index);
+    const isAlphabet = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 43 || code === 47;
+    if (!isAlphabet) throw invalidUse("contentBase64 must be valid base64");
   }
   const buffer = Buffer.from(value, "base64");
   if (!buffer.length || buffer.toString("base64") !== value) throw invalidUse("contentBase64 must be valid base64");
@@ -176,7 +191,7 @@ function deactivateCharacterReference(db, context = {}, referenceId, actor = {})
 
 function resolvedReferencePath(db, characterId, reference) {
   if (typeof reference.relativePath !== "string" || !reference.relativePath
-    || reference.relativePath.includes("\\\\") || path.isAbsolute(reference.relativePath)
+    || reference.relativePath.includes("\\") || path.isAbsolute(reference.relativePath)
     || path.win32.isAbsolute(reference.relativePath)) throw invalidUse("reference path is invalid");
   const character = ownerCharacter(db, characterId);
   const root = path.resolve(characterReferenceRoot(character.projectId, character.id));

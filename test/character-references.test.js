@@ -6,10 +6,12 @@ const path = require("node:path");
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "operation-character-references-"));
 process.env.DATA_DIR = dataDir;
-process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES = "10";
-process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES = "20";
+process.env.CHARACTER_REFERENCE_MAX_ACTIVE = "21";
+process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES = String((10 * 1024 * 1024) + 1);
+process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES = String((100 * 1024 * 1024) + 1);
 delete require.cache[require.resolve("../server/config")];
 
+const { config } = require("../server/config");
 const { createCharacter } = require("../server/characters");
 const {
   saveCharacterReference,
@@ -76,11 +78,32 @@ function payload(filename, mimeType, bytes = Buffer.from("asset")) {
   };
 }
 
+function withReferenceLimits(limits, run) {
+  const original = {
+    characterReferenceMaxActive: config.characterReferenceMaxActive,
+    characterReferenceImageMaxBytes: config.characterReferenceImageMaxBytes,
+    characterReferenceVideoMaxBytes: config.characterReferenceVideoMaxBytes
+  };
+  Object.assign(config, limits);
+  try {
+    return run();
+  } finally {
+    Object.assign(config, original);
+  }
+}
+
 test.after(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
   delete process.env.DATA_DIR;
+  delete process.env.CHARACTER_REFERENCE_MAX_ACTIVE;
   delete process.env.CHARACTER_REFERENCE_IMAGE_MAX_BYTES;
   delete process.env.CHARACTER_REFERENCE_VIDEO_MAX_BYTES;
+});
+
+test("clamps over-ceiling reference environment limits to the hard 20, 10 MB, and 100 MB maxima", () => {
+  assert.equal(config.characterReferenceMaxActive, 20);
+  assert.equal(config.characterReferenceImageMaxBytes, 10 * 1024 * 1024);
+  assert.equal(config.characterReferenceVideoMaxBytes, 100 * 1024 * 1024);
 });
 
 test("stores allowed assets under the exact character root without persisting bytes or absolute paths", () => {
@@ -106,13 +129,53 @@ test("rejects invalid MIME-extension pairs, traversal names, malformed base64, a
   const character = create(db);
   const run = (input) => saveCharacterReference(db, context(character), input, owner);
 
-  assert.throws(() => run(payload("portrait.jpg", "image/png")), /extension/i);
-  assert.throws(() => run(payload("..\\\\portrait.png", "image/png")), /filename/i);
-  assert.throws(() => run(payload("../portrait.png", "image/png")), /filename/i);
-  assert.throws(() => run({ ...payload("portrait.png", "image/png"), contentBase64: "not-base64!" }), /base64/i);
-  assert.throws(() => run(payload("portrait.png", "image/png", Buffer.alloc(11))), /size/i);
-  assert.throws(() => run(payload("clip.mp4", "video/mp4", Buffer.alloc(21))), /size/i);
+  withReferenceLimits({
+    characterReferenceImageMaxBytes: 10,
+    characterReferenceVideoMaxBytes: 20
+  }, () => {
+    assert.throws(() => run(payload("portrait.jpg", "image/png")), /extension/i);
+    assert.throws(() => run(payload("..\\\\portrait.png", "image/png")), /filename/i);
+    assert.throws(() => run(payload("../portrait.png", "image/png")), /filename/i);
+    assert.throws(() => run({ ...payload("portrait.png", "image/png"), contentBase64: "not-base64!" }), /base64/i);
+    assert.throws(() => run(payload("portrait.png", "image/png", Buffer.alloc(11))), /size/i);
+    assert.throws(() => run(payload("clip.mp4", "video/mp4", Buffer.alloc(21))), /size/i);
+  });
   assert.equal(db.characterReferences.length, 0);
+});
+
+test("accepts exact 10 MB image and real configured-video byte boundaries without oversized video fixtures", () => {
+  const imageDb = database();
+  const imageCharacter = create(imageDb);
+  const exactImage = Buffer.alloc(10 * 1024 * 1024, 1);
+  const image = saveCharacterReference(
+    imageDb,
+    context(imageCharacter),
+    payload("boundary.png", "image/png", exactImage),
+    owner
+  );
+  assert.equal(image.sizeBytes, exactImage.length);
+
+  withReferenceLimits({ characterReferenceVideoMaxBytes: 1 }, () => {
+    const videoDb = database();
+    const videoCharacter = create(videoDb);
+    const exactVideo = saveCharacterReference(
+      videoDb,
+      context(videoCharacter),
+      payload("boundary.mp4", "video/mp4", Buffer.from([1])),
+      owner
+    );
+    assert.equal(exactVideo.sizeBytes, 1);
+    assert.throws(
+      () => saveCharacterReference(
+        videoDb,
+        context(videoCharacter),
+        payload("over.mp4", "video/mp4", Buffer.from([1, 2])),
+        owner
+      ),
+      /size/i
+    );
+  });
+  assert.equal(config.characterReferenceVideoMaxBytes, 100 * 1024 * 1024);
 });
 
 test("accepts the supported image and video MIME types with their validated extensions", () => {
@@ -183,6 +246,15 @@ test("rejects a persisted relative path that resolves outside the exact characte
   const character = create(db);
   const reference = saveCharacterReference(db, context(character), payload("portrait.png", "image/png"), owner);
   db.characterReferences[0].relativePath = "assets/projects/owner-project/characters/../outside.png";
+
+  assert.throws(() => readCharacterReference(db, context(character), reference.id), (error) => error.statusCode === 400 && /path/i.test(error.message));
+});
+
+test("rejects a persisted relative path with a single Windows backslash", () => {
+  const db = database();
+  const character = create(db);
+  const reference = saveCharacterReference(db, context(character), payload("portrait.png", "image/png"), owner);
+  db.characterReferences[0].relativePath = "assets\\projects\\owner-project\\characters\\" + character.id + "\\" + reference.id + ".png";
 
   assert.throws(() => readCharacterReference(db, context(character), reference.id), (error) => error.statusCode === 400 && /path/i.test(error.message));
 });
