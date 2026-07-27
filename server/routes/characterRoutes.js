@@ -4,7 +4,7 @@ const { readDatabase, transaction } = require("../db");
 const { parseBody, sendJson } = require("../http");
 const { canAccessProject, canAdministerProject } = require("../permissions");
 const { auditLog } = require("../audit");
-const { sanitizeSensitive } = require("../sanitize");
+const { isSensitiveKey, sanitizeSensitive } = require("../sanitize");
 const {
   listOwnedCharacters,
   getOwnedCharacter,
@@ -29,23 +29,139 @@ const {
 
 const CONTENT_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm"]);
 const REFERENCE_BODY_BYTES = Math.ceil(config.characterReferenceVideoMaxBytes * 4 / 3) + 1024 * 1024;
+const VISUAL_IDENTITY_FIELDS = [
+  "gender", "age", "appearance", "face", "hair", "clothing", "height", "bodyType",
+  "personalityStyle", "visualStyle", "defaultSceneStyle"
+];
+const VOICE_CONFIG_FIELDS = ["provider", "voiceId", "style", "speed", "pitch", "emotion"];
+
+function isBinary(value) {
+  return Buffer.isBuffer(value)
+    || value instanceof ArrayBuffer
+    || ArrayBuffer.isView(value);
+}
+
+function looksLikePath(value) {
+  if (typeof value !== "string") return false;
+  if (path.win32.isAbsolute(value) || path.posix.isAbsolute(value) || value.includes("\\")) return true;
+  return !/\s/.test(value)
+    && value.includes("/")
+    && (/(^|\/)\.\.?($|\/)/.test(value) || /\.[a-z0-9]{1,12}(?:$|[?#])/i.test(value));
+}
 
 function apiSafe(value) {
-  const sanitized = sanitizeSensitive(value);
-  if (typeof sanitized === "string"
-    && (path.win32.isAbsolute(sanitized) || path.posix.isAbsolute(sanitized))) return undefined;
-  if (Array.isArray(sanitized)) return sanitized.map(apiSafe).filter((item) => item !== undefined);
-  if (!sanitized || typeof sanitized !== "object") return sanitized;
+  if (isBinary(value)) return undefined;
+  if (value instanceof Date) return value.toISOString();
+  if (looksLikePath(value)) return undefined;
+  if (Array.isArray(value)) return value.map(apiSafe).filter((item) => item !== undefined);
+  if (!value || typeof value !== "object") return value;
   const entries = [];
-  for (const [key, nested] of Object.entries(sanitized)) {
-      const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
-    if (normalized.includes("credential")
+  for (const [key, nested] of Object.entries(value)) {
+    const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
+    if (isSensitiveKey(key)
+      || normalized.includes("credential")
       || normalized.endsWith("path")
       || ["contentbase64", "buffer", "bytes"].includes(normalized)) continue;
     const safe = apiSafe(nested);
     if (safe !== undefined) entries.push([key, safe]);
   }
   return Object.fromEntries(entries);
+}
+
+function pick(source, fields) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+  return Object.fromEntries(fields
+    .filter((field) => Object.hasOwn(source, field))
+    .map((field) => [field, source[field]]));
+}
+
+function structuredProjection(value, fields) {
+  return apiSafe(pick(value, fields)) || {};
+}
+
+function characterInput(value, includeCreateFields) {
+  const fields = [
+    "name", "type", "summary", "status", "visualIdentity", "voiceConfig",
+    "prohibitedExpressions", "knowledgeRules"
+  ];
+  if (includeCreateFields) fields.push("ownerAccountId", "prompt", "changeSummary");
+  const input = apiSafe(pick(value, fields)) || {};
+  if (Object.hasOwn(input, "visualIdentity")) {
+    input.visualIdentity = structuredProjection(input.visualIdentity, VISUAL_IDENTITY_FIELDS);
+  }
+  if (Object.hasOwn(input, "voiceConfig")) {
+    input.voiceConfig = structuredProjection(input.voiceConfig, VOICE_CONFIG_FIELDS);
+  }
+  return input;
+}
+
+function promptInput(value) {
+  return apiSafe(pick(value, ["prompt", "changeSummary", "expectedCurrentVersionId"])) || {};
+}
+
+function rollbackInput(value) {
+  return apiSafe(pick(value, ["sourceVersionId", "expectedCurrentVersionId"])) || {};
+}
+
+function grantInput(value) {
+  return apiSafe(pick(value, ["targetProjectId", "allowedAccountIds", "status", "startsAt", "expiresAt"])) || {};
+}
+
+function referenceInput(value) {
+  const sanitized = sanitizeSensitive(value);
+  return pick(sanitized, ["filename", "mimeType", "referenceType", "contentBase64"]);
+}
+
+function promptVersionPublic(value) {
+  return apiSafe(pick(value, [
+    "id", "characterId", "version", "prompt", "changeSummary", "sourceVersionId", "createdBy", "createdAt"
+  ]));
+}
+
+function accountPublic(value) {
+  return apiSafe(pick(value, ["id", "platform", "accountName", "status"]));
+}
+
+function characterPublic(value) {
+  const item = pick(value, [
+    "id", "projectId", "ownerAccountId", "name", "type", "summary", "status", "currentPromptVersionId",
+    "visualIdentity", "voiceConfig", "prohibitedExpressions", "knowledgeRules", "createdBy", "createdAt",
+    "updatedAt", "updatedBy"
+  ]);
+  item.visualIdentity = structuredProjection(value && value.visualIdentity, VISUAL_IDENTITY_FIELDS);
+  item.voiceConfig = structuredProjection(value && value.voiceConfig, VOICE_CONFIG_FIELDS);
+  item.prohibitedExpressions = apiSafe(Array.isArray(value && value.prohibitedExpressions)
+    ? value.prohibitedExpressions : []);
+  item.knowledgeRules = apiSafe(Array.isArray(value && value.knowledgeRules) ? value.knowledgeRules : []);
+  return apiSafe(item);
+}
+
+function grantPublic(value) {
+  return apiSafe(pick(value, [
+    "id", "characterId", "ownerProjectId", "targetProjectId", "allowedAccountIds", "status", "startsAt",
+    "expiresAt", "revokedAt", "revokedBy", "createdBy", "createdAt", "updatedAt", "updatedBy"
+  ]));
+}
+
+function referencePublic(value) {
+  return apiSafe(pick(value, [
+    "id", "characterId", "filename", "mimeType", "referenceType", "sizeBytes", "sha256", "status",
+    "createdBy", "createdAt", "updatedAt", "deactivatedAt", "deactivatedBy"
+  ]));
+}
+
+function usagePublic(value) {
+  const item = pick(value, [
+    "id", "characterId", "promptVersionId", "ownerProjectId", "ownerAccountId", "consumerProjectId",
+    "consumerAccountId", "workflowId", "workflowRunId", "nodeKey", "grantId", "createdAt"
+  ]);
+  const snapshot = value && value.snapshot;
+  item.snapshot = apiSafe({
+    ...pick(snapshot, ["characterName", "prompt", "prohibitedExpressions"]),
+    visualIdentity: structuredProjection(snapshot && snapshot.visualIdentity, VISUAL_IDENTITY_FIELDS),
+    voiceConfig: structuredProjection(snapshot && snapshot.voiceConfig, VOICE_CONFIG_FIELDS)
+  });
+  return apiSafe(item);
 }
 
 function requiredText(value, field) {
@@ -58,11 +174,31 @@ function requiredText(value, field) {
   return normalized;
 }
 
-function normalizeServiceError(error) {
-  if (!error.statusCode) {
-    error.statusCode = /not found/i.test(error.message) ? 404 : 400;
+function stableError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function safeRouteError(error) {
+  if (Number.isInteger(error && error.statusCode)) {
+    if (error.statusCode >= 500 || looksLikePath(error.message)) {
+      return stableError(500, "Internal Server Error");
+    }
+    return error;
   }
-  throw error;
+  const message = error && error.message;
+  if (message === "Character not found") return stableError(404, message);
+  if (message === "Prompt version not found") return stableError(404, message);
+  if (message === "Owner account is not active in this project") return stableError(400, message);
+  if (/^(projectId|characterId|ownerAccountId|name|type|prompt|expectedCurrentVersionId|sourceVersionId) is required$/.test(message)) {
+    return stableError(400, message);
+  }
+  return stableError(500, "Internal Server Error");
+}
+
+function normalizeServiceError(error) {
+  throw safeRouteError(error);
 }
 
 function runMutation(mutator) {
@@ -120,32 +256,33 @@ function currentPromptVersion(db, character) {
 function ownedDetail(db, projectId, characterId) {
   try {
     const character = getOwnedCharacter(db, projectId, characterId);
-    return apiSafe({
-      ...character,
+    return {
+      ...characterPublic(character),
       accessSource: "owned",
-      currentPromptVersion: currentPromptVersion(db, character)
-    });
+      currentPromptVersion: promptVersionPublic(currentPromptVersion(db, character))
+    };
   } catch (error) {
-    if (/not found/i.test(error.message)) return null;
+    if (error.message === "Character not found") return null;
     normalizeServiceError(error);
   }
 }
 
 function accessDetail(access) {
-  return apiSafe({
-    ...access.character,
+  return {
+    ...characterPublic(access.character),
     currentPromptVersionId: access.promptVersion.id,
-    currentPromptVersion: access.promptVersion,
+    currentPromptVersion: promptVersionPublic(access.promptVersion),
     accessSource: access.source,
-    ownerAccount: access.ownerAccount
-  });
+    ownerAccount: accountPublic(access.ownerAccount)
+  };
 }
 
 function accessContext(db, projectId, characterId, accountId) {
   const owned = db.characters.find((item) => item.id === characterId && item.projectId === projectId);
+  if (!owned && !accountId) throw stableError(404, "Character not found");
   return {
     consumerProjectId: projectId,
-    consumerAccountId: accountId || owned?.ownerAccountId || requiredText(accountId, "accountId"),
+    consumerAccountId: accountId || owned.ownerAccountId,
     characterId
   };
 }
@@ -186,7 +323,7 @@ function routeMatches(pathname) {
   };
 }
 
-async function handleCharacterRoutes(req, res, cors, user, url) {
+async function handleCharacterRoutesUnsafe(req, res, cors, user, url) {
   const matches = routeMatches(url.pathname);
   const match = Object.values(matches).find(Boolean);
   if (!match) return false;
@@ -199,21 +336,25 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
   }
 
   if (matches.characters && req.method === "GET") {
-    const items = listOwnedCharacters(db, projectId, url.searchParams.get("accountId") || undefined).map(apiSafe);
+    const accountId = url.searchParams.has("accountId")
+      ? requiredText(url.searchParams.get("accountId"), "accountId")
+      : undefined;
+    const items = listOwnedCharacters(db, projectId, accountId)
+      .map(characterPublic);
     sendJson(res, 200, { items }, cors);
     return true;
   }
 
   if (matches.characters && req.method === "POST") {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "create:character")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = characterInput(await parseJsonBody(req), true);
     const item = runMutation((nextDb) => createCharacter(nextDb, { ...body, projectId }, user));
     auditMutation(req, user, "character.create", "character", item.id, projectId, {
       characterId: item.id,
       ownerAccountId: item.ownerAccountId,
       status: item.status
     });
-    sendJson(res, 201, { item: apiSafe(item) }, cors);
+    sendJson(res, 201, { item: characterPublic(item) }, cors);
     return true;
   }
 
@@ -242,13 +383,13 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "update:character")) return true;
     const characterId = matches.character[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "update:character")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = characterInput(await parseJsonBody(req), false);
     const item = runMutation((nextDb) => updateCharacter(nextDb, projectId, characterId, body, user));
     auditMutation(req, user, "character.update", "character", item.id, projectId, {
       characterId: item.id,
       status: item.status
     });
-    sendJson(res, 200, { item: apiSafe(item) }, cors);
+    sendJson(res, 200, { item: characterPublic(item) }, cors);
     return true;
   }
 
@@ -262,7 +403,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     const items = db.characterPromptVersions
       .filter((item) => item.characterId === characterId)
       .sort((left, right) => Number(left.version) - Number(right.version))
-      .map(apiSafe);
+      .map(promptVersionPublic);
     sendJson(res, 200, { items }, cors);
     return true;
   }
@@ -271,14 +412,14 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "create:prompt-version")) return true;
     const characterId = matches.promptVersions[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "create:prompt-version")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = promptInput(await parseJsonBody(req));
     const item = runMutation((nextDb) => createPromptVersion(nextDb, projectId, characterId, body, user));
     auditMutation(req, user, "character.prompt.version", "characterPromptVersion", item.id, projectId, {
       characterId,
       promptVersionId: item.id,
       status: "created"
     });
-    sendJson(res, 201, { item: apiSafe(item) }, cors);
+    sendJson(res, 201, { item: promptVersionPublic(item) }, cors);
     return true;
   }
 
@@ -286,7 +427,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "rollback:prompt")) return true;
     const characterId = matches.rollback[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "rollback:prompt")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = rollbackInput(await parseJsonBody(req));
     const item = runMutation((nextDb) => rollbackPromptVersion(
       nextDb,
       projectId,
@@ -301,14 +442,14 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
       sourceVersionId: item.sourceVersionId,
       status: "created"
     });
-    sendJson(res, 201, { item: apiSafe(item) }, cors);
+    sendJson(res, 201, { item: promptVersionPublic(item) }, cors);
     return true;
   }
 
   if (matches.grants && req.method === "GET") {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "list:grants")) return true;
     try {
-      const items = listCharacterGrants(db, projectId, matches.grants[2]).map(apiSafe);
+      const items = listCharacterGrants(db, projectId, matches.grants[2]).map(grantPublic);
       sendJson(res, 200, { items }, cors);
       return true;
     } catch (error) {
@@ -320,7 +461,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "create:grant")) return true;
     const characterId = matches.grants[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "regrant:character")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = grantInput(await parseJsonBody(req));
     const item = runMutation((nextDb) => createCharacterGrant(nextDb, projectId, characterId, body, user));
     auditMutation(req, user, "character.grant.create", "characterGrant", item.id, projectId, {
       characterId,
@@ -328,7 +469,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
       targetProjectId: item.targetProjectId,
       status: item.status
     });
-    sendJson(res, 201, { item: apiSafe(item) }, cors);
+    sendJson(res, 201, { item: grantPublic(item) }, cors);
     return true;
   }
 
@@ -336,7 +477,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     if (!requireProjectAdmin(req, res, cors, user, projectId, db, "update:grant")) return true;
     const characterId = matches.grantItem[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "regrant:character")) return true;
-    const body = apiSafe(await parseJsonBody(req));
+    const body = grantInput(await parseJsonBody(req));
     const item = runMutation((nextDb) => updateCharacterGrant(
       nextDb,
       projectId,
@@ -351,7 +492,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
       targetProjectId: item.targetProjectId,
       status: item.status
     });
-    sendJson(res, 200, { item: apiSafe(item) }, cors);
+    sendJson(res, 200, { item: grantPublic(item) }, cors);
     return true;
   }
 
@@ -359,11 +500,11 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     const accountId = requiredText(url.searchParams.get("accountId"), "accountId");
     let items;
     try {
-      items = listAvailableCharacters(db, projectId, accountId).map((access) => apiSafe({
-        character: access.character,
-        promptVersion: access.promptVersion,
-        ownerAccount: access.ownerAccount,
-        consumerAccount: access.consumerAccount,
+      items = listAvailableCharacters(db, projectId, accountId).map((access) => ({
+        character: characterPublic(access.character),
+        promptVersion: promptVersionPublic(access.promptVersion),
+        ownerAccount: accountPublic(access.ownerAccount),
+        consumerAccount: accountPublic(access.consumerAccount),
         source: access.source
       }));
     } catch (error) {
@@ -376,7 +517,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
   if (matches.references && req.method === "GET") {
     const context = accessContext(db, projectId, matches.references[2], url.searchParams.get("accountId"));
     try {
-      const items = listCharacterReferences(db, context).map(apiSafe);
+      const items = listCharacterReferences(db, context).map(referencePublic);
       sendJson(res, 200, { items }, cors);
       return true;
     } catch (error) {
@@ -389,14 +530,14 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     const characterId = matches.references[2];
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "create:reference")) return true;
     const context = accessContext(db, projectId, characterId, url.searchParams.get("accountId"));
-    const body = sanitizeSensitive(await parseJsonBody(req, REFERENCE_BODY_BYTES));
+    const body = referenceInput(await parseJsonBody(req, REFERENCE_BODY_BYTES));
     const item = runMutation((nextDb) => saveCharacterReference(nextDb, context, body, user));
     auditMutation(req, user, "character.reference.create", "characterReference", item.id, projectId, {
       characterId,
       referenceId: item.id,
       status: item.status
     });
-    sendJson(res, 201, { item: apiSafe(item) }, cors);
+    sendJson(res, 201, { item: referencePublic(item) }, cors);
     return true;
   }
 
@@ -416,7 +557,7 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
       referenceId: item.id,
       status: item.status
     });
-    sendJson(res, 200, { item: apiSafe(item) }, cors);
+    sendJson(res, 200, { item: referencePublic(item) }, cors);
     return true;
   }
 
@@ -455,12 +596,20 @@ async function handleCharacterRoutes(req, res, cors, user, url) {
     }
     const items = db.characterUsageLogs
       .filter((item) => item.characterId === characterId && item.ownerProjectId === projectId)
-      .map(apiSafe);
+      .map(usagePublic);
     sendJson(res, 200, { items }, cors);
     return true;
   }
 
   return false;
+}
+
+async function handleCharacterRoutes(req, res, cors, user, url) {
+  try {
+    return await handleCharacterRoutesUnsafe(req, res, cors, user, url);
+  } catch (error) {
+    throw safeRouteError(error);
+  }
 }
 
 module.exports = { handleCharacterRoutes, apiSafe };

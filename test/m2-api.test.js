@@ -72,17 +72,23 @@ test("M2 character API contracts", async (t) => {
   const consumerAccountId = "account_consumer";
   const seededCharacterId = "character_seed";
   const seededVersionId = "character_prompt_version_seed";
+  const foreignCharacterId = "character_foreign_invisible";
+  const foreignVersionId = "character_prompt_version_foreign";
+  const brokenReferenceId = "reference_io_failure";
+  const brokenRelativePath = `assets/projects/${ownerProjectId}/characters/${seededCharacterId}/broken.png`;
   const tokens = {
     ownerAdmin: "token_owner_admin",
     ownerMember: "token_owner_member",
     consumer: "token_consumer",
+    consumerMember: "token_consumer_member",
     unrelated: "token_unrelated"
   };
   const users = [
     ["user_owner_admin", "Owner admin"],
     ["user_owner_member", "Owner member"],
     ["user_consumer", "Consumer member"],
-    ["user_unrelated", "Unrelated member"]
+    ["user_unrelated", "Unrelated member"],
+    ["user_consumer_member", "Consumer ordinary member"]
   ].map(([id, name]) => ({
     id,
     name,
@@ -103,7 +109,8 @@ test("M2 character API contracts", async (t) => {
     member(users[0].id, ownerProjectId, ["project:admin"]),
     member(users[1].id, ownerProjectId),
     member(users[2].id, consumerProjectId),
-    member(users[3].id, unrelatedProjectId)
+    member(users[3].id, unrelatedProjectId),
+    member(users[4].id, consumerProjectId)
   ];
   db.platformAccounts = [
     { id: ownerAccountId, projectId: ownerProjectId, platform: "douyin", accountName: "Owner account", status: "active" },
@@ -123,7 +130,24 @@ test("M2 character API contracts", async (t) => {
     voiceConfig: {},
     prohibitedExpressions: [],
     knowledgeRules: [],
+    diagnostic: { location: "private/voice.json" },
+    extraField: "must-not-enter-api",
     createdBy: users[0].id,
+    createdAt: now,
+    updatedAt: now
+  }, {
+    id: foreignCharacterId,
+    projectId: unrelatedProjectId,
+    ownerAccountId: "account_unrelated",
+    name: "Foreign invisible role",
+    type: "human",
+    status: "active",
+    currentPromptVersionId: foreignVersionId,
+    visualIdentity: {},
+    voiceConfig: {},
+    prohibitedExpressions: [],
+    knowledgeRules: [],
+    createdBy: users[3].id,
     createdAt: now,
     updatedAt: now
   }];
@@ -136,6 +160,29 @@ test("M2 character API contracts", async (t) => {
     sourceVersionId: null,
     createdBy: users[0].id,
     createdAt: now
+  }, {
+    id: foreignVersionId,
+    characterId: foreignCharacterId,
+    version: 1,
+    prompt: "Foreign prompt",
+    changeSummary: "Initial prompt",
+    sourceVersionId: null,
+    createdBy: users[3].id,
+    createdAt: now
+  }];
+  db.characterReferences = [{
+    id: brokenReferenceId,
+    characterId: seededCharacterId,
+    filename: "broken.png",
+    mimeType: "image/png",
+    referenceType: "face",
+    sizeBytes: 0,
+    sha256: "broken",
+    relativePath: brokenRelativePath,
+    status: "active",
+    createdBy: users[0].id,
+    createdAt: now,
+    updatedAt: now
   }];
   db.characterGrants = [{
     id: "grant_revoked",
@@ -168,7 +215,8 @@ test("M2 character API contracts", async (t) => {
       characterName: "Seed role",
       prompt: "Seed prompt",
       apiToken: "must-not-leak",
-      absolutePath: "C:\\secret\\asset.png"
+      absolutePath: "C:\\secret\\asset.png",
+      diagnostic: { location: "private/usage.json" }
     },
     createdAt: now
   }];
@@ -179,11 +227,13 @@ test("M2 character API contracts", async (t) => {
       ownerAdmin: users[0].id,
       ownerMember: users[1].id,
       consumer: users[2].id,
+      consumerMember: users[4].id,
       unrelated: users[3].id
     }[key],
     expiresAt: "2999-01-01T00:00:00.000Z"
   }));
   fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
+  fs.mkdirSync(path.join(temp.dataDir, ...brokenRelativePath.split("/")), { recursive: true });
 
   const port = await availablePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -226,10 +276,57 @@ test("M2 character API contracts", async (t) => {
     assert.deepEqual(await response.json(), { error: "Invalid JSON body" });
   });
 
+  await t.test("missing and foreign invisible reads converge to 404 without account leakage", async () => {
+    const paths = [
+      `/api/projects/${consumerProjectId}/characters/missing`,
+      `/api/projects/${consumerProjectId}/characters/missing/references`,
+      `/api/projects/${consumerProjectId}/characters/missing/references/missing/content`,
+      `/api/projects/${consumerProjectId}/characters/${seededCharacterId}`
+    ];
+    for (const pathname of paths) {
+      const response = await request(baseUrl, "GET", pathname, tokens.consumerMember);
+      assert.equal(response.status, 404, pathname);
+      assert.deepEqual(response.body, { error: "Character not found" }, pathname);
+    }
+
+    const foreign = await request(
+      baseUrl,
+      "GET",
+      `/api/projects/${consumerProjectId}/characters/${foreignCharacterId}?accountId=${consumerAccountId}`,
+      tokens.consumerMember
+    );
+    assert.equal(foreign.status, 404);
+    assert.deepEqual(foreign.body, { error: "Character not found" });
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/available-characters`, tokens.consumerMember)).status, 400);
+    const blankAccount = await request(
+      baseUrl,
+      "GET",
+      `/api/projects/${ownerProjectId}/characters?accountId=%20`,
+      tokens.ownerMember
+    );
+    assert.equal(blankAccount.status, 400);
+    assert.deepEqual(blankAccount.body, { error: "accountId is required" });
+  });
+
+  await t.test("unexpected reference I/O failures return a stable path-free 500", async () => {
+    const response = await request(
+      baseUrl,
+      "GET",
+      `/api/projects/${ownerProjectId}/characters/${seededCharacterId}/references/${brokenReferenceId}/content`,
+      tokens.ownerAdmin
+    );
+    assert.equal(response.status, 500);
+    assert.deepEqual(response.body, { error: "Internal Server Error" });
+    assert.equal(JSON.stringify(response.body).includes(temp.dataDir), false);
+    assert.equal(stderr.includes(temp.dataDir), false);
+  });
+
   await t.test("owner members list and read characters while only project admins create or update", async () => {
     const listed = await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters`, tokens.ownerMember);
     assert.equal(listed.status, 200);
     assert.deepEqual(listed.body.items.map((item) => item.id), [seededCharacterId]);
+    assert.equal(listed.body.items[0].diagnostic, undefined);
+    assert.equal(listed.body.items[0].extraField, undefined);
 
     const deniedCreate = await request(baseUrl, "POST", `/api/projects/${ownerProjectId}/characters`, tokens.ownerMember, {
       ownerAccountId,
@@ -246,11 +343,13 @@ test("M2 character API contracts", async (t) => {
       prompt: secretPrompt,
       status: "active",
       absolutePath: "C:\\private\\character.json",
-      diagnostic: { location: temp.dataDir },
+      diagnostic: { location: "private/voice.json" },
+      extraField: "must-not-persist",
       apiToken: "character-token",
       voiceConfig: {
         provider: "voice-provider",
         style: "calm",
+        sampleLocation: "private/voice.json",
         credentials: { apiKey: "voice-key", token: "voice-token" }
       }
     });
@@ -259,7 +358,9 @@ test("M2 character API contracts", async (t) => {
     assert.equal(created.body.item.absolutePath, undefined);
     assert.equal(created.body.item.apiToken, undefined);
     assert.equal(created.body.item.voiceConfig.credentials, undefined);
-    assert.equal(created.body.item.diagnostic.location, undefined);
+    assert.equal(created.body.item.voiceConfig.sampleLocation, undefined);
+    assert.equal(created.body.item.diagnostic, undefined);
+    assert.equal(created.body.item.extraField, undefined);
     createdCharacter = created.body.item;
 
     const detail = await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}`, tokens.ownerMember);
@@ -272,12 +373,22 @@ test("M2 character API contracts", async (t) => {
     const updated = await request(baseUrl, "PATCH", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}`, tokens.ownerAdmin, {
       summary: "updated",
       sessionToken: "must-not-persist",
-      storagePath: "C:\\private\\updated.json"
+      storagePath: "C:\\private\\updated.json",
+      diagnostic: { location: "private/update.json" },
+      extraField: "must-not-persist"
     });
     assert.equal(updated.status, 200);
     assert.equal(updated.body.item.summary, "updated");
     assert.equal(updated.body.item.sessionToken, undefined);
     assert.equal(updated.body.item.storagePath, undefined);
+    assert.equal(updated.body.item.diagnostic, undefined);
+    assert.equal(updated.body.item.extraField, undefined);
+
+    const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+    const persistedCharacter = persisted.characters.find((item) => item.id === createdCharacter.id);
+    assert.equal(persistedCharacter.diagnostic, undefined);
+    assert.equal(persistedCharacter.extraField, undefined);
+    assert.equal(persistedCharacter.voiceConfig.sampleLocation, undefined);
   });
 
   await t.test("prompt versions are immutable, incrementing, and rollback creates a new version", async () => {
@@ -338,6 +449,11 @@ test("M2 character API contracts", async (t) => {
     assert.equal(updated.status, 200);
     assert.equal(updated.body.item.expiresAt, "2999-01-01T00:00:00.000Z");
 
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/grants`, tokens.consumerMember)).status, 403);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/grants?accountId=${consumerAccountId}`, tokens.consumer)).status, 404);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/usage`, tokens.consumerMember)).status, 403);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/usage?accountId=${consumerAccountId}`, tokens.consumer)).status, 404);
+
     const prohibited = await request(baseUrl, "POST", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/grants?accountId=${consumerAccountId}`, tokens.consumer, {
       targetProjectId: unrelatedProjectId,
       allowedAccountIds: ["account_unrelated"]
@@ -365,11 +481,11 @@ test("M2 character API contracts", async (t) => {
   });
 
   await t.test("effective grants expose available character reads but revoked access stays unusable", async () => {
-    const available = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/available-characters?accountId=${consumerAccountId}`, tokens.consumer);
+    const available = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/available-characters?accountId=${consumerAccountId}`, tokens.consumerMember);
     assert.equal(available.status, 200);
     assert.deepEqual(available.body.items.map((item) => item.character.id), [createdCharacter.id]);
 
-    const detail = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}?accountId=${consumerAccountId}`, tokens.consumer);
+    const detail = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}?accountId=${consumerAccountId}`, tokens.consumerMember);
     assert.equal(detail.status, 200);
     assert.equal(detail.body.item.id, createdCharacter.id);
     assert.equal(detail.body.item.accessSource, "granted");
@@ -380,6 +496,13 @@ test("M2 character API contracts", async (t) => {
 
     const unrelated = await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters/missing`, tokens.unrelated);
     assert.equal(unrelated.status, 403);
+    const foreignInvisible = await request(
+      baseUrl,
+      "GET",
+      `/api/projects/${unrelatedProjectId}/characters/${createdCharacter.id}?accountId=account_unrelated`,
+      tokens.unrelated
+    );
+    assert.equal(foreignInvisible.status, 404);
   });
 
   await t.test("reference metadata and bytes stay behind effective access checks", async () => {
@@ -401,12 +524,12 @@ test("M2 character API contracts", async (t) => {
     assert.equal(uploaded.body.item.contentBase64, undefined);
     reference = uploaded.body.item;
 
-    const listed = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references?accountId=${consumerAccountId}`, tokens.consumer);
+    const listed = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references?accountId=${consumerAccountId}`, tokens.consumerMember);
     assert.equal(listed.status, 200);
     assert.deepEqual(listed.body.items.map((item) => item.id), [reference.id]);
     assert.equal(JSON.stringify(listed.body).includes(temp.dataDir), false);
 
-    const content = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references/${reference.id}/content?accountId=${consumerAccountId}`, tokens.consumer);
+    const content = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references/${reference.id}/content?accountId=${consumerAccountId}`, tokens.consumerMember);
     assert.equal(content.status, 200);
     assert.equal(content.headers.get("content-type"), "image/png");
     assert.equal(content.headers.get("content-length"), String(referenceBytes.length));
@@ -414,6 +537,19 @@ test("M2 character API contracts", async (t) => {
     assert.deepEqual(content.body, referenceBytes);
 
     assert.equal((await request(baseUrl, "DELETE", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references/${reference.id}?accountId=${consumerAccountId}`, tokens.consumer)).status, 403);
+    const revoked = await request(baseUrl, "PATCH", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants/${activeGrant.id}`, tokens.ownerAdmin, {
+      status: "revoked"
+    });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.item.status, "revoked");
+
+    const afterRevokeAvailable = await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/available-characters?accountId=${consumerAccountId}`, tokens.consumerMember);
+    assert.equal(afterRevokeAvailable.status, 200);
+    assert.deepEqual(afterRevokeAvailable.body.items, []);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}?accountId=${consumerAccountId}`, tokens.consumerMember)).status, 400);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references?accountId=${consumerAccountId}`, tokens.consumerMember)).status, 400);
+    assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/references/${reference.id}/content?accountId=${consumerAccountId}`, tokens.consumerMember)).status, 400);
+
     const deactivated = await request(baseUrl, "DELETE", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/references/${reference.id}`, tokens.ownerAdmin);
     assert.equal(deactivated.status, 200);
     assert.equal(deactivated.body.item.status, "inactive");
@@ -427,6 +563,7 @@ test("M2 character API contracts", async (t) => {
     assert.equal(usage.body.items[0].snapshot.prompt, "Seed prompt");
     assert.equal(usage.body.items[0].snapshot.apiToken, undefined);
     assert.equal(usage.body.items[0].snapshot.absolutePath, undefined);
+    assert.equal(usage.body.items[0].snapshot.diagnostic, undefined);
   });
 
   await t.test("mutation audits contain identifiers and status without payload secrets", async () => {
@@ -460,4 +597,11 @@ test("M2 character API contracts", async (t) => {
       assert.equal(serialized.includes(secret), false, secret);
     }
   });
+});
+
+test("API sanitizer rejects binary containers before object recursion", () => {
+  const { apiSafe } = require("../server/routes/characterRoutes");
+  assert.equal(apiSafe(Buffer.from("secret-bytes")), undefined);
+  assert.equal(apiSafe(new Uint8Array([1, 2, 3])), undefined);
+  assert.deepEqual(apiSafe({ safe: "value", nested: Buffer.from("secret") }), { safe: "value" });
 });
