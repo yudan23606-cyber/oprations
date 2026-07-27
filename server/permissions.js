@@ -16,6 +16,18 @@ function canAccessProject(user, projectId, db) {
   return db.projectMembers.some((pm) => pm.projectId === projectId && pm.userId === user.id);
 }
 
+function canAdministerProject(user, projectId, db) {
+  if (!user || !db || !Array.isArray(db.projects) || !Array.isArray(db.projectMembers)) return false;
+  const project = db.projects.find((item) => item.id === projectId);
+  if (!project) return false;
+  if (user.role === ROLES.SUPER_ADMIN) return true;
+  const membership = db.projectMembers.find((item) => item.projectId === projectId && item.userId === user.id);
+  if (!membership) return false;
+  return project.ownerId === user.id
+    || membership.role === "项目负责人"
+    || (Array.isArray(membership.permissions) && membership.permissions.includes("project:admin"));
+}
+
 // Returns null when the user can see every project (super admin), otherwise
 // a Set of project ids the user is a member of.
 function accessibleProjectIds(user, db) {
@@ -23,4 +35,4 @@ function accessibleProjectIds(user, db) {
   return new Set(db.projectMembers.filter((pm) => pm.userId === user.id).map((pm) => pm.projectId));
 }
 
-module.exports = { ROLES, requireRole, canAccessProject, accessibleProjectIds };
+module.exports = { ROLES, requireRole, canAccessProject, canAdministerProject, accessibleProjectIds };
