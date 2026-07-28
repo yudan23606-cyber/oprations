@@ -507,6 +507,109 @@ textarea:focus {
   margin-top: 5px;
 }
 
+.character-center-head {
+  padding: 4px 2px 8px;
+}
+
+.character-card-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.character-card {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.character-card:hover {
+  border-color: rgba(8, 127, 116, 0.45);
+  box-shadow: 0 10px 28px rgba(32, 45, 57, 0.08);
+}
+
+.character-card-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+  margin: 0;
+}
+
+.character-card-meta div,
+.character-readonly-grid > div {
+  min-width: 0;
+  padding: 10px;
+  background: #f7f9fa;
+  border-radius: 8px;
+}
+
+.character-card-meta dt,
+.character-readonly-grid span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.character-card-meta dd {
+  margin: 0;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.character-detail-toolbar {
+  margin-bottom: 12px;
+}
+
+.character-detail-grid,
+.character-readonly-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.character-detail-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.character-readonly-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.character-section {
+  min-width: 0;
+}
+
+.character-edit-form {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.prompt-current {
+  padding: 16px;
+  color: #ecf5f2;
+  background: #101820;
+  border-radius: 8px;
+  line-height: 1.65;
+}
+
+.character-history {
+  display: grid;
+  gap: 8px;
+}
+
+.history-item {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: #f7f9fa;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
 label {
   display: grid;
   gap: 6px;
@@ -640,6 +743,8 @@ dialog::backdrop {
   .three-col,
   .account-management-grid,
   .ai-config-row,
+  .character-card-grid,
+  .character-detail-grid,
   .kanban {
     grid-template-columns: 1fr;
   }
@@ -660,6 +765,7 @@ dialog::backdrop {
 
   .nav,
   .form-grid,
+  .character-readonly-grid,
   .calendar-grid {
     grid-template-columns: 1fr;
   }

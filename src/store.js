@@ -19,6 +19,9 @@ export const state = {
   platformAccounts: [],
   projectAiConfigs: {},
   accountAiConfigs: {},
+  charactersByProject: {},
+  availableCharactersByProject: {},
+  characterDetails: {},
   projectMembers: [],
   users: [],
   knowledgeBase: [],
@@ -129,6 +132,9 @@ export async function loadBootstrap() {
     user: payload.user,
     projects: payload.projects || [],
     platformAccounts: payload.platformAccounts || [],
+    charactersByProject: {},
+    availableCharactersByProject: {},
+    characterDetails: {},
     projectMembers: payload.projectMembers || [],
     users: payload.users || [],
     knowledgeBase: payload.knowledgeBase || [],
@@ -155,6 +161,8 @@ export async function loadBootstrap() {
     settings: payload.settings || {},
     goalOptions: payload.goalOptions || []
   });
+  characterLoadsByProject.clear();
+  characterDetailLoads.clear();
   session.connected = true;
   session.error = "";
   if (!ui.projectId || !state.projects.some((item) => item.id === ui.projectId)) {
@@ -213,6 +221,109 @@ export const api = {
   patch: (path, body) => request(path, { method: "PATCH", body: JSON.stringify(body || {}) }),
   delete: (path) => request(path, { method: "DELETE" })
 };
+
+export const characterLoadsByProject = new Map();
+export const characterDetailLoads = new Map();
+
+function characterDetailKey(projectId, characterId, accountId) {
+  return `${projectId}:${characterId}:${accountId || "owned"}`;
+}
+
+export function loadProjectCharacters(projectId, { accountIds, get = api.get, force = false } = {}) {
+  if (!projectId) return Promise.reject(new Error("projectId is required"));
+  if (!force && Object.hasOwn(state.charactersByProject, projectId)) {
+    return Promise.resolve({
+      owned: state.charactersByProject[projectId],
+      available: state.availableCharactersByProject[projectId] || []
+    });
+  }
+  if (!force && characterLoadsByProject.has(projectId)) return characterLoadsByProject.get(projectId);
+
+  const scopedAccountIds = accountIds || state.platformAccounts
+    .filter((item) => item.projectId === projectId && !["inactive", "disabled", "停用"].includes(item.status))
+    .map((item) => item.id);
+  const promise = Promise.all([
+    get(`/api/projects/${projectId}/characters`),
+    ...scopedAccountIds.map((accountId) => get(`/api/projects/${projectId}/available-characters?accountId=${encodeURIComponent(accountId)}`)
+      .then((response) => (response.items || []).map((item) => ({ ...item, consumerAccountId: accountId }))))
+  ]).then(([ownedResponse, ...availableGroups]) => {
+    state.charactersByProject[projectId] = ownedResponse.items || [];
+    state.availableCharactersByProject[projectId] = availableGroups.flat();
+    return {
+      owned: state.charactersByProject[projectId],
+      available: state.availableCharactersByProject[projectId]
+    };
+  }).finally(() => {
+    characterLoadsByProject.delete(projectId);
+  });
+  characterLoadsByProject.set(projectId, promise);
+  return promise;
+}
+
+export function loadCharacterDetail(projectId, characterId, {
+  accountId = "",
+  includeManagement = false,
+  get = api.get,
+  force = false
+} = {}) {
+  if (!projectId || !characterId) return Promise.reject(new Error("projectId and characterId are required"));
+  const detailKey = characterDetailKey(projectId, characterId, accountId);
+  const requestKey = `${detailKey}:${includeManagement ? "manage" : "read"}`;
+  const cached = state.characterDetails[detailKey];
+  if (!force && cached && (!includeManagement || cached.managementLoaded)) return Promise.resolve(cached);
+  if (!force && characterDetailLoads.has(requestKey)) return characterDetailLoads.get(requestKey);
+
+  const query = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
+  const base = `/api/projects/${projectId}/characters/${characterId}`;
+  const promise = get(`${base}${query}`).then(async (detailResponse) => {
+    const item = detailResponse.item;
+    const owned = item?.accessSource === "owned";
+    const requests = [
+      get(`${base}/references${query}`),
+      ...(owned ? [get(`${base}/prompt-versions`)] : []),
+      ...(owned && includeManagement ? [get(`${base}/grants`), get(`${base}/usage`)] : [])
+    ];
+    const [references, promptVersions, grants, usage] = await Promise.all(requests);
+    const bundle = {
+      item,
+      references: references?.items || [],
+      promptVersions: owned ? (promptVersions?.items || []) : [item?.currentPromptVersion].filter(Boolean),
+      grants: owned && includeManagement ? (grants?.items || []) : [],
+      usage: owned && includeManagement ? (usage?.items || []) : [],
+      managementLoaded: Boolean(owned && includeManagement)
+    };
+    state.characterDetails[detailKey] = bundle;
+    return bundle;
+  }).finally(() => {
+    characterDetailLoads.delete(requestKey);
+  });
+  characterDetailLoads.set(requestKey, promise);
+  return promise;
+}
+
+export function invalidateCharacterData(projectId, characterId) {
+  delete state.charactersByProject[projectId];
+  delete state.availableCharactersByProject[projectId];
+  for (const key of Object.keys(state.characterDetails)) {
+    if (!characterId ? key.startsWith(`${projectId}:`) : key.startsWith(`${projectId}:${characterId}:`)) {
+      delete state.characterDetails[key];
+    }
+  }
+}
+
+export async function refreshCharacterData(projectId, characterId, {
+  accountIds,
+  accountId = "",
+  includeManagement = false,
+  get = api.get
+} = {}) {
+  invalidateCharacterData(projectId, characterId);
+  const [lists, detail] = await Promise.all([
+    loadProjectCharacters(projectId, { accountIds, get, force: true }),
+    loadCharacterDetail(projectId, characterId, { accountId, includeManagement, get, force: true })
+  ]);
+  return { lists, detail };
+}
 
 export async function pollJob(jobId, { onProgress, intervalMs = 1500, timeoutMs = 120000 } = {}) {
   const start = Date.now();
