@@ -324,6 +324,7 @@ test("bootstrap clears character caches from the previous session", async () => 
   store.state.charactersByProject.old = [{ id: "secret-character" }];
   store.state.availableCharactersByProject.old = [{ character: { id: "granted-secret" } }];
   store.state.characterDetails["old:secret-character:owned"] = { item: { id: "secret-character" } };
+  store.state.characterGrantDirectoriesByProject.old = { projects: [{ id: "secret-project", name: "Secret" }], accountsByProject: {} };
   global.fetch = async () => ({
     ok: true,
     text: async () => JSON.stringify({
@@ -338,6 +339,7 @@ test("bootstrap clears character caches from the previous session", async () => 
   assert.deepEqual(store.state.charactersByProject, {});
   assert.deepEqual(store.state.availableCharactersByProject, {});
   assert.deepEqual(store.state.characterDetails, {});
+  assert.deepEqual(store.state.characterGrantDirectoriesByProject, {});
 });
 
 test("forced character loads bypass completed cache but join the same in-flight request", async () => {
@@ -462,7 +464,7 @@ test("grant effective status respects scheduling, expiry, revocation, and inacti
   assert.equal(grantEffectiveState({ status: "active", startsAt: "2026-07-27T00:00:00.000Z", expiresAt: "2026-07-29T00:00:00.000Z" }, now).key, "active");
 });
 
-test("grant form covers accessible projects and selects target accounts by account name", async () => {
+test("grant form covers the grant directory including the current project and uses account names", async () => {
   const detail = await importBrowserModule("src/views/characterDetail.js");
   const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
   store.state.projects = [
@@ -473,6 +475,21 @@ test("grant form covers accessible projects and selects target accounts by accou
     { id: "account-alpha-id", projectId: "project-target", accountName: "Alpha Account", status: "active" },
     { id: "account-beta-id", projectId: "project-target", accountName: "Beta Account", status: "active" }
   ];
+  store.state.characterGrantDirectoriesByProject = {
+    "project-current": {
+      projects: [
+        { id: "project-current", name: "Current Project" },
+        { id: "project-target", name: "Target Project" }
+      ],
+      accountsByProject: {
+        "project-current": [],
+        "project-target": [
+          { id: "account-alpha-id", accountName: "Alpha Account" },
+          { id: "account-beta-id", accountName: "Beta Account" }
+        ]
+      }
+    }
+  };
   const markup = detail.characterDetailMarkup({
     item: { id: "char-grant", projectId: "project-current", name: "Grant Test", status: "active" },
     promptVersions: [],
@@ -498,8 +515,8 @@ test("grant form covers accessible projects and selects target accounts by accou
   assert.match(markup, /name="allowedAccountIds"/);
   assert.match(markup, /data-grant-starts-at/);
   assert.match(markup, /data-clear-grant-expiry/);
-  assert.match(markup, /Current Project（当前项目已自有，无需授权）/);
-  assert.match(markup, /仅显示你当前可访问的项目/);
+  assert.match(markup, /<option value="project-current"[^>]*>Current Project<\/option>/);
+  assert.doesNotMatch(markup, /project-current"[^>]*disabled/);
 
   assert.deepEqual(detail.buildGrantPayload({
     targetProjectId: "project-target",
@@ -730,4 +747,82 @@ test("detail usage and ownership render names without leaking internal identifie
   assert.match(visibleText, /账号已移除/);
   assert.match(visibleText, /工作流已移除/);
   assert.doesNotMatch(visibleText, /missing-owner-id|missing-project-id|missing-account-id|missing-workflow-id/);
+});
+
+test("grant directory loads every project and only minimal active account identities", async () => {
+  const store = await importBrowserModule("src/store.js");
+  const calls = [];
+  const get = async (requestPath) => {
+    calls.push(requestPath);
+    if (requestPath.endsWith("/character-grant-targets")) {
+      return { items: [{ id: "project-owner", name: "Owner" }, { id: "project-unrelated", name: "Unrelated" }] };
+    }
+    if (requestPath.endsWith("/project-owner/accounts")) return { items: [{ id: "account-owner", accountName: "Owner account" }] };
+    if (requestPath.endsWith("/project-unrelated/accounts")) return { items: [{ id: "account-unrelated", accountName: "Unrelated account" }] };
+    throw new Error(`unexpected path ${requestPath}`);
+  };
+  const directory = await store.loadCharacterGrantDirectory("project-owner", { get });
+  assert.deepEqual(directory.projects.map((item) => item.id), ["project-owner", "project-unrelated"]);
+  assert.deepEqual(directory.accountsByProject["project-unrelated"], [{ id: "account-unrelated", accountName: "Unrelated account" }]);
+  assert.deepEqual(calls, [
+    "/api/projects/project-owner/character-grant-targets",
+    "/api/projects/project-owner/character-grant-targets/project-owner/accounts",
+    "/api/projects/project-owner/character-grant-targets/project-unrelated/accounts"
+  ]);
+});
+
+test("one target account-directory failure does not block character management", async () => {
+  const store = await importBrowserModule("src/store.js");
+  const get = async (requestPath) => {
+    if (requestPath.endsWith("/character-grant-targets")) {
+      return { items: [{ id: "project-good", name: "Good" }, { id: "project-failed", name: "Failed" }] };
+    }
+    if (requestPath.endsWith("/project-good/accounts")) return { items: [{ id: "account-good", accountName: "Good account" }] };
+    throw new Error("temporary account lookup failure");
+  };
+  const directory = await store.loadCharacterGrantDirectory("project-owner-partial", { get });
+  assert.deepEqual(directory.accountsByProject["project-good"], [{ id: "account-good", accountName: "Good account" }]);
+  assert.deepEqual(directory.accountsByProject["project-failed"], []);
+  assert.match(directory.accountErrorsByProject["project-failed"], /temporary account lookup failure/);
+});
+
+test("datetime-local values serialize to UTC ISO and round-trip for positive and negative offsets", async () => {
+  const {
+    buildGrantPayload,
+    buildGrantUpdatePayload,
+    isoToLocalDateTime,
+    localDateTimeToIso
+  } = await importBrowserModule("src/views/characterDetail.js");
+  assert.equal(localDateTimeToIso("2026-07-28T20:30", -480), "2026-07-28T12:30:00.000Z");
+  assert.equal(isoToLocalDateTime("2026-07-28T12:30:00.000Z", -480), "2026-07-28T20:30");
+  assert.equal(localDateTimeToIso("2026-07-28T08:30", 240), "2026-07-28T12:30:00.000Z");
+  assert.equal(isoToLocalDateTime("2026-07-28T12:30:00.000Z", 240), "2026-07-28T08:30");
+  const accounts = [{ id: "account-target", projectId: "project-target", accountName: "Target", status: "active" }];
+  const created = buildGrantPayload({
+    targetProjectId: "project-target",
+    accountScope: "all",
+    allowedAccountIds: [],
+    startsAt: "2026-07-28T20:30",
+    expiresAt: "2026-07-29T20:30"
+  }, accounts, { timezoneOffsetMinutes: -480 });
+  assert.equal(created.startsAt, "2026-07-28T12:30:00.000Z");
+  assert.equal(created.expiresAt, "2026-07-29T12:30:00.000Z");
+  assert.deepEqual(buildGrantUpdatePayload({
+    status: "active",
+    startsAt: "2026-07-28T20:30",
+    expiresAt: "2026-07-29T20:30",
+    clearExpiry: true
+  }, { timezoneOffsetMinutes: -480 }), {
+    status: "active",
+    startsAt: "2026-07-28T12:30:00.000Z",
+    expiresAt: null
+  });
+  assert.equal(buildGrantUpdatePayload({
+    status: "active",
+    startsAt: "2026-11-01T01:30",
+    expiresAt: "",
+    clearExpiry: false,
+    originalStartsAt: "2026-11-01T06:30:00.000Z",
+    originalStartsAtLocal: "2026-11-01T01:30"
+  }, { timezoneOffsetMinutes: 240 }).startsAt, "2026-11-01T06:30:00.000Z");
 });

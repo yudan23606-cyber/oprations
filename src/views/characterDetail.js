@@ -3,6 +3,7 @@ import {
   api,
   currentProject,
   loadCharacterDetail,
+  loadCharacterGrantDirectory,
   refreshCharacterData,
   state
 } from "../store.js";
@@ -80,15 +81,44 @@ export function grantEffectiveState(grant, now = new Date()) {
   return { key: "active", label: "生效中", className: "green", active: true };
 }
 
-function dateTimeLocalValue(value) {
+export function isoToLocalDateTime(value, timezoneOffsetMinutes) {
   if (!value) return "";
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "";
-  const pad = (part) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const offset = timezoneOffsetMinutes ?? date.getTimezoneOffset();
+  return new Date(date.getTime() - offset * 60_000).toISOString().slice(0, 16);
 }
 
-export function buildGrantPayload(raw, accounts = state.platformAccounts) {
+export function localDateTimeToIso(value, timezoneOffsetMinutes) {
+  if (!value) return null;
+  const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);
+  if (!match) throw new Error("日期时间格式不正确");
+  if (timezoneOffsetMinutes === undefined) {
+    const local = new Date(value);
+    if (!Number.isFinite(local.getTime())) throw new Error("日期时间格式不正确");
+    return local.toISOString();
+  }
+  const [, year, month, day, hour, minute] = match.map(Number);
+  const wallClockUtc = Date.UTC(year, month - 1, day, hour, minute);
+  const check = new Date(wallClockUtc);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour || check.getUTCMinutes() !== minute) {
+    throw new Error("日期时间格式不正确");
+  }
+  return new Date(wallClockUtc + timezoneOffsetMinutes * 60_000).toISOString();
+}
+
+function grantDirectory(ownerProjectId) {
+  return state.characterGrantDirectoriesByProject[ownerProjectId] || { projects: [], accountsByProject: {} };
+}
+
+function grantDirectoryAccounts(ownerProjectId) {
+  const directory = grantDirectory(ownerProjectId);
+  return Object.entries(directory.accountsByProject).flatMap(([projectId, accounts]) => (accounts || [])
+    .map((account) => ({ ...account, projectId, status: "active" })));
+}
+
+export function buildGrantPayload(raw, accounts = state.platformAccounts, { timezoneOffsetMinutes } = {}) {
   const requestedIds = Array.isArray(raw.allowedAccountIds)
     ? raw.allowedAccountIds
     : [raw.allowedAccountIds].filter(Boolean);
@@ -105,8 +135,23 @@ export function buildGrantPayload(raw, accounts = state.platformAccounts) {
       ? allowedAccountIds
       : [],
     status: "active",
-    startsAt: raw.startsAt || null,
-    expiresAt: raw.expiresAt || null
+    startsAt: localDateTimeToIso(raw.startsAt, timezoneOffsetMinutes),
+    expiresAt: localDateTimeToIso(raw.expiresAt, timezoneOffsetMinutes)
+  };
+}
+
+export function buildGrantUpdatePayload(raw, { timezoneOffsetMinutes } = {}) {
+  const serialize = (localValue, originalIso, originalLocal) => {
+    if (localValue && originalIso && localValue === originalLocal) {
+      const original = new Date(originalIso);
+      if (Number.isFinite(original.getTime())) return original.toISOString();
+    }
+    return localDateTimeToIso(localValue, timezoneOffsetMinutes);
+  };
+  return {
+    status: raw.status,
+    startsAt: serialize(raw.startsAt, raw.originalStartsAt, raw.originalStartsAtLocal),
+    expiresAt: raw.clearExpiry ? null : serialize(raw.expiresAt, raw.originalExpiresAt, raw.originalExpiresAtLocal)
   };
 }
 
@@ -199,14 +244,15 @@ function referenceSection(bundle, editable) {
 }
 
 function grantSection(bundle) {
-  const projectOptions = state.projects.map((project) => {
-    const current = project.id === bundle.item.projectId;
-    return `<option value="${esc(project.id)}" ${current ? "disabled" : ""}>${esc(project.name)}${current ? "（当前项目已自有，无需授权）" : ""}</option>`;
-  }).join("");
-  const accountPanels = state.projects.map((project) => {
-    const accounts = state.platformAccounts.filter((account) => account.projectId === project.id && !INACTIVE.has(account.status));
+  const directory = grantDirectory(bundle.item.projectId);
+  const projectOptions = directory.projects.map((project) => `<option value="${esc(project.id)}">${esc(project.name)}</option>`).join("");
+  const accountPanels = directory.projects.map((project) => {
+    const accounts = directory.accountsByProject[project.id] || [];
+    const accountError = directory.accountErrorsByProject?.[project.id];
     return `<div class="grant-account-panel" data-grant-account-project="${esc(project.id)}" hidden>
-      <p class="small muted">${accounts.length ? "选择可使用该角色的账号：" : "该项目目前没有启用账号；选择“全部账号”后，今后启用的账号也在授权范围内。"}</p>
+      <p class="small muted">${accountError
+        ? "指定账号目录暂时不可用；仍可选择“目标项目全部账号”，刷新页面后可重试目录加载。"
+        : (accounts.length ? "选择可使用该角色的账号：" : "该项目目前没有启用账号；选择“全部账号”后，今后启用的账号也在授权范围内。")}</p>
       ${accounts.map((account) => `<label class="check"><input type="checkbox" name="allowedAccountIds" value="${esc(account.id)}" />${esc(account.accountName || "未命名账号")}</label>`).join("")}
     </div>`;
   }).join("");
@@ -215,7 +261,6 @@ function grantSection(bundle) {
       <div class="row"><h2>项目授权</h2><span class="tag blue">${bundle.grants.length} 条</span></div>
       <form class="form-grid" id="characterGrantForm">
         <label>目标项目<select name="targetProjectId" required><option value="">请选择项目</option>${projectOptions}</select></label>
-        <p class="small muted wide">仅显示你当前可访问的项目；当前项目已直接拥有该角色，无需重复授权。如需授权给未列出的项目，请先获得该项目的访问权限。</p>
         <fieldset class="field-group wide"><legend>授权范围</legend>
           <label class="check"><input type="radio" name="accountScope" value="all" checked />目标项目全部账号</label>
           <label class="check"><input type="radio" name="accountScope" value="selected" />仅限指定账号</label>
@@ -229,17 +274,20 @@ function grantSection(bundle) {
         const effect = grantEffectiveState(grant);
         const nextLabel = effect.active ? "撤销授权" : (effect.key === "revoked" ? "重新授权" : "调整并启用");
         const allowedIds = grant.allowedAccountIds || [];
-        const allowedNames = allowedIds.map((accountId) => state.platformAccounts.find((account) => account.id === accountId)?.accountName).filter(Boolean);
+        const targetAccounts = directory.accountsByProject[grant.targetProjectId] || [];
+        const allowedNames = allowedIds.map((accountId) => targetAccounts.find((account) => account.id === accountId)?.accountName).filter(Boolean);
         const scopeLabel = !allowedIds.length
           ? "项目全部账号"
           : (allowedNames.length === allowedIds.length ? allowedNames.join("、") : `${allowedNames.join("、")}${allowedNames.length ? "、" : ""}${allowedIds.length - allowedNames.length} 个已移除账号`);
-        const targetName = state.projects.find((item) => item.id === grant.targetProjectId)?.name || "不可查看的项目";
+        const targetName = directory.projects.find((item) => item.id === grant.targetProjectId)?.name || "不可查看的项目";
+        const startsAtLocal = isoToLocalDateTime(grant.startsAt);
+        const expiresAtLocal = isoToLocalDateTime(grant.expiresAt);
         return `<article class="list-item"><div class="item-top"><strong>${esc(targetName)}</strong><span class="tag ${effect.className}">${effect.label}</span></div>
           <p class="small muted">账号范围：${esc(scopeLabel)}</p>
           <div class="form-grid compact">
-            <label>开始时间<input type="datetime-local" data-grant-starts-at value="${esc(dateTimeLocalValue(grant.startsAt))}" /></label>
-            <label>到期时间<input type="datetime-local" data-grant-expires-at value="${esc(dateTimeLocalValue(grant.expiresAt))}" /></label>
-            <label class="check wide"><input type="checkbox" data-clear-grant-expiry />清除到期时间</label>
+            <label>开始时间<input type="datetime-local" data-grant-starts-at data-original-iso="${esc(grant.startsAt || "")}" data-original-local="${esc(startsAtLocal)}" value="${esc(startsAtLocal)}" /></label>
+            <label>到期时间<input type="datetime-local" data-grant-expires-at data-original-iso="${esc(grant.expiresAt || "")}" data-original-local="${esc(expiresAtLocal)}" value="${esc(expiresAtLocal)}" /></label>
+            <label class="check wide"><input type="checkbox" data-clear-grant-expiry />清除到期时间（保存后长期有效）</label>
           </div>
           <div class="button-row"><button class="${effect.active ? "danger" : "secondary"} small" type="button" data-character-mutation data-update-grant="${esc(grant.id)}" data-grant-status="${effect.active ? "revoked" : "active"}">${nextLabel}</button></div>
         </article>`;
@@ -390,13 +438,19 @@ export function renderCharacterDetail(root, {
   );
   const key = detailStateKey(project.id, characterId, accountId);
   const bundle = state.characterDetails[key];
-  if (!bundle || (accessSource === "owned" && canManage && !bundle.managementLoaded)) {
+  const needsManagedBundle = accessSource === "owned" && canManage && !bundle?.managementLoaded;
+  const needsGrantDirectory = accessSource === "owned" && canManage
+    && !state.characterGrantDirectoriesByProject[project.id];
+  if (!bundle || needsManagedBundle || needsGrantDirectory) {
     root.innerHTML = `<div class="empty loading">正在加载角色资料…</div>`;
-    const detailLoad = accessSource === "granted"
-      ? loadGrantedCharacterDetailWithFallback(project.id, characterId, [accountId, ...accountIds])
-      : loadCharacterDetail(project.id, characterId, { accountId, includeManagement: canManage }).then((value) => ({ bundle: value, accountId }));
-    detailLoad
-      .then((loaded) => {
+    const detailLoad = !bundle || needsManagedBundle
+      ? (accessSource === "granted"
+        ? loadGrantedCharacterDetailWithFallback(project.id, characterId, [accountId, ...accountIds])
+        : loadCharacterDetail(project.id, characterId, { accountId, includeManagement: canManage }).then((value) => ({ bundle: value, accountId })))
+      : Promise.resolve({ bundle, accountId });
+    const directoryLoad = needsGrantDirectory ? loadCharacterGrantDirectory(project.id) : Promise.resolve(null);
+    Promise.all([detailLoad, directoryLoad])
+      .then(([loaded]) => {
         if (canRender()) renderCharacterDetail(root, {
           project, characterId, accountId: loaded.accountId, accountIds, accessSource, canManage, onBack, renderToken: activeRenderToken
         });
@@ -519,7 +573,7 @@ export function renderCharacterDetail(root, {
         allowedAccountIds: data.getAll("allowedAccountIds"),
         startsAt: data.get("startsAt"),
         expiresAt: data.get("expiresAt")
-      });
+      }, grantDirectoryAccounts(project.id));
     } catch (error) {
       errorRoot.textContent = error.message;
       return;
@@ -529,10 +583,26 @@ export function renderCharacterDetail(root, {
   $all("[data-update-grant]", root).forEach((button) => button.addEventListener("click", () => {
     const card = button.closest(".list-item");
     const clearExpiry = card?.querySelector("[data-clear-grant-expiry]")?.checked;
-    run(() => api.patch(`/api/projects/${project.id}/characters/${characterId}/grants/${button.dataset.updateGrant}`, {
-      status: button.dataset.grantStatus,
-      startsAt: card?.querySelector("[data-grant-starts-at]")?.value || null,
-      expiresAt: clearExpiry ? null : (card?.querySelector("[data-grant-expires-at]")?.value || null)
-    }));
+    const startsAtInput = card?.querySelector("[data-grant-starts-at]");
+    const expiresAtInput = card?.querySelector("[data-grant-expires-at]");
+    let payload;
+    try {
+      payload = button.dataset.grantStatus === "revoked"
+        ? { status: "revoked" }
+        : buildGrantUpdatePayload({
+          status: button.dataset.grantStatus,
+          startsAt: startsAtInput?.value || null,
+          expiresAt: expiresAtInput?.value || null,
+          originalStartsAt: startsAtInput?.dataset.originalIso || null,
+          originalStartsAtLocal: startsAtInput?.dataset.originalLocal || null,
+          originalExpiresAt: expiresAtInput?.dataset.originalIso || null,
+          originalExpiresAtLocal: expiresAtInput?.dataset.originalLocal || null,
+          clearExpiry
+        });
+    } catch (error) {
+      errorRoot.textContent = error.message;
+      return;
+    }
+    run(() => api.patch(`/api/projects/${project.id}/characters/${characterId}/grants/${button.dataset.updateGrant}`, payload));
   }));
 }

@@ -233,14 +233,17 @@ function resolveCharacterAccess(db, context = {}) {
 
   let source = "owned";
   let grant = null;
-  if (character.projectId !== consumerProjectId) {
-    const grants = ensureCollection(db, "characterGrants")
-      .filter((item) => item.characterId === character.id && item.targetProjectId === consumerProjectId);
+  const grants = ensureCollection(db, "characterGrants")
+    .filter((item) => item.characterId === character.id && item.ownerProjectId === character.projectId
+      && item.targetProjectId === consumerProjectId);
+  const external = character.projectId !== consumerProjectId;
+  const enforceSameProjectGrant = !external && grants.length && !context.bypassSelfGrantRestrictions;
+  if (external || enforceSameProjectGrant) {
     if (!grants.length) throw notFound();
     grant = grants.find((item) => validGrantAt(item, now)
       && (!item.allowedAccountIds.length || item.allowedAccountIds.includes(consumerAccountId)));
     if (!grant) throw invalidUse("Character grant is not active for this account");
-    source = "granted";
+    if (external) source = "granted";
   }
   if (!isActive(character)) throw invalidUse("Character is not active");
   const owner = activeOwnerAccount(db, character);
@@ -282,5 +285,6 @@ module.exports = {
   updateCharacterGrant,
   listCharacterGrants,
   listAvailableCharacters,
-  resolveCharacterAccess
+  resolveCharacterAccess,
+  isActive
 };

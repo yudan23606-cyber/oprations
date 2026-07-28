@@ -37,6 +37,7 @@ function database() {
     ],
     platformAccounts: [
       { id: "owner-account", projectId: "owner-project", status: "active", accountName: "Owner" },
+      { id: "owner-account-2", projectId: "owner-project", status: "active", accountName: "Owner 2" },
       { id: "consumer-account", projectId: "consumer-project", status: "active", accountName: "Consumer" },
       { id: "consumer-account-2", projectId: "consumer-project", status: "active", accountName: "Consumer 2" },
       { id: "consumer-inactive", projectId: "consumer-project", status: "inactive", accountName: "Inactive" },
@@ -226,6 +227,39 @@ test("resolves owned and granted characters while exposing only access-safe reco
   const available = listAvailableCharacters(db, "consumer-project", "consumer-account");
   assert.equal(available.length, 1);
   assert.equal(available[0].source, "granted");
+});
+
+test("same-project grants enforce account and lifecycle restrictions for character usage", () => {
+  const db = database();
+  const character = create(db);
+  assert.equal(resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account-2"
+  }).source, "owned");
+
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "owner-project",
+    allowedAccountIds: ["owner-account"]
+  }, owner);
+  assert.equal(resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  }).grant.id, grant.id);
+  expectsInvalidUse(() => resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account-2"
+  }));
+  assert.deepEqual(listAvailableCharacters(db, "owner-project", "owner-account-2"), []);
+
+  updateCharacterGrant(db, "owner-project", character.id, grant.id, { status: "revoked" }, owner);
+  expectsInvalidUse(() => resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  }));
 });
 
 test("rejects a current prompt pointer that belongs to another character", () => {

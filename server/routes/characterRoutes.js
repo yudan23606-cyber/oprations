@@ -17,7 +17,8 @@ const {
   updateCharacterGrant,
   listCharacterGrants,
   listAvailableCharacters,
-  resolveCharacterAccess
+  resolveCharacterAccess,
+  isActive
 } = require("../characterAccess");
 const {
   saveCharacterReference,
@@ -276,7 +277,8 @@ function accessContext(db, projectId, characterId, accountId) {
   return {
     consumerProjectId: projectId,
     consumerAccountId: accountId || owned.ownerAccountId,
-    characterId
+    characterId,
+    bypassSelfGrantRestrictions: Boolean(owned)
   };
 }
 
@@ -302,6 +304,8 @@ function rejectGrantedMutation(req, res, cors, user, url, db, projectId, charact
 
 function routeMatches(pathname) {
   return {
+    grantTargetAccounts: pathname.match(/^\/api\/projects\/([^/]+)\/character-grant-targets\/([^/]+)\/accounts$/),
+    grantTargets: pathname.match(/^\/api\/projects\/([^/]+)\/character-grant-targets$/),
     available: pathname.match(/^\/api\/projects\/([^/]+)\/available-characters$/),
     content: pathname.match(/^\/api\/projects\/([^/]+)\/characters\/([^/]+)\/references\/([^/]+)\/content$/),
     referenceItem: pathname.match(/^\/api\/projects\/([^/]+)\/characters\/([^/]+)\/references\/([^/]+)$/),
@@ -325,6 +329,25 @@ async function handleCharacterRoutesUnsafe(req, res, cors, user, url) {
   let db = readDatabase();
   if (!canAccessProject(user, projectId, db)) {
     deny(req, res, cors, user, projectId, `${req.method.toLowerCase()}:character`);
+    return true;
+  }
+
+  if (matches.grantTargets && req.method === "GET") {
+    if (!requireProjectAdmin(req, res, cors, user, projectId, db, "list:character-grant-targets")) return true;
+    sendJson(res, 200, {
+      items: db.projects.map((project) => ({ id: project.id, name: project.name }))
+    }, cors);
+    return true;
+  }
+
+  if (matches.grantTargetAccounts && req.method === "GET") {
+    if (!requireProjectAdmin(req, res, cors, user, projectId, db, "list:character-grant-target-accounts")) return true;
+    const targetProjectId = matches.grantTargetAccounts[2];
+    if (!db.projects.some((project) => project.id === targetProjectId)) throw stableError(404, "Project not found");
+    const items = db.platformAccounts
+      .filter((account) => account.projectId === targetProjectId && isActive(account))
+      .map((account) => ({ id: account.id, accountName: account.accountName }));
+    sendJson(res, 200, { items }, cors);
     return true;
   }
 

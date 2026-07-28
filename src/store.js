@@ -22,6 +22,7 @@ export const state = {
   charactersByProject: {},
   availableCharactersByProject: {},
   characterDetails: {},
+  characterGrantDirectoriesByProject: {},
   projectMembers: [],
   users: [],
   knowledgeBase: [],
@@ -137,6 +138,7 @@ export async function loadBootstrap() {
     charactersByProject: {},
     availableCharactersByProject: {},
     characterDetails: {},
+    characterGrantDirectoriesByProject: {},
     projectMembers: payload.projectMembers || [],
     users: payload.users || [],
     knowledgeBase: payload.knowledgeBase || [],
@@ -224,6 +226,7 @@ export const api = {
 
 export const characterLoadsByProject = new Map();
 export const characterDetailLoads = new Map();
+const characterGrantDirectoryLoads = new Map();
 const latestCharacterDetailRequest = new Map();
 let characterSessionGeneration = 0;
 
@@ -236,13 +239,51 @@ function resetCharacterSessionData() {
   state.charactersByProject = {};
   state.availableCharactersByProject = {};
   state.characterDetails = {};
+  state.characterGrantDirectoriesByProject = {};
   characterLoadsByProject.clear();
   characterDetailLoads.clear();
+  characterGrantDirectoryLoads.clear();
   latestCharacterDetailRequest.clear();
 }
 
 function characterDetailKey(projectId, characterId, accountId) {
   return `${projectId}:${characterId}:${accountId || "owned"}`;
+}
+
+export function loadCharacterGrantDirectory(ownerProjectId, { get = api.get, force = false } = {}) {
+  if (!ownerProjectId) return Promise.reject(new Error("ownerProjectId is required"));
+  if (!force && state.characterGrantDirectoriesByProject[ownerProjectId]) {
+    return Promise.resolve(state.characterGrantDirectoriesByProject[ownerProjectId]);
+  }
+  const inFlight = characterGrantDirectoryLoads.get(ownerProjectId);
+  if (inFlight?.generation === characterSessionGeneration) return inFlight.promise;
+
+  const generation = characterSessionGeneration;
+  const entry = { generation, promise: null };
+  const base = `/api/projects/${ownerProjectId}/character-grant-targets`;
+  const promise = get(base).then(async (response) => {
+    const projects = response.items || [];
+    const accountGroups = await Promise.allSettled(projects.map((project) => get(`${base}/${encodeURIComponent(project.id)}/accounts`)));
+    const directory = {
+      projects,
+      accountsByProject: Object.fromEntries(projects.map((project, index) => [
+        project.id,
+        accountGroups[index]?.status === "fulfilled" ? (accountGroups[index].value?.items || []) : []
+      ])),
+      accountErrorsByProject: Object.fromEntries(projects.flatMap((project, index) => accountGroups[index]?.status === "rejected"
+        ? [[project.id, accountGroups[index].reason?.message || "目标账号加载失败"]]
+        : []))
+    };
+    if (generation === characterSessionGeneration && characterGrantDirectoryLoads.get(ownerProjectId) === entry) {
+      state.characterGrantDirectoriesByProject[ownerProjectId] = directory;
+    }
+    return directory;
+  }).finally(() => {
+    if (characterGrantDirectoryLoads.get(ownerProjectId) === entry) characterGrantDirectoryLoads.delete(ownerProjectId);
+  });
+  entry.promise = promise;
+  characterGrantDirectoryLoads.set(ownerProjectId, entry);
+  return promise;
 }
 
 export function loadProjectCharacters(projectId, { accountIds, get = api.get, force = false } = {}) {

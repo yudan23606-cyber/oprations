@@ -115,7 +115,9 @@ test("M2 character API contracts", async (t) => {
   db.platformAccounts = [
     { id: ownerAccountId, projectId: ownerProjectId, platform: "douyin", accountName: "Owner account", status: "active" },
     { id: consumerAccountId, projectId: consumerProjectId, platform: "wechat", accountName: "Consumer account", status: "active" },
-    { id: "account_unrelated", projectId: unrelatedProjectId, platform: "web", accountName: "Unrelated account", status: "active" }
+    { id: "account_unrelated", projectId: unrelatedProjectId, platform: "web", accountName: "Unrelated account", status: "active" },
+    { id: "account_unrelated_inactive", projectId: unrelatedProjectId, platform: "web", accountName: "Inactive unrelated", status: "inactive" },
+    { id: "account_unrelated_pending", projectId: unrelatedProjectId, platform: "web", accountName: "Pending unrelated", status: "pending" }
   ];
   db.characters = [{
     id: seededCharacterId,
@@ -491,6 +493,33 @@ test("M2 character API contracts", async (t) => {
       sourceVersionId: initialVersion.id,
       expectedCurrentVersionId: secondVersion.id
     })).status, 403);
+  });
+
+  await t.test("owner admins can discover minimal grant targets and active target-account names", async () => {
+    const targetsPath = `/api/projects/${ownerProjectId}/character-grant-targets`;
+    const targets = await request(baseUrl, "GET", targetsPath, tokens.ownerAdmin);
+    assert.equal(targets.status, 200);
+    assert.deepEqual(targets.body.items, [
+      { id: ownerProjectId, name: "Owner" },
+      { id: consumerProjectId, name: "Consumer" },
+      { id: unrelatedProjectId, name: "Unrelated" }
+    ]);
+    assert.equal(JSON.stringify(targets.body).includes("ownerId"), false);
+    assert.equal(JSON.stringify(targets.body).includes("status"), false);
+    assert.equal((await request(baseUrl, "GET", targetsPath, tokens.ownerMember)).status, 403);
+    assert.equal((await request(baseUrl, "GET", targetsPath, tokens.consumer)).status, 403);
+
+    const accounts = await request(
+      baseUrl,
+      "GET",
+      `${targetsPath}/${unrelatedProjectId}/accounts`,
+      tokens.ownerAdmin
+    );
+    assert.equal(accounts.status, 200);
+    assert.deepEqual(accounts.body.items, [{ id: "account_unrelated", accountName: "Unrelated account" }]);
+    assert.equal(JSON.stringify(accounts.body).includes("platform"), false);
+    assert.equal(JSON.stringify(accounts.body).includes("projectId"), false);
+    assert.equal((await request(baseUrl, "GET", `${targetsPath}/missing/accounts`, tokens.ownerAdmin)).status, 404);
   });
 
   await t.test("effective grants expose available character reads but revoked access stays unusable", async () => {
