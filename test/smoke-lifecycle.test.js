@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const { EventEmitter } = require("node:events");
 
 const { createTempDataDir } = require("./helpers/temp-db");
-const { runIsolatedSmoke, stopServer } = require("../server/smoke-test");
+const { cleanupIsolatedSmoke, runIsolatedSmoke, stopServer } = require("../server/smoke-test");
 
 test("isolated smoke removes its DATA_DIR when port initialization fails", async () => {
   const temp = createTempDataDir();
@@ -46,4 +46,53 @@ test("server cleanup escalates termination and waits for confirmed exit", async 
 
   assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
   assert.equal(child.exitCode, 137);
+});
+
+test("spawn error without exit is terminal and still removes the temporary DATA_DIR", async () => {
+  const temp = createTempDataDir();
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {
+    throw new Error("a spawn-failed child must not be killed");
+  };
+
+  try {
+    await assert.rejects(() => runIsolatedSmoke({
+      createDataDir: () => temp.dataDir,
+      reservePort: async () => 18787,
+      startServer: () => {
+        setImmediate(() => child.emit("error", new Error("forced spawn failure without exit")));
+        return child;
+      }
+    }), /forced spawn failure without exit/);
+    assert.equal(fs.existsSync(temp.dataDir), false);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test("cleanup attempts DATA_DIR removal and combines errors when stopping fails", async () => {
+  const temp = createTempDataDir();
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = () => {
+    throw new Error("forced stop failure");
+  };
+  const primaryError = new Error("forced primary failure");
+
+  try {
+    await assert.rejects(
+      () => cleanupIsolatedSmoke({ child, dataDir: temp.dataDir, primaryError }),
+      (error) => error instanceof AggregateError
+        && error.errors.some((item) => /forced primary failure/.test(item.message))
+        && error.errors.some((item) => /forced stop failure/.test(item.message))
+    );
+    assert.equal(fs.existsSync(temp.dataDir), false);
+  } finally {
+    temp.cleanup();
+  }
 });

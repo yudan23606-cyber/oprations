@@ -55,14 +55,43 @@ async function waitForChildExit(child, timeoutMs) {
   });
 }
 
-async function stopServer(child, { gracefulTimeoutMs = 2000, forceTimeoutMs = 2000 } = {}) {
-  if (childHasExited(child)) return;
+async function stopServer(child, {
+  gracefulTimeoutMs = 2000,
+  forceTimeoutMs = 2000,
+  startupFailed = false
+} = {}) {
+  if (startupFailed || childHasExited(child)) return;
   child.kill("SIGTERM");
   if (await waitForChildExit(child, gracefulTimeoutMs)) return;
 
   child.kill("SIGKILL");
   if (await waitForChildExit(child, forceTimeoutMs)) return;
   throw new Error("isolated server did not exit after forced termination");
+}
+
+async function cleanupIsolatedSmoke({ child, dataDir, primaryError = null, startupFailed = false }) {
+  const cleanupErrors = [];
+  try {
+    await stopServer(child, { startupFailed });
+  } catch (error) {
+    cleanupErrors.push(error);
+  }
+
+  if (dataDir) {
+    try {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+  }
+
+  if (cleanupErrors.length) {
+    const errors = [...(primaryError ? [primaryError] : []), ...cleanupErrors];
+    const detail = errors.map((error) => error.message).join("\ncleanup error: ");
+    throw new AggregateError(errors, detail);
+  }
+  if (primaryError) throw primaryError;
 }
 
 function createClient(baseUrl) {
@@ -108,7 +137,8 @@ async function pollJob(client, jobId, token) {
 
 async function runIsolatedSmoke({
   createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m2-smoke-")),
-  reservePort = availablePort
+  reservePort = availablePort,
+  startServer = spawn
 } = {}) {
   let dataDir = "";
   let child = null;
@@ -121,7 +151,7 @@ async function runIsolatedSmoke({
     dataDir = createDataDir();
     const port = await reservePort();
     const baseUrl = `http://127.0.0.1:${port}`;
-    child = spawn(process.execPath, ["server/index.js"], {
+    child = startServer(process.execPath, ["server/index.js"], {
       cwd: ROOT_DIR,
       env: {
         ...process.env,
@@ -363,25 +393,13 @@ async function runIsolatedSmoke({
   } catch (error) {
     primaryError = error;
     error.message = `${error.message}\nserver stdout:\n${stdout}\nserver stderr:\n${stderr}`;
-    throw error;
   } finally {
-    let stopError = null;
-    try {
-      await stopServer(child);
-    } catch (error) {
-      stopError = error;
-    }
-    if (!stopError && dataDir) {
-      fs.rmSync(dataDir, { recursive: true, force: true });
-      assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
-    }
-    if (stopError) {
-      if (primaryError) {
-        primaryError.message += `\ncleanup error: ${stopError.message}`;
-      } else {
-        throw stopError;
-      }
-    }
+    await cleanupIsolatedSmoke({
+      child,
+      dataDir,
+      primaryError,
+      startupFailed: Boolean(childError)
+    });
   }
 }
 
@@ -399,4 +417,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runIsolatedSmoke, stopServer };
+module.exports = { cleanupIsolatedSmoke, runIsolatedSmoke, stopServer };
