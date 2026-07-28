@@ -23,6 +23,7 @@ const {
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
 const { sanitizeSensitive } = require("./sanitize");
+const { runContentRevision } = require("./contentRevision");
 const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
@@ -1694,19 +1695,15 @@ jobs.registerHandler("content.revise", async (job) => {
   const db = readDatabase();
   const original = db.contentItems.find((item) => item.id === originalId);
   if (!original) throw new Error("原内容不存在");
-  const project = db.projects.find((item) => item.id === original.projectId);
-  const topic = db.topics.find((item) => item.id === original.topicId) || { title: original.title, painPoint: "", hook: "", cta: "" };
-  const ai = await buildModelResult({
-    taskType: "文案生成",
-    input: { project, topic, platform: original.platform, revisionNote: note, previousContent: { title: original.title, body: original.body } }
+  const { ai, risk, riskResult, workflow } = await runContentRevision({
+    db, original, note, workflowRunId: job.id
   });
-  const riskText = [ai.output.title, ai.output.body, ai.output.script, ai.output.coverPrompt].filter(Boolean).join("\n");
-  const { risk, modelResult: riskResult } = await assessContentRisk({ project, text: riskText });
   const newContent = {
     id: id("content"),
     projectId: original.projectId,
     topicId: original.topicId,
     workflowId: original.workflowId,
+    workflowRunId: workflow ? job.id : "",
     platform: original.platform,
     contentType: original.contentType,
     title: ai.output.title || original.title,
@@ -1726,8 +1723,10 @@ jobs.registerHandler("content.revise", async (job) => {
     const publishRecord = applyPublishGate(nextDb.settings, newContent);
     nextDb.contentItems.unshift(newContent);
     if (publishRecord) nextDb.publishRecords.unshift(publishRecord);
-    nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, ai));
-    nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, riskResult));
+    if (!workflow) {
+      nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, ai));
+      nextDb.aiCostLogs.unshift(costLogFromResult(original.projectId, riskResult));
+    }
   });
   return { newContentId: newContent.id };
 });
@@ -2186,6 +2185,7 @@ function createCollectionItem(collection, projectId, body, user, database) {
           id: "workflow-create",
           projectId,
           platformAccountIds: resolvedAccounts.platformAccountIds,
+          targetPlatforms,
           characterId: body.characterId
         })
       : null;

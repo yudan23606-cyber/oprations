@@ -18,7 +18,8 @@ const {
   listCharacterReferences,
   deactivateCharacterReference,
   readCharacterReference,
-  characterReferenceRoot
+  characterReferenceRoot,
+  persistCharacterReference
 } = require("../server/characterReferences");
 const { createCharacterGrant } = require("../server/characterAccess");
 
@@ -257,4 +258,41 @@ test("rejects a persisted relative path with a single Windows backslash", () => 
   db.characterReferences[0].relativePath = "assets\\projects\\owner-project\\characters\\" + character.id + "\\" + reference.id + ".png";
 
   assert.throws(() => readCharacterReference(db, context(character), reference.id), (error) => error.statusCode === 400 && /path/i.test(error.message));
+});
+
+test("failed metadata persistence compensates staged and promoted bytes without a cache-visible row", () => {
+  const db = database();
+  const character = create(db);
+  const root = characterReferenceRoot("owner-project", character.id);
+  const transact = (mutator) => {
+    const draft = structuredClone(db);
+    mutator(draft);
+    throw new Error("injected database persistence failure");
+  };
+
+  assert.throws(() => persistCharacterReference(
+    context(character),
+    payload("atomic.png", "image/png", Buffer.from("atomic")),
+    owner,
+    { read: () => db, transact }
+  ), /injected database persistence failure/);
+  assert.deepEqual(db.characterReferences, []);
+  assert.deepEqual(fs.existsSync(root) ? fs.readdirSync(root) : [], []);
+});
+
+test("failed duplicate persistence never deletes a pre-existing deduplicated asset", () => {
+  const db = database();
+  const character = create(db);
+  const input = payload("first.png", "image/png", Buffer.from("deduplicated"));
+  const existing = saveCharacterReference(db, context(character), input, owner);
+  const existingPath = path.join(characterReferenceRoot("owner-project", character.id), `${existing.id}.png`);
+
+  assert.throws(() => persistCharacterReference(
+    context(character),
+    { ...input, filename: "duplicate.png" },
+    owner,
+    { read: () => db, transact: () => { throw new Error("injected duplicate failure"); } }
+  ), /injected duplicate failure/);
+  assert.equal(fs.existsSync(existingPath), true);
+  assert.equal(db.characterReferences.length, 1);
 });

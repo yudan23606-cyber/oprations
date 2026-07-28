@@ -10,6 +10,7 @@ function isSensitiveKey(key) {
     || normalized.endsWith("idtoken")
     || normalized.endsWith("privatekey")
     || normalized.endsWith("clientsecret")
+    || normalized.endsWith("secret")
     || normalized === "secret";
 }
 

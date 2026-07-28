@@ -135,19 +135,30 @@ function ownerMutationAccess(db, context, actor) {
 }
 
 function saveCharacterReference(db, context = {}, input = {}, actor = {}) {
+  const prepared = prepareCharacterReference(db, context, input, actor);
+  try {
+    return commitCharacterReference(db, context, prepared, actor);
+  } catch (error) {
+    compensateCharacterReference(prepared);
+    throw error;
+  }
+}
+
+function prepareCharacterReference(db, context = {}, input = {}, actor = {}) {
   const access = ownerMutationAccess(db, context, actor);
   const { filename, mimeType, referenceType, buffer, fileType } = validateInput(input);
   const references = ensureCollection(db);
   const hash = crypto.createHash("sha256").update(buffer).digest("hex");
   const existing = references.find((reference) => reference.characterId === access.character.id && reference.sha256 === hash);
-  if (existing) return safeReference(existing);
+  if (existing) return { created: false, existingId: existing.id, hash, characterId: access.character.id };
   const activeCount = references.filter((reference) => reference.characterId === access.character.id && reference.status === "active").length;
   if (activeCount >= config.characterReferenceMaxActive) throw invalidUse("maximum active character references reached");
   const referenceId = id("character_reference");
   const root = characterReferenceRoot(ownerCharacter(db, access.character.id).projectId, access.character.id);
   const targetPath = storagePath(root, referenceId, fileType.extension);
+  const stagedPath = storagePath(root, `.staged-${referenceId}-${crypto.randomUUID()}`, "tmp");
   fs.mkdirSync(root, { recursive: true });
-  fs.writeFileSync(targetPath, buffer, { flag: "wx" });
+  fs.writeFileSync(stagedPath, buffer, { flag: "wx" });
   const relativePath = path.relative(config.dataDir, targetPath).split(path.sep).join("/");
   const now = new Date().toISOString();
   const reference = {
@@ -164,8 +175,50 @@ function saveCharacterReference(db, context = {}, input = {}, actor = {}) {
     createdAt: now,
     updatedAt: now
   };
-  references.push(reference);
-  return safeReference(reference);
+  return { created: true, reference, hash, characterId: access.character.id, stagedPath, targetPath, createdTarget: false };
+}
+
+function commitCharacterReference(db, context, prepared, actor) {
+  const access = ownerMutationAccess(db, context, actor);
+  if (access.character.id !== prepared.characterId) throw invalidUse("prepared reference character does not match");
+  const references = ensureCollection(db);
+  const existing = references.find((reference) => reference.characterId === prepared.characterId
+    && (reference.id === prepared.existingId || reference.sha256 === prepared.hash));
+  if (existing) {
+    if (prepared.created) compensateCharacterReference(prepared);
+    return safeReference(existing);
+  }
+  if (!prepared.created) throw invalidUse("deduplicated reference is no longer available");
+  const activeCount = references.filter((reference) => reference.characterId === prepared.characterId
+    && reference.status === "active").length;
+  if (activeCount >= config.characterReferenceMaxActive) throw invalidUse("maximum active character references reached");
+  fs.copyFileSync(prepared.stagedPath, prepared.targetPath, fs.constants.COPYFILE_EXCL);
+  prepared.createdTarget = true;
+  fs.unlinkSync(prepared.stagedPath);
+  references.push(structuredClone(prepared.reference));
+  return safeReference(prepared.reference);
+}
+
+function compensateCharacterReference(prepared) {
+  if (!prepared?.created) return;
+  if (prepared.createdTarget && prepared.targetPath) {
+    try { fs.rmSync(prepared.targetPath, { force: true }); } catch {}
+  }
+  if (prepared.stagedPath) {
+    try { fs.rmSync(prepared.stagedPath, { force: true }); } catch {}
+  }
+}
+
+function persistCharacterReference(context, input, actor, dependencies = {}) {
+  const database = dependencies.read ? dependencies.read() : require("./db").readDatabase();
+  const transact = dependencies.transact || require("./db").transaction;
+  const prepared = prepareCharacterReference(database, context, input, actor);
+  try {
+    return transact((nextDb) => commitCharacterReference(nextDb, context, prepared, actor));
+  } catch (error) {
+    compensateCharacterReference(prepared);
+    throw error;
+  }
 }
 
 function listCharacterReferences(db, context = {}) {
@@ -215,6 +268,7 @@ function readCharacterReference(db, context = {}, referenceId) {
 
 module.exports = {
   saveCharacterReference,
+  persistCharacterReference,
   listCharacterReferences,
   deactivateCharacterReference,
   readCharacterReference,

@@ -21,7 +21,7 @@ const {
   isActive
 } = require("../characterAccess");
 const {
-  saveCharacterReference,
+  persistCharacterReference,
   listCharacterReferences,
   deactivateCharacterReference,
   readCharacterReference
@@ -547,7 +547,12 @@ async function handleCharacterRoutesUnsafe(req, res, cors, user, url) {
     if (rejectGrantedMutation(req, res, cors, user, url, db, projectId, characterId, "create:reference")) return true;
     const context = accessContext(db, projectId, characterId, url.searchParams.get("accountId"));
     const body = referenceInput(await parseJsonBody(req, REFERENCE_BODY_BYTES));
-    const item = runMutation((nextDb) => saveCharacterReference(nextDb, context, body, user));
+    let item;
+    try {
+      item = persistCharacterReference(context, body, user);
+    } catch (error) {
+      normalizeServiceError(error);
+    }
     auditMutation(req, user, "character.reference.create", "characterReference", item.id, projectId, {
       characterId,
       referenceId: item.id,

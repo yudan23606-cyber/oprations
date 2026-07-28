@@ -1,5 +1,7 @@
 const { readDatabase, transaction } = require("./db");
 const jobs = require("./jobs");
+const { validateWorkflowExecutionAccounts } = require("./workflowAi");
+const { validateWorkflowExecutionCharacter } = require("./characterPrompt");
 
 const CHECK_INTERVAL_MS = 60 * 1000;
 
@@ -54,6 +56,7 @@ function checkSchedules(now = new Date()) {
   const due = db.workflows.filter((workflow) => shouldRunNow(workflow, now));
 
   return due.map((workflow) => {
+    validateScheduledWorkflow(db, workflow);
     transaction((nextDb) => {
       const nextWorkflow = nextDb.workflows.find((item) => item.id === workflow.id);
       if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
@@ -71,6 +74,11 @@ function checkSchedules(now = new Date()) {
   });
 }
 
+function validateScheduledWorkflow(db, workflow) {
+  validateWorkflowExecutionAccounts(db, workflow);
+  return validateWorkflowExecutionCharacter(db, workflow, workflow.platformAccountIds?.[0]);
+}
+
 let intervalHandle = null;
 
 function start() {
@@ -83,4 +91,4 @@ function stop() {
   intervalHandle = null;
 }
 
-module.exports = { start, stop, checkSchedules, shouldRunNow, parseDailyTrigger, parseCronTrigger };
+module.exports = { start, stop, checkSchedules, shouldRunNow, parseDailyTrigger, parseCronTrigger, validateScheduledWorkflow };

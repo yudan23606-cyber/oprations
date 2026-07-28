@@ -2,6 +2,7 @@ const { resolveCharacterAccess } = require("./characterAccess");
 const { systemPromptForTask } = require("./modelGateway");
 const crypto = require("node:crypto");
 const { isEnabledStatus } = require("./lifecycle");
+const { executionCharacterSnapshot } = require("./characterSnapshot");
 
 function contextText(value) {
   if (value === undefined || value === null || value === "") return "(none)";
@@ -37,7 +38,7 @@ function selectedAccountId(workflow, accountId) {
     ? [...new Set(workflow.platformAccountIds.filter(Boolean))]
     : [];
   if (ids.length !== 1) throw invalidWorkflowCharacter("A character workflow requires exactly one selected consumer platform account");
-  if (accountId && accountId !== ids[0]) {
+  if (accountId !== undefined && accountId !== null && accountId !== ids[0]) {
     throw invalidWorkflowCharacter("Character execution account must match the selected consumer platform account");
   }
   return ids[0];
@@ -47,12 +48,19 @@ function validateWorkflowExecutionCharacter(db, workflow, accountId, now) {
   if (!workflow?.characterId) return null;
   if (!workflow.id || !workflow.projectId) throw new Error("Workflow identity is required");
   const consumerAccountId = selectedAccountId(workflow, accountId);
-  return resolveCharacterAccess(db, {
+  const access = resolveCharacterAccess(db, {
     characterId: workflow.characterId,
     consumerProjectId: workflow.projectId,
     consumerAccountId,
     now
   });
+  const targets = Array.isArray(workflow.targetPlatforms)
+    ? [...new Set(workflow.targetPlatforms.filter(Boolean))]
+    : [];
+  if (targets.length !== 1 || targets[0] !== access.consumerAccount.platform) {
+    throw invalidWorkflowCharacter("Character workflow target platform must exactly match its selected account platform");
+  }
+  return access;
 }
 
 function resolveWorkflowCharacterSelection(db, workflow, now) {
@@ -62,7 +70,7 @@ function resolveWorkflowCharacterSelection(db, workflow, now) {
   const access = validateWorkflowExecutionCharacter(db, {
     ...workflow,
     id: workflow.id || "workflow-selection"
-  }, "", now);
+  }, undefined, now);
   return {
     characterId: access.character.id,
     characterSnapshot: {
@@ -206,19 +214,7 @@ function characterUsageLog(db, workflow, workflowRunId, accountId, nodeKey, acce
     workflowRunId: workflowRunId || "",
     nodeKey,
     grantId: access.grant?.id || "",
-    snapshot: {
-      schemaVersion: 1,
-      characterId: access.character.id,
-      promptVersionId: access.promptVersion.id,
-      ownerAccountId: access.ownerAccount.id,
-      hasVisualIdentity: Boolean(access.character.visualIdentity
-        && Object.keys(access.character.visualIdentity).length),
-      hasVoiceConfig: Boolean(access.character.voiceConfig
-        && Object.keys(access.character.voiceConfig).length),
-      prohibitedExpressionCount: Array.isArray(access.character.prohibitedExpressions)
-        ? access.character.prohibitedExpressions.length
-        : 0
-    },
+    snapshot: executionCharacterSnapshot(access),
     createdAt: (createdAt instanceof Date ? createdAt : new Date(createdAt)).toISOString()
   };
 }

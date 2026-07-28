@@ -211,6 +211,21 @@ test("M2 migration preserves M1 account creation and workflow-reference counters
   });
 });
 
+test("M2 migration canonicalizes supported localized character lifecycle states idempotently", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.characters = [
+    { id: "enabled-zh", status: "启用", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [], knowledgeRules: [] },
+    { id: "disabled-zh", status: "停用", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [], knowledgeRules: [] },
+    { id: "stopped-zh", status: "已停用", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [], knowledgeRules: [] },
+    { id: "stopped-en", status: "stopped", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [], knowledgeRules: [] }
+  ];
+  const first = migrateDatabase(db);
+  assert.equal(first.normalizedCharacters, 4);
+  assert.deepEqual(db.characters.map((item) => item.status), ["active", "inactive", "inactive", "inactive"]);
+  assert.equal(migrateDatabase(db).normalizedCharacters, 0);
+});
+
 test("migration backs up the original M1 file before writing and reports a zero-mutation rerun", () => {
   const temp = createTempDataDir();
   try {

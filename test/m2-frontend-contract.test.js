@@ -170,6 +170,85 @@ test("workflow form serialization sends only the stable character id", async () 
   assert.equal(Object.hasOwn(payload, "promptSnapshot"), false);
 });
 
+test("workflow edit preloads stable ids, preserves valid roles, clears revoked roles, and locks the account platform", async () => {
+  const {
+    createWorkflowCharacterSelector,
+    syncCharacterWorkflowPlatforms,
+    workflowCharacterPatchPayload,
+    workflowEditDefaults,
+    workflowPayloadFromFormData
+  } = await importBrowserModule("src/views/workflows.js");
+  const account = { value: "account-one", checked: true };
+  const other = { value: "account-two", checked: false };
+  const wechat = { value: "wechat", checked: false, disabled: false };
+  const web = { value: "web", checked: true, disabled: false };
+  const accounts = [
+    { id: "account-one", platform: "wechat" },
+    { id: "account-two", platform: "web" }
+  ];
+  assert.equal(syncCharacterWorkflowPlatforms([account, other], [wechat, web], accounts), "wechat");
+  assert.deepEqual([wechat.checked, web.checked, wechat.disabled, web.disabled], [true, false, true, true]);
+
+  const defaults = workflowEditDefaults({
+    id: "workflow-one", name: "Existing", platformAccountIds: ["account-one"],
+    targetPlatforms: ["wechat"], characterId: "character-current"
+  });
+  assert.deepEqual(defaults, {
+    workflowId: "workflow-one", name: "Existing", platformAccountIds: ["account-one"],
+    targetPlatforms: ["wechat"], characterId: "character-current"
+  });
+
+  const select = { disabled: false, value: "", innerHTML: "" };
+  const status = { textContent: "" };
+  let available = [{ character: { id: "character-current", name: "Current" }, ownerAccount: { accountName: "Owner" } }];
+  const selector = createWorkflowCharacterSelector({
+    projectId: "project-one", accountInputs: [account, other], select, status,
+    initialCharacterId: defaults.characterId,
+    loadCharacters: async () => available
+  });
+  await selector.refresh();
+  assert.equal(select.value, "character-current");
+
+  available = [];
+  await selector.refresh();
+  assert.equal(select.value, "");
+  assert.match(status.textContent, /不可用|移除/);
+
+  selector.clearSelection();
+  const cleared = workflowPayloadFromFormData(new URLSearchParams([
+    ["name", "Existing"], ["platformAccountIds", "account-one"], ["targetPlatforms", "wechat"], ["characterId", ""]
+  ]));
+  assert.equal(cleared.characterId, "");
+  assert.deepEqual(workflowCharacterPatchPayload({
+    ...cleared, name: "must not patch", nodeAiConfig: { attacker: true }
+  }), {
+    platformAccountIds: ["account-one"], targetPlatforms: ["wechat"], characterId: ""
+  });
+
+  account.checked = false;
+  other.checked = true;
+  assert.equal(syncCharacterWorkflowPlatforms([account, other], [wechat, web], accounts), "web");
+  assert.deepEqual([wechat.checked, web.checked], [false, true]);
+});
+
+test("workflow rows expose an edit action that PATCHes instead of recreating the workflow", () => {
+  const source = fs.readFileSync(path.join(root, "src", "views", "workflows.js"), "utf8");
+  assert.match(source, /data-edit-workflow/);
+  assert.match(source, /api\.patch\(`\/api\/projects\/\$\{project\.id\}\/workflows\/\$\{editingWorkflow\.id\}`/);
+});
+
+test("character status presentation fails closed for localized inactive and unknown states", async () => {
+  const { characterStatusState } = await importBrowserModule("src/views/characterStatus.js");
+  for (const status of ["inactive", "disabled", "stopped", "停用", "已停用"]) {
+    assert.deepEqual(characterStatusState(status), {
+      active: false, known: true, label: "停用", className: "red"
+    });
+  }
+  assert.deepEqual(characterStatusState("unexpected"), {
+    active: false, known: false, label: "状态异常", className: "red"
+  });
+});
+
 test("character lists deduplicate concurrent project loads, isolate project switches, and retry failures", async () => {
   const store = await importBrowserModule("src/store.js");
   const calls = [];

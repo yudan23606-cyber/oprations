@@ -32,6 +32,26 @@ function selectedAccountIds(accountInputs) {
   return accountInputs.filter((input) => input.checked).map((input) => input.value);
 }
 
+export function syncCharacterWorkflowPlatforms(accountInputs, platformInputs, platformAccounts) {
+  const ids = selectedAccountIds(accountInputs);
+  const account = ids.length === 1 ? platformAccounts.find((item) => item.id === ids[0]) : null;
+  for (const input of platformInputs) {
+    if (account) input.checked = input.value === account.platform;
+    input.disabled = Boolean(account);
+  }
+  return account?.platform || "";
+}
+
+export function workflowEditDefaults(workflow) {
+  return {
+    workflowId: workflow?.id || "",
+    name: workflow?.name || "",
+    platformAccountIds: Array.isArray(workflow?.platformAccountIds) ? [...workflow.platformAccountIds] : [],
+    targetPlatforms: Array.isArray(workflow?.targetPlatforms) ? [...workflow.targetPlatforms] : [],
+    characterId: workflow?.characterId || ""
+  };
+}
+
 function characterOption(item) {
   const character = item?.character || {};
   const ownerAccount = item?.ownerAccount || {};
@@ -44,9 +64,11 @@ export function createWorkflowCharacterSelector({
   select,
   status,
   retry,
+  initialCharacterId = "",
   loadCharacters = loadWorkflowCharacters
 }) {
   let requestGeneration = 0;
+  let preferredCharacterId = initialCharacterId;
 
   function setRetryVisible(visible) {
     if (retry) retry.hidden = !visible;
@@ -65,7 +87,7 @@ export function createWorkflowCharacterSelector({
     }
 
     const accountId = accountIds[0];
-    const selectedCharacterId = select.value;
+    const selectedCharacterId = select.value || preferredCharacterId;
     select.disabled = true;
     select.innerHTML = '<option value="">角色加载中…</option>';
     status.textContent = "正在加载该账号可用的角色";
@@ -82,9 +104,13 @@ export function createWorkflowCharacterSelector({
         '<option value="">不使用角色</option>',
         ...items.map(characterOption)
       ].join("");
-      select.value = availableIds.has(selectedCharacterId) ? selectedCharacterId : "";
+      const preserved = availableIds.has(selectedCharacterId);
+      select.value = preserved ? selectedCharacterId : "";
+      preferredCharacterId = preserved ? selectedCharacterId : "";
       select.disabled = false;
-      status.textContent = items.length ? `可用角色 ${items.length} 个` : "该账号暂无可用角色";
+      status.textContent = selectedCharacterId && !preserved
+        ? "当前角色已撤销或不可用；保存后将移除角色"
+        : (items.length ? `可用角色 ${items.length} 个` : "该账号暂无可用角色");
       setRetryVisible(false);
       return items;
     } catch (error) {
@@ -99,8 +125,14 @@ export function createWorkflowCharacterSelector({
     }
   }
 
+  function clearSelection() {
+    requestGeneration += 1;
+    preferredCharacterId = "";
+    select.value = "";
+  }
+
   retry?.addEventListener("click", () => refresh().catch(() => {}));
-  return { refresh };
+  return { refresh, clearSelection };
 }
 
 export function workflowPayloadFromFormData(formData) {
@@ -112,6 +144,10 @@ export function workflowPayloadFromFormData(formData) {
   data.topicSources = formData.getAll("topicSources");
   data.materialSources = formData.getAll("materialSources");
   data.platformAccountIds = formData.getAll("platformAccountIds");
+  if (!data.targetPlatforms.length && data.platformAccountIds.length === 1) {
+    const selectedAccount = state.platformAccounts.find((item) => item.id === data.platformAccountIds[0]);
+    if (selectedAccount?.platform) data.targetPlatforms = [selectedAccount.platform];
+  }
   data.characterId = formData.get("characterId") || "";
   data.reviewTopic = formData.has("reviewTopic");
   data.reviewMaterial = formData.has("reviewMaterial");
@@ -125,16 +161,27 @@ export function workflowPayloadFromFormData(formData) {
   return data;
 }
 
-export function renderWorkflows(root) {
+export function workflowCharacterPatchPayload(payload) {
+  return {
+    platformAccountIds: Array.isArray(payload?.platformAccountIds) ? [...payload.platformAccountIds] : [],
+    targetPlatforms: Array.isArray(payload?.targetPlatforms) ? [...payload.targetPlatforms] : [],
+    characterId: payload?.characterId || ""
+  };
+}
+
+export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
   const project = currentProject();
   if (!project) {
     root.innerHTML = `<div class="empty-state">请先选择一个项目。</div>`;
     return;
   }
   const workflows = state.workflows.filter((item) => item.projectId === project.id);
+  const editingWorkflow = workflows.find((item) => item.id === editingWorkflowId) || null;
+  const editDefaults = workflowEditDefaults(editingWorkflow);
   const runs = state.workflowRuns.filter((item) => item.projectId === project.id);
   const materials = state.materialPacks.filter((item) => item.projectId === project.id);
   const platformAccounts = state.platformAccounts.filter((item) => item.projectId === project.id && !["inactive", "disabled", "停用", "已停用"].includes(String(item.status || "").toLowerCase()));
+  const displayPlatforms = [...new Set([...PLATFORMS, ...platformAccounts.map((item) => item.platform).filter(Boolean)])];
   const exceptions = state.exceptionTasks.filter((item) => item.projectId === project.id && item.status !== "已处理");
   const topics = state.topics.filter((item) => item.projectId === project.id && !["已删除", "已拒绝", "已废弃"].includes(item.status));
 
@@ -147,12 +194,12 @@ export function renderWorkflows(root) {
     </div>
     <div class="two-col">
       <section class="form-card">
-        <h2>新建工作流模板</h2>
+        <h2>${editingWorkflow ? "编辑工作流角色与账号" : "新建工作流模板"}</h2>
         <form class="form-grid" id="workflowForm">
           <h3 class="wide">平台账号（按项目筛选）</h3>
           <div class="check-grid wide" data-platform-account-selector>
             ${platformAccounts.length
-              ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
+              ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" ${editDefaults.platformAccountIds.includes(account.id) ? "checked" : ""} /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
               : `<span class="small muted">当前项目暂无启用的平台账号，请先在项目空间创建账号。</span>`}
           </div>
           <label class="wide">工作流角色
@@ -168,16 +215,16 @@ export function renderWorkflows(root) {
           ${nodeModelSelector("review", "审核模型", "review")}
           ${nodeModelSelector("retro", "复盘模型", "reasoning")}
           <h3 class="wide">步骤1：基础信息</h3>
-          <label class="wide">工作流名称<input name="name" required value="${esc(project.name)} 标准运营工作流" /></label>
-          <label>工作流用途<select name="purpose">${PURPOSES.map((item) => `<option>${item}</option>`).join("")}</select></label>
-          <label>运行模式<select name="runMode">${RUN_MODES.map((item) => `<option ${item === "半自动" ? "selected" : ""}>${item}</option>`).join("")}</select></label>
-          <label class="wide">说明<input name="description" placeholder="选题、素材、成品、审核、发布闭环" /></label>
-          <label class="wide">标签<input name="tags" placeholder="日常运营, 多平台" /></label>
+          <label class="wide">工作流名称<input name="name" required value="${esc(editingWorkflow?.name || `${project.name} 标准运营工作流`)}" /></label>
+          <label>工作流用途<select name="purpose">${PURPOSES.map((item) => `<option ${item === editingWorkflow?.purpose ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+          <label>运行模式<select name="runMode">${RUN_MODES.map((item) => `<option ${item === (editingWorkflow?.runMode || "半自动") ? "selected" : ""}>${item}</option>`).join("")}</select></label>
+          <label class="wide">说明<input name="description" value="${esc(editingWorkflow?.description || "")}" placeholder="选题、素材、成品、审核、发布闭环" /></label>
+          <label class="wide">标签<input name="tags" value="${esc(editingWorkflow?.tags || "")}" placeholder="日常运营, 多平台" /></label>
 
           <h3 class="wide">步骤2：项目、平台与账号</h3>
           <label class="wide">目标平台
             <div class="check-grid">
-              ${PLATFORMS.map((p, i) => `<label class="checkline"><input type="checkbox" name="targetPlatforms" value="${p}" ${i < 3 ? "checked" : ""} /> ${p}</label>`).join("")}
+              ${displayPlatforms.map((p, i) => `<label class="checkline"><input type="checkbox" name="targetPlatforms" value="${esc(p)}" ${(editingWorkflow ? editDefaults.targetPlatforms.includes(p) : i < 3) ? "checked" : ""} /> ${esc(p)}</label>`).join("")}
             </div>
           </label>
 
@@ -226,7 +273,7 @@ export function renderWorkflows(root) {
           <label>重试间隔（分钟）<input name="retryIntervalMinutes" type="number" min="1" value="10" /></label>
           <label class="checkline"><input name="notifyAdmin" type="checkbox" checked /> 失败后通知管理员</label>
 
-          <button class="primary wide" type="submit">确认并创建模板</button>
+          <div class="button-row wide"><button class="primary" type="submit">${editingWorkflow ? "保存工作流修改" : "确认并创建模板"}</button>${editingWorkflow ? `<button class="secondary" type="button" data-cancel-workflow-edit>取消编辑</button>` : ""}</div>
         </form>
       </section>
       <section class="card stack">
@@ -260,33 +307,51 @@ export function renderWorkflows(root) {
 
   const workflowForm = root.querySelector("#workflowForm");
   const accountInputs = [...workflowForm.querySelectorAll('input[name="platformAccountIds"]')];
+  const platformInputs = [...workflowForm.querySelectorAll('input[name="targetPlatforms"]')];
   const characterSelector = createWorkflowCharacterSelector({
     projectId: project.id,
     accountInputs,
     select: workflowForm.querySelector("[data-workflow-character]"),
     status: workflowForm.querySelector("[data-workflow-character-status]"),
-    retry: workflowForm.querySelector("[data-workflow-character-retry]")
+    retry: workflowForm.querySelector("[data-workflow-character-retry]"),
+    initialCharacterId: editDefaults.characterId
   });
   accountInputs.forEach((input) => input.addEventListener("change", () => {
+    characterSelector.clearSelection();
+    syncCharacterWorkflowPlatforms(accountInputs, platformInputs, platformAccounts);
     characterSelector.refresh().catch(() => {});
   }));
+  syncCharacterWorkflowPlatforms(accountInputs, platformInputs, platformAccounts);
+  if (accountInputs.filter((input) => input.checked).length === 1) characterSelector.refresh().catch(() => {});
 
   workflowForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const data = workflowPayloadFromFormData(formData);
+    const fullPayload = workflowPayloadFromFormData(formData);
+    const data = editingWorkflow ? workflowCharacterPatchPayload(fullPayload) : fullPayload;
     try {
-      const response = await api.post(`/api/projects/${project.id}/workflows`, data);
-      state.workflows.unshift(response.item);
+      const response = editingWorkflow
+        ? await api.patch(`/api/projects/${project.id}/workflows/${editingWorkflow.id}`, data)
+        : await api.post(`/api/projects/${project.id}/workflows`, data);
+      if (editingWorkflow) {
+        const index = state.workflows.findIndex((item) => item.id === editingWorkflow.id);
+        if (index >= 0) state.workflows[index] = response.item;
+      } else {
+        state.workflows.unshift(response.item);
+      }
       form.reset();
       renderWorkflows(root);
     } catch (error) {
-      alert(`创建失败：${error.message}`);
+      alert(`${editingWorkflow ? "保存" : "创建"}失败：${error.message}`);
     }
   });
 
   root.querySelectorAll("[data-run]").forEach((btn) => btn.addEventListener("click", () => runWorkflow(btn.dataset.run, root)));
+  root.querySelectorAll("[data-edit-workflow]").forEach((btn) => btn.addEventListener("click", () => {
+    renderWorkflows(root, { editingWorkflowId: btn.dataset.editWorkflow });
+  }));
+  root.querySelector("[data-cancel-workflow-edit]")?.addEventListener("click", () => renderWorkflows(root));
 }
 
 function workflowRow(item) {
@@ -298,7 +363,7 @@ function workflowRow(item) {
       <td>${esc(item.runMode || "半自动")}</td>
       <td><span class="tag ${statusClass}">${esc(item.status)}</span></td>
       <td>${esc(item.auditSummary || "未运行")}</td>
-      <td><button class="secondary" type="button" data-run="${esc(item.id)}">立即运行/继续</button></td>
+      <td><div class="button-row"><button class="secondary" type="button" data-edit-workflow="${esc(item.id)}">编辑角色</button><button class="secondary" type="button" data-run="${esc(item.id)}">立即运行/继续</button></div></td>
     </tr>
   `;
 }

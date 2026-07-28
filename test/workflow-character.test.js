@@ -12,6 +12,8 @@ const {
 } = require("../server/characterPrompt");
 const { executeWorkflowNode } = require("../server/workflowAi");
 const { callRealModel } = require("../server/modelGateway");
+const { runContentRevision } = require("../server/contentRevision");
+const { validateScheduledWorkflow } = require("../server/scheduler");
 const { createTempDataDir } = require("./helpers/temp-db");
 
 function model(id) {
@@ -133,6 +135,20 @@ function fixtureDb() {
         title: "Consumer knowledge",
         content: "CONSUMER KNOWLEDGE",
         status: "enabled"
+      },
+      {
+        id: "knowledge-consumer-disabled-zh",
+        projectId: "consumer-project",
+        title: "DISABLED CHINESE KNOWLEDGE",
+        content: "DISABLED CHINESE KNOWLEDGE MUST NOT REACH MODEL",
+        status: "停用"
+      },
+      {
+        id: "knowledge-consumer-stopped-zh",
+        projectId: "consumer-project",
+        title: "STOPPED CHINESE KNOWLEDGE",
+        content: "STOPPED CHINESE KNOWLEDGE MUST NOT REACH MODEL",
+        status: "已停用"
       }
     ],
     aiModels: [model("owner-model"), model("consumer-model")],
@@ -148,7 +164,8 @@ function fixtureDb() {
         projectId: "consumer-project",
         accountId: "consumer-account",
         defaults: {
-          text_generation: { primaryModelId: "consumer-model", retryCount: 0 }
+          text_generation: { primaryModelId: "consumer-model", retryCount: 0 },
+          review: { primaryModelId: "consumer-model", retryCount: 0 }
         }
       }
     ],
@@ -164,6 +181,7 @@ function characterWorkflow(overrides = {}) {
     id: "workflow-1",
     projectId: "consumer-project",
     platformAccountIds: ["consumer-account"],
+    targetPlatforms: ["wechat"],
     platformAccounts: [{
       accountId: "consumer-account",
       platform: "wechat",
@@ -295,6 +313,20 @@ test("resolves the current character version and access at workflow execution ti
   );
 });
 
+test("character workflow selection and runtime require the sole target platform to match its account", () => {
+  const db = fixtureDb();
+  for (const targetPlatforms of [[], ["web"], ["wechat", "web"]]) {
+    assert.throws(() => resolveWorkflowCharacterSelection(db, characterWorkflow({ targetPlatforms })), /platform/i);
+  }
+  assert.throws(
+    () => validateWorkflowExecutionCharacter(db, characterWorkflow(), ""),
+    /execution account/i
+  );
+  assert.equal(resolveWorkflowCharacterSelection(db, characterWorkflow()).characterId, "character-1");
+  assert.throws(() => validateScheduledWorkflow(db, characterWorkflow({ targetPlatforms: ["web"] })), /platform/i);
+  assert.equal(validateScheduledWorkflow(db, characterWorkflow()).character.id, "character-1");
+});
+
 test("uses consumer knowledge, brand, account model config, and writes one sanitized usage snapshot", async () => {
   const db = fixtureDb();
   const requests = [];
@@ -304,7 +336,7 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
     db,
     workflow: characterWorkflow(),
     workflowRunId: "run-1",
-    accountId: "",
+    accountId: "consumer-account",
     nodeKey: "content",
     taskType: "copy",
     capability: "text_generation",
@@ -334,6 +366,8 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
   assert.match(requests[0].systemContext, /"title"/);
   assert.doesNotMatch(requests[0].systemContext, /OWNER KNOWLEDGE MUST NOT LEAK/);
   assert.doesNotMatch(requests[0].systemContext, /OWNER BRAND MUST NOT LEAK/);
+  assert.doesNotMatch(requests[0].systemContext, /DISABLED CHINESE KNOWLEDGE/);
+  assert.doesNotMatch(requests[0].systemContext, /STOPPED CHINESE KNOWLEDGE/);
   assert.equal(JSON.stringify(requests[0].input).includes("OWNER KNOWLEDGE MUST NOT LEAK"), false);
   assert.equal(JSON.stringify(requests[0].input).includes("OWNER BRAND MUST NOT LEAK"), false);
   assert.equal(requests[0].input.project.id, "consumer-project");
@@ -364,7 +398,7 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
     grantId: "grant-1"
   });
   const serializedUsage = JSON.stringify(usage);
-  assert.equal(serializedUsage.includes("CHARACTER PROMPT"), false);
+  assert.equal(serializedUsage.includes("CHARACTER PROMPT V1"), true);
   assert.equal(serializedUsage.includes("voice-secret"), false);
   assert.equal(serializedUsage.includes("portrait.png"), false);
   assert.equal(serializedUsage.includes("private"), false);
@@ -377,9 +411,17 @@ test("uses consumer knowledge, brand, account model config, and writes one sanit
     characterId: "character-1",
     promptVersionId: "prompt-v1",
     ownerAccountId: "owner-account",
-    hasVisualIdentity: true,
-    hasVoiceConfig: true,
-    prohibitedExpressionCount: 1
+    characterName: "Helpful expert",
+    prompt: "CHARACTER PROMPT V1",
+    visualIdentity: {
+      appearance: "calm",
+      clothing: "portrait final.svg"
+    },
+    voiceConfig: {
+      provider: ".voice",
+      style: "warm"
+    },
+    prohibitedExpressions: ["never promise"]
   });
 });
 
@@ -601,6 +643,83 @@ test("legacy workflows preserve the M1 request and create no character usage", a
   assert.equal(db.characterUsageLogs.length, 0);
 });
 
+test("content revision with a workflow revalidates grants and uses character nodes for generation and review", async () => {
+  const db = fixtureDb();
+  const workflow = characterWorkflow();
+  db.workflows = [workflow];
+  db.contentItems = [{
+    id: "content-original", projectId: "consumer-project", topicId: "topic-1",
+    workflowId: workflow.id, platform: "wechat", contentType: "article",
+    title: "Old title", body: "Old body"
+  }];
+  db.topics = [{ id: "topic-1", projectId: "consumer-project", title: "Topic" }];
+  const attempts = [];
+  const executeNode = (options) => executeWorkflowNode({
+    ...options,
+    persistDatabase: () => {},
+    invoke: async (selectedModel, request) => {
+      attempts.push({ nodeKey: options.nodeKey, selectedModel: selectedModel.id, request });
+      return options.nodeKey === "content"
+        ? { output: { title: "Revised", body: "Safe body" }, usage: { total_tokens: 3 } }
+        : { output: { riskLevel: "低风险", summary: "safe" }, usage: { total_tokens: 2 } };
+    }
+  });
+
+  const result = await runContentRevision({
+    db, original: db.contentItems[0], note: "make it clearer", workflowRunId: "revision-job-1"
+  }, { executeNode });
+
+  assert.equal(result.workflow.id, workflow.id);
+  assert.deepEqual(attempts.map((item) => item.nodeKey), ["content", "review"]);
+  assert.deepEqual(attempts.map((item) => item.selectedModel), ["consumer-model", "consumer-model"]);
+  assert.match(attempts[0].request.systemContext, /CHARACTER PROMPT V1/);
+  assert.match(attempts[1].request.systemContext, /CHARACTER PROMPT V1/);
+  assert.equal(db.characterUsageLogs.length, 2);
+  assert.deepEqual(new Set(db.characterUsageLogs.map((item) => item.workflowRunId)), new Set(["revision-job-1"]));
+
+  const revokedDb = fixtureDb();
+  revokedDb.workflows = [workflow];
+  revokedDb.characterGrants[0].status = "revoked";
+  let invoked = 0;
+  await assert.rejects(runContentRevision({
+    db: revokedDb, original: db.contentItems[0], note: "retry", workflowRunId: "revision-job-revoked"
+  }, {
+    executeNode: (options) => executeWorkflowNode({
+      ...options,
+      persistDatabase: () => {},
+      invoke: async () => { invoked += 1; return { output: {} }; }
+    })
+  }), /grant/i);
+  assert.equal(invoked, 0);
+  assert.equal(revokedDb.characterUsageLogs.length, 0);
+});
+
+test("content revision uses the legacy direct path only when content has no workflow", async () => {
+  const db = fixtureDb();
+  db.topics = [];
+  const original = {
+    id: "legacy-content", projectId: "consumer-project", topicId: "missing",
+    workflowId: "", platform: "wechat", title: "Old", body: "Body"
+  };
+  let directCalls = 0;
+  const result = await runContentRevision({ db, original, note: "legacy", workflowRunId: "legacy-revise" }, {
+    directGenerate: async () => {
+      directCalls += 1;
+      return { output: { title: "Legacy revised", body: "Legacy body" }, source: "mock" };
+    },
+    directReview: async () => {
+      directCalls += 1;
+      return { risk: { level: "低风险", summary: "safe", hits: [] }, modelResult: { source: "mock" } };
+    }
+  });
+  assert.equal(result.workflow, null);
+  assert.equal(directCalls, 2);
+
+  await assert.rejects(runContentRevision({
+    db, original: { ...original, workflowId: "missing-workflow" }, note: "unsafe fallback", workflowRunId: "missing"
+  }), /工作流不存在/);
+});
+
 test("the default workflow persistence writes character usage to disk", () => {
   const temp = createTempDataDir();
   try {
@@ -748,7 +867,7 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
   );
 
   const created = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
-    name: "Character workflow", platformAccountIds: ["workflow-consumer-account"],
+    name: "Character workflow", platformAccountIds: ["workflow-consumer-account"], targetPlatforms: ["wechat"],
     characterId: "workflow-granted-character",
     characterSnapshot: { name: "Forged", ownerAccountId: "forged", promptVersionId: "forged" },
     promptSnapshot: "must not persist"
@@ -759,6 +878,13 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
     name: "Granted Character", ownerAccountId: "workflow-owner-account", promptVersionId: "workflow-prompt-1"
   });
   assert.equal(Object.hasOwn(created.body.item, "promptSnapshot"), false);
+
+  const mismatchedCreate = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
+    name: "Mismatched character workflow", platformAccountIds: ["workflow-consumer-account"],
+    targetPlatforms: ["web"], characterId: "workflow-granted-character"
+  });
+  assert.equal(mismatchedCreate.status, 400);
+  assert.match(mismatchedCreate.body.error, /platform/i);
 
   const accountFirst = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
     name: "Invalid account first", platformAccountIds: ["account-does-not-exist"],
@@ -778,6 +904,12 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
   assert.deepEqual(refreshedSnapshot.body.item.characterSnapshot, {
     name: "Granted Character", ownerAccountId: "workflow-owner-account", promptVersionId: "workflow-prompt-1"
   });
+
+  const mismatchedPatch = await apiRequest(baseUrl, "PATCH",
+    `/api/projects/workflow-consumer-project/workflows/${created.body.item.id}`, token,
+    { targetPlatforms: ["web"] });
+  assert.equal(mismatchedPatch.status, 400);
+  assert.match(mismatchedPatch.body.error, /platform/i);
 
   const invalidSwitch = await apiRequest(baseUrl, "PATCH",
     `/api/projects/workflow-consumer-project/workflows/${created.body.item.id}`, token,
@@ -807,4 +939,30 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
   });
   assert.equal(legacy.status, 201);
   assert.equal(Boolean(legacy.body.item.characterId), false);
+
+  const uploaded = await apiRequest(baseUrl, "POST",
+    "/api/projects/workflow-owner-project/characters/workflow-granted-character/references", token, {
+      filename: "deletion-proof.png", mimeType: "image/png", referenceType: "identity",
+      contentBase64: Buffer.from("deletion-proof").toString("base64")
+    });
+  assert.equal(uploaded.status, 201);
+  const deletionWorkflow = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
+    name: "Owner deletion workflow", platformAccountIds: ["workflow-consumer-account"],
+    targetPlatforms: ["wechat"], characterId: "workflow-granted-character"
+  });
+  assert.equal(deletionWorkflow.status, 201);
+  const executionCountBeforeDelete = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8")).aiExecutionLogs.length;
+
+  const deletedOwner = await apiRequest(baseUrl, "DELETE", "/api/projects/workflow-owner-project", token);
+  assert.equal(deletedOwner.status, 200);
+  assert.equal((await apiRequest(baseUrl, "GET",
+    "/api/projects/workflow-consumer-project/characters/workflow-granted-character?accountId=workflow-consumer-account", token)).status >= 400, true);
+  assert.equal((await apiRequest(baseUrl, "GET",
+    "/api/projects/workflow-consumer-project/characters/workflow-granted-character/references?accountId=workflow-consumer-account", token)).status >= 400, true);
+  assert.equal((await apiRequest(baseUrl, "GET",
+    `/api/projects/workflow-consumer-project/characters/workflow-granted-character/references/${uploaded.body.item.id}/content?accountId=workflow-consumer-account`, token)).status >= 400, true);
+  assert.equal((await apiRequest(baseUrl, "POST", `/api/workflows/${deletionWorkflow.body.item.id}/run`, token, {})).status >= 400, true);
+  const afterDelete = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(afterDelete.aiExecutionLogs.length, executionCountBeforeDelete);
+  assert.equal(fs.existsSync(path.join(temp.dataDir, "assets", "projects", "workflow-owner-project")), false);
 });
