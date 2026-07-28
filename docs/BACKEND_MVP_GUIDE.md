@@ -534,6 +534,9 @@ node server/migrate.js
 
 ```json
 {
+  "ok": true,
+  "createdAccounts": 0,
+  "backfilledReferences": 0,
   "createdCharacterCollections": 5,
   "normalizedCharacters": 0,
   "repairedPromptPointers": 0,
@@ -541,7 +544,7 @@ node server/migrate.js
 }
 ```
 
-再次执行时三个变更计数必须均为 `0`。迁移保留全部 M1 数据；旧工作流不会新增 `characterId` 或角色快照。回滚步骤：停止后端；保存当前数据库用于排查；将首次迁移输出的备份复制回 `DATA_DIR/ops-platform-db.json`；确认参考文件目录与该备份时间点一致；单进程启动后执行健康检查与 smoke。
+`ok`、`createdAccounts`、`backfilledReferences` 和 `backupPath` 是既有 M1 运维契约；M2 只追加三个角色迁移计数，不替换旧字段。再次执行时 `createdAccounts`、`backfilledReferences`、`createdCharacterCollections`、`normalizedCharacters`、`repairedPromptPointers` 五个变更计数必须均为 `0`。迁移保留全部 M1 数据；旧工作流不会新增 `characterId` 或角色快照。回滚步骤：停止后端；保存当前数据库用于排查；将首次迁移输出的备份复制回 `DATA_DIR/ops-platform-db.json`；确认参考文件目录与该备份时间点一致；单进程启动后执行健康检查与 smoke。
 
 ### 15.4 环境变量与部署限制
 

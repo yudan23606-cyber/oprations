@@ -3,7 +3,6 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
-const { once } = require("node:events");
 const { spawn } = require("node:child_process");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -21,9 +20,12 @@ async function availablePort() {
   });
 }
 
-async function waitForServer(baseUrl, child) {
+async function waitForServer(baseUrl, child, childFailure = () => null) {
   for (let attempt = 0; attempt < 160; attempt += 1) {
-    if (child.exitCode !== null) throw new Error(`isolated server exited with ${child.exitCode}`);
+    if (childFailure()) throw childFailure();
+    if (childHasExited(child)) {
+      throw new Error(`isolated server exited with ${child.exitCode ?? child.signalCode}`);
+    }
     try {
       const response = await fetch(`${baseUrl}/api/health`);
       if (response.ok) return;
@@ -33,13 +35,34 @@ async function waitForServer(baseUrl, child) {
   throw new Error("isolated server did not become ready");
 }
 
-async function stopServer(child) {
-  if (!child || child.exitCode !== null) return;
-  child.kill();
-  await Promise.race([
-    once(child, "exit"),
-    new Promise((resolve) => setTimeout(resolve, 2000))
-  ]);
+function childHasExited(child) {
+  return !child || child.exitCode != null || child.signalCode != null;
+}
+
+async function waitForChildExit(child, timeoutMs) {
+  if (childHasExited(child)) return true;
+  return new Promise((resolve) => {
+    let timer;
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    child.once("exit", onExit);
+    timer = setTimeout(() => {
+      child.removeListener("exit", onExit);
+      resolve(childHasExited(child));
+    }, timeoutMs);
+  });
+}
+
+async function stopServer(child, { gracefulTimeoutMs = 2000, forceTimeoutMs = 2000 } = {}) {
+  if (childHasExited(child)) return;
+  child.kill("SIGTERM");
+  if (await waitForChildExit(child, gracefulTimeoutMs)) return;
+
+  child.kill("SIGKILL");
+  if (await waitForChildExit(child, forceTimeoutMs)) return;
+  throw new Error("isolated server did not exit after forced termination");
 }
 
 function createClient(baseUrl) {
@@ -83,32 +106,41 @@ async function pollJob(client, jobId, token) {
   throw new Error(`workflow job timed out: ${jobId}`);
 }
 
-async function runIsolatedSmoke() {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m2-smoke-"));
-  const port = await availablePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, ["server/index.js"], {
-    cwd: ROOT_DIR,
-    env: {
-      ...process.env,
-      DATA_DIR: dataDir,
-      PORT: String(port),
-      AI_PROVIDER: "mock",
-      AI_API_KEY: "",
-      OPENAI_API_KEY: "",
-      DEEPSEEK_API_KEY: "",
-      DOUBAO_API_KEY: ""
-    },
-    stdio: ["ignore", "pipe", "pipe"]
-  });
+async function runIsolatedSmoke({
+  createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m2-smoke-")),
+  reservePort = availablePort
+} = {}) {
+  let dataDir = "";
+  let child = null;
+  let childError = null;
   let stdout = "";
   let stderr = "";
-  child.stdout.on("data", (chunk) => { stdout += chunk; });
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
-  const client = createClient(baseUrl);
+  let primaryError = null;
 
   try {
-    await waitForServer(baseUrl, child);
+    dataDir = createDataDir();
+    const port = await reservePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    child = spawn(process.execPath, ["server/index.js"], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        DATA_DIR: dataDir,
+        PORT: String(port),
+        AI_PROVIDER: "mock",
+        AI_API_KEY: "",
+        OPENAI_API_KEY: "",
+        DEEPSEEK_API_KEY: "",
+        DOUBAO_API_KEY: ""
+      },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    child.once("error", (error) => { childError = error; });
+    child.stdout?.on("data", (chunk) => { stdout += chunk; });
+    child.stderr?.on("data", (chunk) => { stderr += chunk; });
+    const client = createClient(baseUrl);
+
+    await waitForServer(baseUrl, child, () => childError);
     assert.equal((await client.ok("GET", "/api/health")).ok, true);
 
     const ownerLogin = await client.ok("POST", "/api/auth/login", "", {
@@ -329,21 +361,42 @@ async function runIsolatedSmoke() {
       revokeBlockedStatus: blocked.status
     };
   } catch (error) {
+    primaryError = error;
     error.message = `${error.message}\nserver stdout:\n${stdout}\nserver stderr:\n${stderr}`;
     throw error;
   } finally {
-    await stopServer(child);
-    fs.rmSync(dataDir, { recursive: true, force: true });
+    let stopError = null;
+    try {
+      await stopServer(child);
+    } catch (error) {
+      stopError = error;
+    }
+    if (!stopError && dataDir) {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
+    }
+    if (stopError) {
+      if (primaryError) {
+        primaryError.message += `\ncleanup error: ${stopError.message}`;
+      } else {
+        throw stopError;
+      }
+    }
   }
 }
 
-runIsolatedSmoke()
-  .then((result) => {
-    assert.equal(fs.existsSync(result.dataDir), false, "temporary DATA_DIR must be removed");
-    const { dataDir: ignoredDataDir, ...safeResult } = result;
-    console.log(JSON.stringify({ ok: true, isolatedDataRemoved: true, ...safeResult }, null, 2));
-  })
-  .catch((error) => {
+async function main() {
+  const result = await runIsolatedSmoke();
+  assert.equal(fs.existsSync(result.dataDir), false, "temporary DATA_DIR must be removed");
+  const { dataDir: ignoredDataDir, ...safeResult } = result;
+  console.log(JSON.stringify({ ok: true, isolatedDataRemoved: true, ...safeResult }, null, 2));
+}
+
+if (require.main === module) {
+  main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
   });
+}
+
+module.exports = { runIsolatedSmoke, stopServer };

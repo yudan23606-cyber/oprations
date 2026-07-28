@@ -23,6 +23,7 @@ function countLegacyState(db) {
 }
 
 function migrateDatabase(db) {
+  const legacyBefore = countLegacyState(db);
   const createdCharacterCollections = CHARACTER_COLLECTIONS
     .filter((name) => !Array.isArray(db[name])).length;
   for (const name of CHARACTER_COLLECTIONS) {
@@ -31,6 +32,13 @@ function migrateDatabase(db) {
     }
   }
   normalizeDatabase(db);
+  const legacyAfter = countLegacyState(db);
+  const createdAccounts = db.platformAccounts
+    .filter((account) => account?.id && !legacyBefore.accountIds.has(account.id)).length;
+  const backfilledReferences = Math.max(
+    0,
+    legacyBefore.missingReferences - legacyAfter.missingReferences
+  );
 
   let normalizedCharacters = 0;
   let repairedPromptPointers = 0;
@@ -71,6 +79,8 @@ function migrateDatabase(db) {
   }
 
   return {
+    createdAccounts,
+    backfilledReferences,
     createdCharacterCollections,
     normalizedCharacters,
     repairedPromptPointers
@@ -83,7 +93,7 @@ function migrate() {
   const db = existed ? JSON.parse(fs.readFileSync(dbPath, "utf8")) : defaultDatabase();
   const counts = migrateDatabase(db);
   writeDatabase(db);
-  const result = { ...counts, backupPath };
+  const result = { ok: true, ...counts, backupPath };
   console.log(JSON.stringify(result, null, 2));
   return result;
 }

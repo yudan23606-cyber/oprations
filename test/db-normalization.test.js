@@ -109,11 +109,15 @@ test("M2 migration adds its collections once while preserving a realistic M1 dat
   const second = migrateDatabase(db);
 
   assert.deepEqual(first, {
+    createdAccounts: 0,
+    backfilledReferences: 0,
     createdCharacterCollections: 5,
     normalizedCharacters: 0,
     repairedPromptPointers: 0
   });
   assert.deepEqual(second, {
+    createdAccounts: 0,
+    backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
     repairedPromptPointers: 0
@@ -159,6 +163,8 @@ test("M2 migration normalizes character structures and repairs only invalid prom
   const validBefore = structuredClone(db.characters[1]);
 
   assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 1,
     repairedPromptPointers: 1
@@ -171,6 +177,34 @@ test("M2 migration normalizes character structures and repairs only invalid prom
   assert.equal(db.characters[0].currentPromptVersionId, "repair_v2");
   assert.deepEqual(db.characters[1], validBefore);
   assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0
+  });
+});
+
+test("M2 migration preserves M1 account creation and workflow-reference counters", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.workflows.push({
+    id: "legacy_account_workflow",
+    projectId: db.projects[0].id,
+    platformAccounts: [{ platform: "douyin", accountName: "Legacy account", contentType: "short_video" }]
+  });
+
+  assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 1,
+    backfilledReferences: 1,
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0
+  });
+  assert.ok(db.workflows[0].platformAccounts[0].accountId);
+  assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
     repairedPromptPointers: 0
@@ -192,21 +226,27 @@ test("migration backs up the original M1 file before writing and reports a zero-
       encoding: "utf8"
     }));
     const first = run();
-    assert.equal(first.createdCharacterCollections, 5);
-    assert.equal(first.normalizedCharacters, 0);
-    assert.equal(first.repairedPromptPointers, 0);
+    assert.deepEqual({ ...first, backupPath: "<backup>" }, {
+      ok: true,
+      createdAccounts: 0,
+      backfilledReferences: 0,
+      createdCharacterCollections: 5,
+      normalizedCharacters: 0,
+      repairedPromptPointers: 0,
+      backupPath: "<backup>"
+    });
     assert.ok(first.backupPath.startsWith(path.join(temp.dataDir, "backups")));
     assert.deepEqual(JSON.parse(fs.readFileSync(first.backupPath, "utf8")), db);
 
     const second = run();
-    assert.deepEqual({
-      createdCharacterCollections: second.createdCharacterCollections,
-      normalizedCharacters: second.normalizedCharacters,
-      repairedPromptPointers: second.repairedPromptPointers
-    }, {
+    assert.deepEqual({ ...second, backupPath: "<backup>" }, {
+      ok: true,
+      createdAccounts: 0,
+      backfilledReferences: 0,
       createdCharacterCollections: 0,
       normalizedCharacters: 0,
-      repairedPromptPointers: 0
+      repairedPromptPointers: 0,
+      backupPath: "<backup>"
     });
     assert.ok(fs.existsSync(second.backupPath));
   } finally {

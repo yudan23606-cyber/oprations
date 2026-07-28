@@ -12,8 +12,18 @@
 2. 确认只会启动一个后端进程，且 `DATA_DIR` 不在 Web 根目录内。
 3. 设置 `deploy/operation.env.example` 中列出的环境变量。
 4. 执行 `node server/migrate.js`，保存输出的 `backupPath`。
-5. 再执行一次迁移，确认 `createdCharacterCollections`、`normalizedCharacters`、`repairedPromptPointers` 均为 `0`。
-6. 执行 `npm.cmd test`、`npm.cmd run check`、`node server/smoke-test.js` 和 `git diff --check`。
+5. 再执行一次迁移，确认 `createdAccounts`、`backfilledReferences`、`createdCharacterCollections`、`normalizedCharacters`、`repairedPromptPointers` 均为 `0`。
+6. 在 Linux 部署机执行下列验证命令：
+
+   ```bash
+   npm test
+   npm run check
+   node server/smoke-test.js
+   git diff --check
+   ```
+
+   Windows PowerShell 本地验证可将前两条分别替换为 `npm.cmd test` 和 `npm.cmd run check`；`node` 与 `git` 命令不变。
+
 7. 启动单进程后端并检查 `/api/health`。
 
 迁移会在写入前创建数据库备份。回滚时停止服务，将首次迁移的备份恢复为 `DATA_DIR/ops-platform-db.json`，确保参考文件目录与恢复时间点匹配，再启动并复查健康状态。旧工作流不会被补写角色字段。
@@ -29,7 +39,7 @@
 - 数据库、JSON API 和服务日志不含注入的密钥、上传 Base64 或临时绝对路径；
 - 撤销授权后，同一工作流的新执行在运行时被阻止；
 - 从 V1 回滚生成不可变 V3；
-- 无论成功或失败都停止独立服务并递归删除临时数据目录。
+- 无论初始化或业务流程在哪一步失败，都先请求子进程退出；超时后升级为强制终止并确认退出，随后才递归删除临时数据目录。
 
 该脚本不读取、不写入、不清理真实工作区的数据库。
 
