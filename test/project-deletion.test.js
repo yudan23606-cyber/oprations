@@ -13,6 +13,7 @@ const {
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
   projectAssetRoot,
+  retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 } = require("../server/projectDeletion");
 
@@ -79,4 +80,19 @@ test("project asset cleanup is bounded, staged, compensatable, and purgeable", (
   finalizeProjectAssetCleanup(second);
   assert.equal(fs.existsSync(second.stagedPath), false);
   assert.throws(() => projectAssetRoot("../outside"), /invalid/i);
+});
+
+test("pending project asset compensation retries only controlled staging names", () => {
+  const root = projectAssetRoot("retry-owner");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "asset.bin"), "asset");
+  const staged = stageProjectAssetCleanup("retry-owner");
+  const results = retryPendingProjectAssetCleanups([
+    { id: "cleanup-valid", stagedName: staged.stagedName, status: "pending" },
+    { id: "cleanup-invalid", stagedName: "../outside", status: "pending" }
+  ]);
+  assert.deepEqual(results.map((item) => [item.id, item.ok]), [
+    ["cleanup-valid", true], ["cleanup-invalid", false]
+  ]);
+  assert.equal(fs.existsSync(staged.stagedPath), false);
 });

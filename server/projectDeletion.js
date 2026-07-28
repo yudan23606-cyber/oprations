@@ -55,6 +55,26 @@ function finalizeProjectAssetCleanup(plan) {
   fs.rmSync(plan.stagedPath, { recursive: true, force: true });
 }
 
+function retryPendingProjectAssetCleanups(tasks) {
+  const stagingRoot = path.resolve(config.dataDir, "assets", ".project-deletion-staging");
+  return (Array.isArray(tasks) ? tasks : [])
+    .filter((task) => task?.status === "pending")
+    .map((task) => {
+      try {
+        const stagedName = safeProjectId(task.stagedName);
+        const stagedPath = path.resolve(stagingRoot, stagedName);
+        const relative = path.relative(stagingRoot, stagedPath);
+        if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+          throw new Error("staging path is invalid");
+        }
+        fs.rmSync(stagedPath, { recursive: true, force: true });
+        return { id: task.id, ok: true, error: "" };
+      } catch (error) {
+        return { id: task.id, ok: false, error: String(error.message || "asset cleanup retry failed").slice(0, 300) };
+      }
+    });
+}
+
 function cascadeProjectData(db, projectId) {
   const projectIds = new Set((db.projects || []).map((item) => item.id));
   if (!projectIds.has(projectId)) return false;
@@ -84,5 +104,6 @@ module.exports = {
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
   projectAssetRoot,
+  retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 };

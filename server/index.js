@@ -28,6 +28,7 @@ const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
+  retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 } = require("./projectDeletion");
 
@@ -2667,11 +2668,31 @@ function warnIfDefaultAdminPassword() {
   }
 }
 
+function resumePendingAssetCleanups() {
+  const results = retryPendingProjectAssetCleanups(readDatabase().assetCleanupTasks);
+  if (!results.length) return;
+  const byId = new Map(results.map((result) => [result.id, result]));
+  transaction((db) => {
+    db.assetCleanupTasks = (db.assetCleanupTasks || []).flatMap((task) => {
+      const result = byId.get(task.id);
+      if (!result) return [task];
+      if (result.ok) return [];
+      return [{
+        ...task,
+        attempts: Number(task.attempts || 0) + 1,
+        error: result.error,
+        lastAttemptAt: new Date().toISOString()
+      }];
+    });
+  });
+}
+
 backupDatabase();
 
 server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
+  resumePendingAssetCleanups();
   jobs.resumeStaleJobs();
   scheduler.start();
 });
