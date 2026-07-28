@@ -102,6 +102,19 @@ test("creates owner-authorized grants only for existing target-project accounts 
   assert.deepEqual(listCharacterGrants(db, "owner-project", character.id), [grant]);
 });
 
+test("rejects grant windows whose expiry is not later than their start", () => {
+  const db = database();
+  const character = create(db);
+  for (const expiresAt of ["2030-01-01T11:59:59.000Z", "2030-01-01T12:00:00.000Z"]) {
+    assert.throws(() => createCharacterGrant(db, "owner-project", character.id, {
+      targetProjectId: "consumer-project",
+      startsAt: "2030-01-01T12:00:00.000Z",
+      expiresAt
+    }, owner), (error) => error.statusCode === 400 && /later than startsAt/.test(error.message));
+  }
+  assert.equal(db.characterGrants.length, 0);
+});
+
 test("updates and revokes grants only through the owning project authority", () => {
   const db = database();
   const character = create(db);
@@ -119,6 +132,32 @@ test("updates and revokes grants only through the owning project authority", () 
   assert.equal(revoked.status, "revoked");
   assert.equal(revoked.revokedBy, owner.id);
   assert.ok(revoked.revokedAt);
+});
+
+test("validates the effective merged grant window on partial updates and permits clearing expiry", () => {
+  const db = database();
+  const character = create(db);
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    startsAt: "2030-01-01T12:00:00.000Z",
+    expiresAt: "2030-01-02T12:00:00.000Z"
+  }, owner);
+
+  assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    startsAt: "2030-01-02T12:00:00.000Z"
+  }, owner), (error) => error.statusCode === 400 && /later than startsAt/.test(error.message));
+  assert.throws(() => updateCharacterGrant(db, "owner-project", character.id, grant.id, {
+    expiresAt: "2030-01-01T12:00:00.000Z"
+  }, owner), (error) => error.statusCode === 400 && /later than startsAt/.test(error.message));
+  assert.equal(grant.startsAt, "2030-01-01T12:00:00.000Z");
+  assert.equal(grant.expiresAt, "2030-01-02T12:00:00.000Z");
+
+  const cleared = updateCharacterGrant(db, "owner-project", character.id, grant.id, { expiresAt: null }, owner);
+  assert.equal(cleared.expiresAt, null);
+  assert.equal(cleared.startsAt, "2030-01-01T12:00:00.000Z");
+  const openWindow = updateCharacterGrant(db, "owner-project", character.id, grant.id, { startsAt: null }, owner);
+  assert.equal(openWindow.startsAt, null);
+  assert.equal(openWindow.expiresAt, null);
 });
 
 test("fails closed when owner project membership data is unavailable", () => {

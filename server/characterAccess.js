@@ -71,12 +71,21 @@ function timestamp(value, field) {
   return parsed.toISOString();
 }
 
+function validateGrantWindow(startsAt, expiresAt) {
+  if (startsAt && expiresAt && new Date(expiresAt) <= new Date(startsAt)) {
+    throw invalidUse("expiresAt must be later than startsAt");
+  }
+}
+
 function createCharacterGrant(db, ownerProjectId, characterId, input = {}, actor = {}) {
   const ownerId = requiredText(ownerProjectId, "ownerProjectId");
   const character = findOwnerCharacter(db, ownerId, requiredText(characterId, "characterId"));
   assertProjectAuthority(db, ownerId, actor);
   const targetProjectId = requiredText(input.targetProjectId, "targetProjectId");
   findProject(db, targetProjectId);
+  const startsAt = timestamp(input.startsAt, "startsAt");
+  const expiresAt = timestamp(input.expiresAt, "expiresAt");
+  validateGrantWindow(startsAt, expiresAt);
   const now = new Date().toISOString();
   const grant = {
     id: id("character_grant"),
@@ -85,8 +94,8 @@ function createCharacterGrant(db, ownerProjectId, characterId, input = {}, actor
     targetProjectId,
     allowedAccountIds: normalizeAllowedAccounts(db, targetProjectId, input.allowedAccountIds),
     status: normalizeStatus(input.status),
-    startsAt: timestamp(input.startsAt, "startsAt"),
-    expiresAt: timestamp(input.expiresAt, "expiresAt"),
+    startsAt,
+    expiresAt,
     revokedAt: null,
     revokedBy: null,
     createdBy: actor.id,
@@ -118,6 +127,9 @@ function updateCharacterGrant(db, ownerProjectId, characterId, grantId, patch = 
     : grant.targetProjectId;
   findProject(db, targetProjectId);
   const status = Object.hasOwn(patch, "status") ? normalizeStatus(patch.status) : grant.status;
+  const startsAt = Object.hasOwn(patch, "startsAt") ? timestamp(patch.startsAt, "startsAt") : grant.startsAt;
+  const expiresAt = Object.hasOwn(patch, "expiresAt") ? timestamp(patch.expiresAt, "expiresAt") : grant.expiresAt;
+  validateGrantWindow(startsAt, expiresAt);
   const now = new Date().toISOString();
   const changes = {
     targetProjectId,
@@ -129,8 +141,8 @@ function updateCharacterGrant(db, ownerProjectId, characterId, grantId, patch = 
     changes.allowedAccountIds = normalizeAllowedAccounts(db, targetProjectId,
       Object.hasOwn(patch, "allowedAccountIds") ? patch.allowedAccountIds : grant.allowedAccountIds);
   }
-  if (Object.hasOwn(patch, "startsAt")) changes.startsAt = timestamp(patch.startsAt, "startsAt");
-  if (Object.hasOwn(patch, "expiresAt")) changes.expiresAt = timestamp(patch.expiresAt, "expiresAt");
+  if (Object.hasOwn(patch, "startsAt")) changes.startsAt = startsAt;
+  if (Object.hasOwn(patch, "expiresAt")) changes.expiresAt = expiresAt;
   if (status === "revoked") {
     changes.revokedAt = now;
     changes.revokedBy = actor.id;

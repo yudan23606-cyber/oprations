@@ -118,6 +118,12 @@ function grantDirectoryAccounts(ownerProjectId) {
     .map((account) => ({ ...account, projectId, status: "active" })));
 }
 
+function validateGrantWindow(startsAt, expiresAt) {
+  if (startsAt && expiresAt && new Date(expiresAt) <= new Date(startsAt)) {
+    throw new Error("到期时间必须晚于开始时间");
+  }
+}
+
 export function buildGrantPayload(raw, accounts = state.platformAccounts, { timezoneOffsetMinutes } = {}) {
   const requestedIds = Array.isArray(raw.allowedAccountIds)
     ? raw.allowedAccountIds
@@ -129,14 +135,17 @@ export function buildGrantPayload(raw, accounts = state.platformAccounts, { time
   if (raw.accountScope === "selected" && !allowedAccountIds.length) {
     throw new Error("选择“仅限指定账号”时，至少选择一个目标账号");
   }
+  const startsAt = localDateTimeToIso(raw.startsAt, timezoneOffsetMinutes);
+  const expiresAt = localDateTimeToIso(raw.expiresAt, timezoneOffsetMinutes);
+  validateGrantWindow(startsAt, expiresAt);
   return {
     targetProjectId: raw.targetProjectId,
     allowedAccountIds: raw.accountScope === "selected"
       ? allowedAccountIds
       : [],
     status: "active",
-    startsAt: localDateTimeToIso(raw.startsAt, timezoneOffsetMinutes),
-    expiresAt: localDateTimeToIso(raw.expiresAt, timezoneOffsetMinutes)
+    startsAt,
+    expiresAt
   };
 }
 
@@ -148,10 +157,13 @@ export function buildGrantUpdatePayload(raw, { timezoneOffsetMinutes } = {}) {
     }
     return localDateTimeToIso(localValue, timezoneOffsetMinutes);
   };
+  const startsAt = serialize(raw.startsAt, raw.originalStartsAt, raw.originalStartsAtLocal);
+  const expiresAt = raw.clearExpiry ? null : serialize(raw.expiresAt, raw.originalExpiresAt, raw.originalExpiresAtLocal);
+  validateGrantWindow(startsAt, expiresAt);
   return {
     status: raw.status,
-    startsAt: serialize(raw.startsAt, raw.originalStartsAt, raw.originalStartsAtLocal),
-    expiresAt: raw.clearExpiry ? null : serialize(raw.expiresAt, raw.originalExpiresAt, raw.originalExpiresAtLocal)
+    startsAt,
+    expiresAt
   };
 }
 

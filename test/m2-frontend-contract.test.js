@@ -807,6 +807,21 @@ test("datetime-local values serialize to UTC ISO and round-trip for positive and
   }, accounts, { timezoneOffsetMinutes: -480 });
   assert.equal(created.startsAt, "2026-07-28T12:30:00.000Z");
   assert.equal(created.expiresAt, "2026-07-29T12:30:00.000Z");
+  for (const expiresAt of ["2026-07-28T19:30", "2026-07-28T20:30"]) {
+    assert.throws(() => buildGrantPayload({
+      targetProjectId: "project-target",
+      accountScope: "all",
+      allowedAccountIds: [],
+      startsAt: "2026-07-28T20:30",
+      expiresAt
+    }, accounts, { timezoneOffsetMinutes: -480 }), /到期时间必须晚于开始时间/);
+  }
+  assert.throws(() => buildGrantUpdatePayload({
+    status: "active",
+    startsAt: "2026-07-28T20:30",
+    expiresAt: "2026-07-28T20:30",
+    clearExpiry: false
+  }, { timezoneOffsetMinutes: -480 }), /到期时间必须晚于开始时间/);
   assert.deepEqual(buildGrantUpdatePayload({
     status: "active",
     startsAt: "2026-07-28T20:30",

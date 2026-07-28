@@ -443,6 +443,14 @@ test("M2 character API contracts", async (t) => {
 
   await t.test("owner admins manage grants and consumers cannot regrant", async () => {
     assert.equal((await request(baseUrl, "GET", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants`, tokens.ownerMember)).status, 403);
+    const invalidWindow = await request(baseUrl, "POST", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants`, tokens.ownerAdmin, {
+      targetProjectId: consumerProjectId,
+      allowedAccountIds: [consumerAccountId],
+      startsAt: "2030-01-01T12:00:00.000Z",
+      expiresAt: "2030-01-01T12:00:00.000Z"
+    });
+    assert.equal(invalidWindow.status, 400);
+    assert.deepEqual(invalidWindow.body, { error: "expiresAt must be later than startsAt" });
     const created = await request(baseUrl, "POST", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants`, tokens.ownerAdmin, {
       targetProjectId: consumerProjectId,
       allowedAccountIds: [consumerAccountId],
@@ -463,6 +471,16 @@ test("M2 character API contracts", async (t) => {
     });
     assert.equal(updated.status, 200);
     assert.equal(updated.body.item.expiresAt, "2999-01-01T00:00:00.000Z");
+    const invalidPartial = await request(baseUrl, "PATCH", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants/${activeGrant.id}`, tokens.ownerAdmin, {
+      startsAt: "2999-01-01T00:00:00.000Z"
+    });
+    assert.equal(invalidPartial.status, 400);
+    assert.deepEqual(invalidPartial.body, { error: "expiresAt must be later than startsAt" });
+    const clearedExpiry = await request(baseUrl, "PATCH", `/api/projects/${ownerProjectId}/characters/${createdCharacter.id}/grants/${activeGrant.id}`, tokens.ownerAdmin, {
+      expiresAt: null
+    });
+    assert.equal(clearedExpiry.status, 200);
+    assert.equal(clearedExpiry.body.item.expiresAt, null);
 
     assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/grants`, tokens.consumerMember)).status, 403);
     assert.equal((await request(baseUrl, "GET", `/api/projects/${consumerProjectId}/characters/${createdCharacter.id}/grants?accountId=${consumerAccountId}`, tokens.consumer)).status, 404);
