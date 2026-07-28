@@ -1,266 +1,349 @@
-const assert = require("node:assert");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const { once } = require("node:events");
+const { spawn } = require("node:child_process");
 
-const API_BASE = process.env.API_BASE || "http://127.0.0.1:8787";
-const POLL_ATTEMPTS = Number(process.env.SMOKE_POLL_ATTEMPTS || 120);
-const POLL_INTERVAL_MS = Number(process.env.SMOKE_POLL_INTERVAL_MS || 1000);
+const ROOT_DIR = path.resolve(__dirname, "..");
+const SECRET_SENTINEL = "m2-smoke-secret-never-persist";
+const REFERENCE_BYTES = Buffer.from("m2-smoke-reference-bytes");
 
-const cleanup = {
-  token: "",
-  projectId: "",
-  userIds: [],
-  topicIds: [],
-  workflowIds: [],
-  contentIds: [],
-  accountIds: []
-};
-
-async function request(path, options = {}, token = "") {
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {})
-    }
+async function availablePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
   });
-  const text = await response.text();
-  const payload = text ? JSON.parse(text) : {};
-  return { status: response.status, ok: response.ok, payload };
 }
 
-async function requestOk(path, options, token) {
-  const { ok, status, payload } = await request(path, options, token);
-  if (!ok) {
-    throw new Error(`${options?.method || "GET"} ${path} -> ${status}: ${JSON.stringify(payload)}`);
-  }
-  return payload;
-}
-
-async function cleanupCreatedData() {
-  if (!cleanup.token || !cleanup.projectId) return;
-  const ignore = async (fn) => {
+async function waitForServer(baseUrl, child) {
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    if (child.exitCode !== null) throw new Error(`isolated server exited with ${child.exitCode}`);
     try {
-      await fn();
-    } catch {
-      // Best-effort cleanup; keep the original smoke-test failure visible.
+      const response = await fetch(`${baseUrl}/api/health`);
+      if (response.ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("isolated server did not become ready");
+}
+
+async function stopServer(child) {
+  if (!child || child.exitCode !== null) return;
+  child.kill();
+  await Promise.race([
+    once(child, "exit"),
+    new Promise((resolve) => setTimeout(resolve, 2000))
+  ]);
+}
+
+function createClient(baseUrl) {
+  const jsonPayloads = [];
+
+  async function request(method, pathname, token = "", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" })
+      },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const contentType = response.headers.get("content-type") || "";
+    const payload = contentType.startsWith("application/json")
+      ? await response.json()
+      : Buffer.from(await response.arrayBuffer());
+    if (!Buffer.isBuffer(payload)) jsonPayloads.push(payload);
+    return { status: response.status, ok: response.ok, payload, headers: response.headers };
+  }
+
+  async function ok(method, pathname, token = "", body) {
+    const response = await request(method, pathname, token, body);
+    if (!response.ok) {
+      throw new Error(`${method} ${pathname} -> ${response.status}: ${JSON.stringify(response.payload)}`);
     }
-  };
+    return response.payload;
+  }
 
-  for (const contentId of cleanup.contentIds) {
-    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/contents/${contentId}`, { method: "DELETE" }, cleanup.token));
-  }
-  for (const workflowId of cleanup.workflowIds) {
-    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/workflows/${workflowId}`, { method: "DELETE" }, cleanup.token));
-  }
-  for (const topicId of cleanup.topicIds) {
-    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/topics/${topicId}`, { method: "DELETE" }, cleanup.token));
-  }
-  for (const accountId of cleanup.accountIds) {
-    await ignore(() => requestOk(`/api/projects/${cleanup.projectId}/platform-accounts/${accountId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: "disabled" })
-    }, cleanup.token));
-  }
-  for (const userId of cleanup.userIds) {
-    await ignore(() => requestOk(`/api/users/${userId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: "停用" })
-    }, cleanup.token));
-  }
-  await ignore(() => requestOk("/api/auth/logout", { method: "POST" }, cleanup.token));
+  return { request, ok, jsonPayloads };
 }
 
-async function pollJob(jobId, token) {
-  let job = null;
-  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-    job = (await requestOk(`/api/jobs/${jobId}`, {}, token)).job;
-    if (job.status === "成功" || job.status === "失败") break;
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+async function pollJob(client, jobId, token) {
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    const job = (await client.ok("GET", `/api/jobs/${jobId}`, token)).job;
+    if (job.status === "成功") return job;
+    if (job.status === "失败") throw new Error(`workflow job failed: ${job.error}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  if (!job || (job.status !== "成功" && job.status !== "失败")) {
-    throw new Error(`任务轮询超时：${jobId}`);
-  }
-  return job;
+  throw new Error(`workflow job timed out: ${jobId}`);
 }
 
-async function main() {
-  try {
-  const health = await requestOk("/api/health");
-  assert.equal(health.ok, true);
-
-  const login = await requestOk("/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ phone: "admin", password: "admin123" })
+async function runIsolatedSmoke() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m2-smoke-"));
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: ROOT_DIR,
+    env: {
+      ...process.env,
+      DATA_DIR: dataDir,
+      PORT: String(port),
+      AI_PROVIDER: "mock",
+      AI_API_KEY: "",
+      OPENAI_API_KEY: "",
+      DEEPSEEK_API_KEY: "",
+      DOUBAO_API_KEY: ""
+    },
+    stdio: ["ignore", "pipe", "pipe"]
   });
-  assert.ok(login.token);
-  const token = login.token;
-  cleanup.token = token;
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const client = createClient(baseUrl);
 
-  const bootstrap = await requestOk("/api/bootstrap", {}, token);
-  assert.ok(bootstrap.projects.length > 0);
-  const projectId = bootstrap.projects[0].id;
-  cleanup.projectId = projectId;
+  try {
+    await waitForServer(baseUrl, child);
+    assert.equal((await client.ok("GET", "/api/health")).ok, true);
 
-  // Keep the end-to-end smoke deterministic instead of pausing at review gates.
-  await requestOk("/api/admin/settings", {
-    method: "PATCH",
-    body: JSON.stringify({
+    const ownerLogin = await client.ok("POST", "/api/auth/login", "", {
+      phone: "admin",
+      password: "admin123"
+    });
+    const ownerToken = ownerLogin.token;
+    assert.ok(ownerToken);
+
+    await client.ok("PATCH", "/api/admin/settings", ownerToken, {
       autoMode: true,
       reviewGates: { topic: false, material: false, content: false, publish: false, retro: false }
-    })
-  }, token);
+    });
 
-  // M1: reusable account plus project/account model inheritance.
-  const models = await requestOk("/api/ai-models?capability=text_generation", {}, token);
-  assert.ok(models.items.length > 0);
-  const modelId = models.items[0].id;
-  const account = await requestOk(`/api/projects/${projectId}/platform-accounts`, {
-    method: "POST",
-    body: JSON.stringify({
-      platform: "douyin",
-      accountName: `M1 smoke account ${Date.now()}`,
-      contentTypes: ["short_video"],
-      bearerToken: "must-never-persist"
-    })
-  }, token);
-  assert.ok(account.item.id);
-  assert.equal(account.item.bearerToken, undefined);
-  cleanup.accountIds.push(account.item.id);
+    const consumerUser = (await client.ok("POST", "/api/users", ownerToken, {
+      name: "M2 smoke consumer",
+      phone: `m2_smoke_${Date.now()}`,
+      password: "smoke-password-123",
+      role: "运营人员"
+    })).user;
+    const consumerLogin = await client.ok("POST", "/api/auth/login", "", {
+      phone: consumerUser.phone,
+      password: "smoke-password-123"
+    });
+    const consumerToken = consumerLogin.token;
 
-  const modelDefaults = { defaults: { text_generation: { primaryModelId: modelId, retryCount: 0 } } };
-  const projectAi = await requestOk(`/api/projects/${projectId}/ai-config`, {
-    method: "PATCH", body: JSON.stringify(modelDefaults)
-  }, token);
-  assert.equal(projectAi.effective.text_generation.primaryModel.id, modelId);
-  const accountAi = await requestOk(`/api/projects/${projectId}/platform-accounts/${account.item.id}/ai-config`, {
-    method: "PATCH", body: JSON.stringify(modelDefaults)
-  }, token);
-  assert.equal(accountAi.effective.text_generation.source, "account");
+    const ownerProject = (await client.ok("POST", "/api/projects", ownerToken, {
+      name: "M2 smoke owner project"
+    })).project;
+    const consumerProject = (await client.ok("POST", "/api/projects", consumerToken, {
+      name: "M2 smoke consumer project"
+    })).project;
 
-  // --- 越权 403：运营人员账号不能管理用户 ---
-  const opPhone = `tester_${Date.now()}`;
-  const createdOperator = await requestOk("/api/users", {
-    method: "POST",
-    body: JSON.stringify({ name: "端口验收-运营", phone: opPhone, password: "test123456", role: "运营人员" })
-  }, token);
-  cleanup.userIds.push(createdOperator.user.id);
-  const opLogin = await requestOk("/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ phone: opPhone, password: "test123456" })
-  });
-  const deniedUsers = await request("/api/users", {}, opLogin.token);
-  assert.equal(deniedUsers.status, 403);
+    const ownerAccount = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/platform-accounts`,
+      ownerToken,
+      {
+        platform: "douyin",
+        accountName: "M2 owner account",
+        contentTypes: ["short_video"],
+        bearerToken: SECRET_SENTINEL
+      }
+    )).item;
+    assert.equal(ownerAccount.bearerToken, undefined);
 
-  // --- 触发工作流 -> 轮询 job ---
-  const topic = await requestOk(`/api/projects/${projectId}/topics`, {
-    method: "POST",
-    body: JSON.stringify({
-      title: `端口验收选题 ${Date.now()}`,
-      targetUser: "运营测试",
-      painPoint: "需要验证后端链路",
-      hook: "这条内容用于自动验收",
-      cta: "提交给程序员复测"
-    })
-  }, token);
-  assert.ok(topic.item.id);
-  cleanup.topicIds.push(topic.item.id);
+    const consumerAccounts = [];
+    for (const accountName of ["M2 consumer account A", "M2 consumer account B", "M2 restricted account"]) {
+      consumerAccounts.push((await client.ok(
+        "POST",
+        `/api/projects/${consumerProject.id}/platform-accounts`,
+        consumerToken,
+        { platform: "wechat", accountName, contentTypes: ["article"] }
+      )).item);
+    }
 
-  const workflow = await requestOk(`/api/projects/${projectId}/workflows`, {
-    method: "POST",
-    body: JSON.stringify({
-      name: `端口验收工作流 ${Date.now()}`,
-      topicCount: 1,
-      targetPlatforms: ["douyin"],
-      platformAccountIds: [account.item.id]
-    })
-  }, token);
-  assert.ok(workflow.item.id);
-  assert.deepEqual(workflow.item.platformAccountIds, [account.item.id]);
-  cleanup.workflowIds.push(workflow.item.id);
+    const character = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/characters`,
+      ownerToken,
+      {
+        ownerAccountId: ownerAccount.id,
+        name: "M2 smoke character",
+        type: "human",
+        prompt: "M2 smoke Prompt V1",
+        visualIdentity: { appearance: "professional" },
+        voiceConfig: { style: "calm", credentials: { apiToken: SECRET_SENTINEL } },
+        prohibitedExpressions: ["guarantee"],
+        knowledgeRules: ["cite sources"]
+      }
+    )).item;
+    const v1 = (await client.ok(
+      "GET",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/prompt-versions`,
+      ownerToken
+    )).items[0];
+    const v2 = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/prompt-versions`,
+      ownerToken,
+      {
+        prompt: "M2 smoke Prompt V2",
+        changeSummary: "Smoke V2",
+        expectedCurrentVersionId: v1.id,
+        accessToken: SECRET_SENTINEL
+      }
+    )).item;
+    assert.equal(v2.version, 2);
 
-  const queued = await requestOk(`/api/workflows/${workflow.item.id}/run`, { method: "POST" }, token);
-  assert.ok(queued.jobId);
-  const job = await pollJob(queued.jobId, token);
-  assert.equal(job.status, "成功");
-  assert.ok(job.result.generatedContentIds.length >= 1, JSON.stringify(job.result));
-  cleanup.contentIds.push(...job.result.generatedContentIds);
-  const contentId = job.result.generatedContentIds[0];
+    const reference = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/references`,
+      ownerToken,
+      {
+        filename: "smoke.png",
+        mimeType: "image/png",
+        referenceType: "face",
+        contentBase64: REFERENCE_BYTES.toString("base64"),
+        apiKey: SECRET_SENTINEL
+      }
+    )).item;
+    assert.equal(reference.contentBase64, undefined);
+    assert.equal(reference.relativePath, undefined);
 
-  const executions = await requestOk(`/api/projects/${projectId}/ai-executions`, {}, token);
-  assert.ok(executions.items.some((item) => item.workflowId === workflow.item.id));
-  assert.equal(JSON.stringify(executions.items).includes("must-never-persist"), false);
+    const grant = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/grants`,
+      ownerToken,
+      {
+        targetProjectId: consumerProject.id,
+        allowedAccountIds: [consumerAccounts[0].id, consumerAccounts[1].id],
+        credentials: { token: SECRET_SENTINEL }
+      }
+    )).item;
+    assert.deepEqual(grant.allowedAccountIds, [consumerAccounts[0].id, consumerAccounts[1].id]);
 
-  // --- 队列出现卡片 ---
-  const queue = await requestOk("/api/review-queue", {}, token);
-  const card = queue.cards.find((item) => item.id === contentId);
-  assert.ok(card, "生成的内容应出现在审核队列中");
+    const available = await client.ok(
+      "GET",
+      `/api/projects/${consumerProject.id}/available-characters?accountId=${consumerAccounts[0].id}`,
+      consumerToken
+    );
+    assert.deepEqual(available.items.map((item) => item.character.id), [character.id]);
+    const restricted = await client.ok(
+      "GET",
+      `/api/projects/${consumerProject.id}/available-characters?accountId=${consumerAccounts[2].id}`,
+      consumerToken
+    );
+    assert.deepEqual(restricted.items, []);
+    const crossProject = await client.request(
+      "GET",
+      `/api/projects/${ownerProject.id}/characters`,
+      consumerToken
+    );
+    assert.equal(crossProject.status, 403);
 
-  // --- 打回（附意见）-> 重做 job -> 新版本出现，旧版本消失 ---
-  const revise = await requestOk(`/api/review/content/${contentId}/decision`, {
-    method: "POST",
-    body: JSON.stringify({ decision: "revise", note: "语气再软一点" })
-  }, token);
-  assert.ok(revise.jobId);
-  const reviseJob = await pollJob(revise.jobId, token);
-  assert.equal(reviseJob.status, "成功");
-  const newContentId = reviseJob.result.newContentId;
-  assert.ok(newContentId);
-  cleanup.contentIds.push(newContentId);
+    const sharedReference = await client.ok(
+      "GET",
+      `/api/projects/${consumerProject.id}/characters/${character.id}/references/${reference.id}/content?accountId=${consumerAccounts[0].id}`,
+      consumerToken
+    );
+    assert.deepEqual(sharedReference, REFERENCE_BYTES);
 
-  const queueAfterRevise = await requestOk("/api/review-queue", {}, token);
-  const newCard = queueAfterRevise.cards.find((item) => item.id === newContentId);
-  assert.ok(newCard, "重做后的新版本应出现在审核队列中");
-  assert.equal(queueAfterRevise.cards.some((item) => item.id === contentId), false, "旧版本不应再出现在队列中");
+    await client.ok("POST", `/api/projects/${consumerProject.id}/topics`, consumerToken, {
+      title: "M2 smoke topic",
+      targetUser: "smoke",
+      painPoint: "verify character runtime",
+      hook: "smoke",
+      cta: "smoke"
+    });
+    const workflow = (await client.ok(
+      "POST",
+      `/api/projects/${consumerProject.id}/workflows`,
+      consumerToken,
+      {
+        name: "M2 smoke character workflow",
+        topicCount: 1,
+        targetPlatforms: ["wechat"],
+        platformAccountIds: [consumerAccounts[0].id],
+        characterId: character.id
+      }
+    )).item;
+    assert.equal(workflow.characterId, character.id);
+    assert.equal(workflow.characterSnapshot.promptVersionId, v2.id);
 
-  // --- 通过：mock 来源会被拦截，改用一条人工内容验证通过流程 ---
-  let approvableContentId = newContentId;
-  if (newCard.source === "mock") {
-    const manual = await requestOk(`/api/projects/${projectId}/contents`, {
-      method: "POST",
-      body: JSON.stringify({ title: "端口验收-人工内容", body: "人工撰写，用于验证审核通过流程", status: "待审核" })
-    }, token);
-    approvableContentId = manual.item.id;
-    cleanup.contentIds.push(approvableContentId);
-  }
-  const approve = await requestOk(`/api/review/content/${approvableContentId}/decision`, {
-    method: "POST",
-    body: JSON.stringify({ decision: "approve" })
-  }, token);
-  assert.ok(["审核通过", "已发布"].includes(approve.item.status));
+    const queued = await client.ok("POST", `/api/workflows/${workflow.id}/run`, consumerToken, {});
+    const job = await pollJob(client, queued.jobId, consumerToken);
+    assert.ok(job.result.generatedContentIds.length > 0);
 
-  const ai = await requestOk("/api/ai/generate", {
-    method: "POST",
-    body: JSON.stringify({ projectId, taskType: "风险审核", input: "请检查这段包含保证录取的文案" })
-  }, token);
-  assert.equal(ai.output.riskLevel, "高风险");
+    const usage = await client.ok(
+      "GET",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/usage`,
+      ownerToken
+    );
+    const v2Usage = usage.items.filter((item) => item.promptVersionId === v2.id);
+    assert.ok(v2Usage.length > 0);
+    assert.ok(v2Usage.every((item) => item.consumerProjectId === consumerProject.id));
+    assert.ok(v2Usage.every((item) => item.consumerAccountId === consumerAccounts[0].id));
 
-  const updatedUser = await requestOk(`/api/users/${createdOperator.user.id}`, {
-    method: "PATCH",
-    body: JSON.stringify({ status: "停用" })
-  }, token);
-  assert.equal(updatedUser.user.status, "停用");
+    await client.ok(
+      "PATCH",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/grants/${grant.id}`,
+      ownerToken,
+      { status: "revoked" }
+    );
+    const blocked = await client.request("POST", `/api/workflows/${workflow.id}/run`, consumerToken, {});
+    assert.equal(blocked.ok, false);
+    assert.ok([400, 403].includes(blocked.status));
 
-  const audits = await requestOk("/api/audit-logs", {}, token);
-  assert.ok(audits.auditLogs.length > 0);
-  assert.ok(audits.auditLogs.some((item) => item.action === "denied"), "越权尝试应写入审计日志");
+    const v3 = (await client.ok(
+      "POST",
+      `/api/projects/${ownerProject.id}/characters/${character.id}/rollback`,
+      ownerToken,
+      { sourceVersionId: v1.id, expectedCurrentVersionId: v2.id }
+    )).item;
+    assert.equal(v3.version, 3);
+    assert.equal(v3.sourceVersionId, v1.id);
 
-  console.log(JSON.stringify({
-    ok: true,
-    projectId,
-    generatedContent: job.result.generatedContentIds.length,
-    revisedContentId: newContentId,
-    approvedContentId: approvableContentId,
-    riskLevel: ai.output.riskLevel,
-    auditLogs: audits.auditLogs.length,
-    accountId: account.item.id,
-    aiExecutions: executions.items.length
-  }, null, 2));
+    const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, "ops-platform-db.json"), "utf8"));
+    const persistedJson = JSON.stringify(persisted);
+    const responseJson = JSON.stringify(client.jsonPayloads);
+    const logs = `${stdout}\n${stderr}`;
+    for (const unsafe of [SECRET_SENTINEL, REFERENCE_BYTES.toString("base64"), dataDir]) {
+      assert.equal(persistedJson.includes(unsafe), false, `database leaked ${unsafe}`);
+      assert.equal(responseJson.includes(unsafe), false, `JSON API leaked ${unsafe}`);
+      assert.equal(logs.includes(unsafe), false, `logs leaked ${unsafe}`);
+    }
+    assert.ok(persisted.characterReferences.every((item) => !path.isAbsolute(item.relativePath || "")));
+
+    return {
+      dataDir,
+      ownerProjectId: ownerProject.id,
+      consumerProjectId: consumerProject.id,
+      characterId: character.id,
+      workflowId: workflow.id,
+      promptVersions: [v1.version, v2.version, v3.version],
+      grantedAccountCount: grant.allowedAccountIds.length,
+      v2UsageCount: v2Usage.length,
+      revokeBlockedStatus: blocked.status
+    };
+  } catch (error) {
+    error.message = `${error.message}\nserver stdout:\n${stdout}\nserver stderr:\n${stderr}`;
+    throw error;
   } finally {
-    await cleanupCreatedData();
+    await stopServer(child);
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+runIsolatedSmoke()
+  .then((result) => {
+    assert.equal(fs.existsSync(result.dataDir), false, "temporary DATA_DIR must be removed");
+    const { dataDir: ignoredDataDir, ...safeResult } = result;
+    console.log(JSON.stringify({ ok: true, isolatedDataRemoved: true, ...safeResult }, null, 2));
+  })
+  .catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });

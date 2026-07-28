@@ -1,7 +1,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const { defaultDatabase, normalizeDatabase } = require("../server/db");
 const { migrateDatabase } = require("../server/migrate");
+const { createTempDataDir } = require("./helpers/temp-db");
+
+const M2_COLLECTIONS = [
+  "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"
+];
 
 test("default database includes M1 account, AI, and M2 character collections", () => {
   const db = defaultDatabase();
@@ -74,31 +82,134 @@ test("normalization adds M2 character collections without replacing existing arr
   }
 });
 
-test("M1 migration is idempotent, backfills legacy accounts, and preserves unrelated data", () => {
-  const untouched = {
-    contentItems: [{ id: "content_1", title: "existing", nested: { value: 7 } }],
-    modelRoutes: [{ id: "route_1", taskType: "copy", modelName: "legacy-model", status: "enabled" }],
-    auditLogs: [{ id: "audit_1", detail: { existing: true } }]
-  };
-  const db = {
-    meta: { version: 1 }, settings: {}, projects: [{ id: "project_1" }],
-    ...structuredClone(untouched),
-    platformAccounts: [], projectAiConfigs: [], accountAiConfigs: [], aiExecutionLogs: [],
-    workflows: [{
-      id: "workflow_1", projectId: "project_1",
-      platformAccounts: [{ platform: "douyin", accountName: "Account A", contentType: "short-video" }]
-    }]
-  };
+test("M2 migration adds its collections once while preserving a realistic M1 database", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.workflows.push({
+    id: "legacy_workflow",
+    projectId: db.projects[0].id,
+    name: "Legacy workflow without character fields",
+    version: 1,
+    purpose: "日常内容运营",
+    runMode: "半自动",
+    platformAccounts: [],
+    topicConfig: {},
+    materialConfig: {},
+    contentConfig: {},
+    reviewConfig: {},
+    publishConfig: {},
+    exceptionConfig: {},
+    nodeAiConfig: {}
+  });
+  for (const key of M2_COLLECTIONS) delete db[key];
+  const originalM1 = structuredClone(db);
+  const originalWorkflow = structuredClone(db.workflows[0]);
 
   const first = migrateDatabase(db);
   const second = migrateDatabase(db);
 
-  assert.deepEqual(first, { createdAccounts: 1, backfilledReferences: 1 });
-  assert.deepEqual(second, { createdAccounts: 0, backfilledReferences: 0 });
-  assert.equal(db.platformAccounts.length, 1);
-  assert.equal(db.workflows[0].platformAccounts[0].accountId, db.platformAccounts[0].id);
+  assert.deepEqual(first, {
+    createdCharacterCollections: 5,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0
+  });
+  assert.deepEqual(second, {
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0
+  });
   assert.deepEqual(
-    { contentItems: db.contentItems, modelRoutes: db.modelRoutes, auditLogs: db.auditLogs },
-    untouched
+    Object.fromEntries(Object.entries(db).filter(([key]) => !M2_COLLECTIONS.includes(key))),
+    originalM1
   );
+  assert.deepEqual(db.workflows[0], originalWorkflow);
+  for (const key of M2_COLLECTIONS) assert.deepEqual(db[key], []);
+});
+
+test("M2 migration normalizes character structures and repairs only invalid prompt pointers", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.characters = [{
+    id: "character_repair",
+    projectId: db.projects[0].id,
+    ownerAccountId: "account_owner",
+    name: "Repair me",
+    type: "human",
+    currentPromptVersionId: "missing_version"
+  }, {
+    id: "character_valid",
+    projectId: db.projects[0].id,
+    ownerAccountId: "account_owner",
+    name: "Keep me",
+    type: "human",
+    status: "inactive",
+    currentPromptVersionId: "valid_v1",
+    visualIdentity: { hair: "black" },
+    voiceConfig: { style: "calm" },
+    prohibitedExpressions: ["promise"],
+    knowledgeRules: ["cite sources"]
+  }];
+  db.characterPromptVersions = [{
+    id: "repair_v1", characterId: "character_repair", version: 1, prompt: "V1"
+  }, {
+    id: "repair_v2", characterId: "character_repair", version: 2, prompt: "V2"
+  }, {
+    id: "valid_v1", characterId: "character_valid", version: 1, prompt: "Valid"
+  }];
+  const validBefore = structuredClone(db.characters[1]);
+
+  assert.deepEqual(migrateDatabase(db), {
+    createdCharacterCollections: 0,
+    normalizedCharacters: 1,
+    repairedPromptPointers: 1
+  });
+  assert.equal(db.characters[0].status, "active");
+  assert.deepEqual(db.characters[0].visualIdentity, {});
+  assert.deepEqual(db.characters[0].voiceConfig, {});
+  assert.deepEqual(db.characters[0].prohibitedExpressions, []);
+  assert.deepEqual(db.characters[0].knowledgeRules, []);
+  assert.equal(db.characters[0].currentPromptVersionId, "repair_v2");
+  assert.deepEqual(db.characters[1], validBefore);
+  assert.deepEqual(migrateDatabase(db), {
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0
+  });
+});
+
+test("migration backs up the original M1 file before writing and reports a zero-mutation rerun", () => {
+  const temp = createTempDataDir();
+  try {
+    const db = defaultDatabase();
+    normalizeDatabase(db);
+    for (const key of M2_COLLECTIONS) delete db[key];
+    const databasePath = path.join(temp.dataDir, "ops-platform-db.json");
+    fs.writeFileSync(databasePath, JSON.stringify(db, null, 2));
+
+    const run = () => JSON.parse(execFileSync(process.execPath, ["server/migrate.js"], {
+      cwd: path.join(__dirname, ".."),
+      env: { ...process.env, DATA_DIR: temp.dataDir },
+      encoding: "utf8"
+    }));
+    const first = run();
+    assert.equal(first.createdCharacterCollections, 5);
+    assert.equal(first.normalizedCharacters, 0);
+    assert.equal(first.repairedPromptPointers, 0);
+    assert.ok(first.backupPath.startsWith(path.join(temp.dataDir, "backups")));
+    assert.deepEqual(JSON.parse(fs.readFileSync(first.backupPath, "utf8")), db);
+
+    const second = run();
+    assert.deepEqual({
+      createdCharacterCollections: second.createdCharacterCollections,
+      normalizedCharacters: second.normalizedCharacters,
+      repairedPromptPointers: second.repairedPromptPointers
+    }, {
+      createdCharacterCollections: 0,
+      normalizedCharacters: 0,
+      repairedPromptPointers: 0
+    });
+    assert.ok(fs.existsSync(second.backupPath));
+  } finally {
+    temp.cleanup();
+  }
 });

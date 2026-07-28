@@ -1,6 +1,14 @@
 const fs = require("node:fs");
 const { backupDatabase, dbPath, defaultDatabase, normalizeDatabase, writeDatabase } = require("./db");
 
+const CHARACTER_COLLECTIONS = [
+  "characters",
+  "characterPromptVersions",
+  "characterReferences",
+  "characterGrants",
+  "characterUsageLogs"
+];
+
 function countLegacyState(db) {
   const accountIds = new Set((Array.isArray(db.platformAccounts) ? db.platformAccounts : [])
     .map((account) => account?.id)
@@ -15,14 +23,57 @@ function countLegacyState(db) {
 }
 
 function migrateDatabase(db) {
-  const before = countLegacyState(db);
+  const createdCharacterCollections = CHARACTER_COLLECTIONS
+    .filter((name) => !Array.isArray(db[name])).length;
+  for (const name of CHARACTER_COLLECTIONS) {
+    if (db[name] != null && !Array.isArray(db[name])) {
+      throw new Error(`${name} must be an array`);
+    }
+  }
   normalizeDatabase(db);
-  const after = countLegacyState(db);
-  const createdAccounts = (Array.isArray(db.platformAccounts) ? db.platformAccounts : [])
-    .filter((account) => account?.id && !before.accountIds.has(account.id)).length;
+
+  let normalizedCharacters = 0;
+  let repairedPromptPointers = 0;
+  for (const character of db.characters) {
+    if (!character || typeof character !== "object" || Array.isArray(character)) continue;
+    let normalized = false;
+    if (!character.status) {
+      character.status = "active";
+      normalized = true;
+    }
+    for (const field of ["visualIdentity", "voiceConfig"]) {
+      if (!character[field] || typeof character[field] !== "object" || Array.isArray(character[field])) {
+        character[field] = {};
+        normalized = true;
+      }
+    }
+    for (const field of ["prohibitedExpressions", "knowledgeRules"]) {
+      if (!Array.isArray(character[field])) {
+        character[field] = [];
+        normalized = true;
+      }
+    }
+    if (normalized) normalizedCharacters += 1;
+
+    const versions = db.characterPromptVersions
+      .filter((version) => version && version.characterId === character.id);
+    const currentIsValid = versions.some((version) => version.id === character.currentPromptVersionId);
+    if (!currentIsValid && versions.length) {
+      const latest = versions.reduce((selected, candidate) => {
+        if (!selected) return candidate;
+        const versionDifference = (Number(candidate.version) || 0) - (Number(selected.version) || 0);
+        if (versionDifference !== 0) return versionDifference > 0 ? candidate : selected;
+        return String(candidate.id || "").localeCompare(String(selected.id || "")) > 0 ? candidate : selected;
+      }, null);
+      character.currentPromptVersionId = latest.id;
+      repairedPromptPointers += 1;
+    }
+  }
+
   return {
-    createdAccounts,
-    backfilledReferences: Math.max(0, before.missingReferences - after.missingReferences)
+    createdCharacterCollections,
+    normalizedCharacters,
+    repairedPromptPointers
   };
 }
 
@@ -32,7 +83,7 @@ function migrate() {
   const db = existed ? JSON.parse(fs.readFileSync(dbPath, "utf8")) : defaultDatabase();
   const counts = migrateDatabase(db);
   writeDatabase(db);
-  const result = { ok: true, backupPath, ...counts };
+  const result = { ...counts, backupPath };
   console.log(JSON.stringify(result, null, 2));
   return result;
 }

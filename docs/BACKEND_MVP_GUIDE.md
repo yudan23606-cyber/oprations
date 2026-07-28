@@ -402,3 +402,158 @@ node server/migrate.js
 回滚步骤：停止服务；保留当前文件用于排查；将输出的备份文件复制回 `DATA_DIR/ops-platform-db.json`；重新启动并执行健康检查。旧工作流的 `platformAccounts` 快照保留一个兼容版本，新写入同时保存稳定的 `platformAccountIds` 和兼容快照。
 
 M1 仍使用 JSON repository，以降低领域改造风险；它不承诺多进程写入或数据库级事务。未来 PostgreSQL 迁移必须保持本节 API 契约和 service/repository 边界，不能要求前端改变账号 ID、模型配置或执行日志格式。
+
+## 15. M2 角色中心
+
+M2 将角色作为“项目 + 平台账号”拥有的可复用资产。一个账号可以拥有多个角色；角色可授权给其他项目的指定账号使用，但被授权方只能读取和执行，不能修改角色、Prompt、参考文件或再次授权。
+
+### 15.1 API 与主要请求体
+
+角色列表、详情与创建：
+
+```text
+GET  /api/projects/:projectId/characters?accountId=:ownerAccountId
+GET  /api/projects/:projectId/characters/:characterId?accountId=:consumerAccountId
+POST /api/projects/:projectId/characters
+PATCH /api/projects/:projectId/characters/:characterId
+```
+
+创建角色时 Prompt V1 与角色在同一事务中创建：
+
+```json
+{
+  "ownerAccountId": "account_owner",
+  "name": "阿杰",
+  "type": "真人IP",
+  "prompt": "你是阿杰，表达专业、自然。",
+  "visualIdentity": { "appearance": "年轻白领" },
+  "voiceConfig": { "style": "自然" },
+  "prohibitedExpressions": ["保证结果"],
+  "knowledgeRules": ["不得虚构事实"]
+}
+```
+
+Prompt 版本与回滚：
+
+```text
+GET/POST /api/projects/:projectId/characters/:characterId/prompt-versions
+POST     /api/projects/:projectId/characters/:characterId/rollback
+```
+
+```json
+{
+  "prompt": "V2 Prompt",
+  "changeSummary": "调整表达方式",
+  "expectedCurrentVersionId": "character_prompt_version_v1"
+}
+```
+
+```json
+{
+  "sourceVersionId": "character_prompt_version_v1",
+  "expectedCurrentVersionId": "character_prompt_version_v2"
+}
+```
+
+每个 Prompt 版本均不可变。普通更新不能改 `currentPromptVersionId`；新增版本使用乐观并发字段 `expectedCurrentVersionId`，过期写入返回 `409`。回滚不会覆盖旧版本，而是复制源版本 Prompt 创建下一个连续版本，例如 V1、V2 后回滚 V1 会创建 V3。
+
+参考文件：
+
+```text
+GET/POST /api/projects/:projectId/characters/:characterId/references
+GET      /api/projects/:projectId/characters/:characterId/references/:referenceId/content
+DELETE   /api/projects/:projectId/characters/:characterId/references/:referenceId
+```
+
+```json
+{
+  "filename": "face.png",
+  "mimeType": "image/png",
+  "referenceType": "face",
+  "contentBase64": "<仅上传请求中出现的 Base64>"
+}
+```
+
+允许的类型为 PNG、JPEG、WebP、MP4、WebM。默认每个角色最多 20 个有效参考文件，图片最大 10 MiB，视频最大 100 MiB；环境变量只能把上限调低，不能突破硬上限。数据库只保存相对路径和元数据，JSON 响应不返回 `relativePath`、绝对路径或上传字节。文件内容接口在每次读取时重新校验项目、账号、授权状态和文件边界。
+
+授权与可用角色：
+
+```text
+GET/POST /api/projects/:ownerProjectId/characters/:characterId/grants
+PATCH    /api/projects/:ownerProjectId/characters/:characterId/grants/:grantId
+GET      /api/projects/:consumerProjectId/available-characters?accountId=:consumerAccountId
+GET      /api/projects/:ownerProjectId/characters/:characterId/usage
+```
+
+```json
+{
+  "targetProjectId": "project_consumer",
+  "allowedAccountIds": ["account_a", "account_b"],
+  "startsAt": "2026-08-01T00:00:00.000Z",
+  "expiresAt": "2026-09-01T00:00:00.000Z"
+}
+```
+
+`allowedAccountIds` 为空表示目标项目内有效账号均可使用；非空时只允许列出的目标项目账号。`expiresAt` 必须晚于 `startsAt`。未开始、已过期、已撤销、角色停用或账号停用都会使访问失效。撤销使用 `PATCH {"status":"revoked"}`；工作流每次真正执行前都会重新校验，撤销后已保存的工作流也不能发起新执行。
+
+工作流创建或修改只接收稳定的 `characterId`，且选择角色时必须恰好选择一个消费账号：
+
+```json
+{
+  "name": "角色内容工作流",
+  "platformAccountIds": ["account_consumer"],
+  "characterId": "character_xxx"
+}
+```
+
+服务端生成只用于展示的 `characterSnapshot`，不接受客户端提供的 Prompt 快照。执行时使用角色当前有效 Prompt 版本并写入不可变的使用快照。旧 M1 工作流没有 `characterId` 时保持原路径运行，也不会被迁移强制补角色字段。
+
+### 15.2 权限矩阵
+
+| 操作 | 角色拥有项目负责人/`project:admin` | 拥有项目普通成员 | 被授权项目成员 | 无关项目成员 |
+| --- | --- | --- | --- | --- |
+| 查看拥有角色 | 允许 | 允许 | 仅能从自己的项目按有效授权读取 | 禁止 |
+| 创建/修改角色 | 允许 | 禁止 | 禁止 | 禁止 |
+| 新建 Prompt/回滚 | 允许 | 禁止 | 禁止 | 禁止 |
+| 上传/停用参考文件 | 允许 | 禁止 | 禁止 | 禁止 |
+| 创建/修改/撤销授权 | 允许 | 禁止 | 禁止 | 禁止 |
+| 查看完整使用记录 | 允许 | 禁止 | 禁止 | 禁止 |
+| 在工作流中使用 | 按拥有账号或有效授权 | 按账号权限 | 仅限有效授权指定账号 | 禁止 |
+
+所有接口先做项目隔离，再做账号与角色授权判断。API Key、Authorization、token、密码、credential、private key、上传 Base64 和绝对路径不得进入角色数据、审计日志、执行日志或 JSON API 响应。
+
+### 15.3 M2 迁移、备份与回滚
+
+必须先停止写入流量，并把 `DATA_DIR` 指向目标实例，再执行：
+
+```bash
+node server/migrate.js
+```
+
+迁移在写入前将原始文件复制到 `DATA_DIR/backups/db-<timestamp>.json`，输出：
+
+```json
+{
+  "createdCharacterCollections": 5,
+  "normalizedCharacters": 0,
+  "repairedPromptPointers": 0,
+  "backupPath": "/safe/data/backups/db-...json"
+}
+```
+
+再次执行时三个变更计数必须均为 `0`。迁移保留全部 M1 数据；旧工作流不会新增 `characterId` 或角色快照。回滚步骤：停止后端；保存当前数据库用于排查；将首次迁移输出的备份复制回 `DATA_DIR/ops-platform-db.json`；确认参考文件目录与该备份时间点一致；单进程启动后执行健康检查与 smoke。
+
+### 15.4 环境变量与部署限制
+
+```text
+DATA_DIR
+CHARACTER_REFERENCE_MAX_ACTIVE=20
+CHARACTER_REFERENCE_IMAGE_MAX_BYTES=10485760
+CHARACTER_REFERENCE_VIDEO_MAX_BYTES=104857600
+```
+
+`DATA_DIR` 必须位于 Web 根目录之外，并由后端进程专用。当前存储仍是 JSON 文件，只允许一个后端进程写入；不支持多实例、多进程或共享盘并发写。生产密钥只通过服务器环境变量提供，不得写入 JSON、请求体或前端配置。
+
+### 15.5 M3/M4 边界
+
+M2 负责角色所有权、Prompt 版本、授权、参考文件安全边界和执行时角色快照。M3 自动分镜只能消费稳定 `characterId` 与已校验的使用快照，不在 M2 内实现镜头编排。M4 视频生成/Seedance Provider 可以读取视觉身份和明确授权的参考文件，但每次读取仍必须调用 M2 的可用性校验，不能直接读取文件路径、绕过授权或复用过期快照。Provider、视频任务编排和成片资产生命周期属于 M4，不在本阶段实现。
