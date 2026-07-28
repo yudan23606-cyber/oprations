@@ -1,5 +1,5 @@
 import { esc, $all, formatDateTime } from "../render.js";
-import { api, currentProject, isSuperAdmin, loadProjectAiData, loadProjectCharacters, session, setCurrentProject, state } from "../store.js";
+import { api, currentProject, getCharacterSessionGeneration, isSuperAdmin, loadProjectAiData, loadProjectCharacters, session, setCurrentProject, state } from "../store.js";
 import { renderProjectAccounts } from "./projectAccounts.js";
 import { renderProjectAiConfig } from "./projectAiConfig.js";
 import { renderProjectCharacters } from "./projectCharacters.js";
@@ -49,9 +49,13 @@ export function ensureProjectCharacterData(projectId, loader = loadProjectCharac
       available: state.availableCharactersByProject[projectId] || []
     });
   }
+  const generation = getCharacterSessionGeneration();
   const existing = projectCharacterLoads.get(projectId);
-  if (existing?.status === "loading") return existing.promise;
-  const entry = { status: "loading", error: "", promise: null };
+  if (existing?.generation === generation && existing.status === "loading") return existing.promise;
+  if (existing && existing.generation !== generation && projectCharacterLoads.get(projectId) === existing) {
+    projectCharacterLoads.delete(projectId);
+  }
+  const entry = { generation, status: "loading", error: "", promise: null };
   entry.promise = Promise.resolve()
     .then(() => loader(projectId))
     .then((value) => {
@@ -133,7 +137,7 @@ export function renderProjectSpace(root, { projectAiLoader = loadProjectAiData, 
   }
   if (activeTab === "characters" && !state.charactersByProject[project.id]) {
     const entry = projectCharacterLoads.get(project.id);
-    if (!entry || entry.status === "loaded") {
+    if (!entry || entry.generation !== getCharacterSessionGeneration() || entry.status === "loaded") {
       ensureProjectCharacterData(project.id, characterLoader)
         .then(() => {
           if (currentProject()?.id === project.id && activeTab === "characters") renderProjectSpace(root, { projectAiLoader, characterLoader });

@@ -121,6 +121,7 @@ export async function logout() {
   try {
     if (token()) await request("/api/auth/logout", { method: "POST" });
   } finally {
+    resetCharacterSessionData();
     setToken("");
     session.connected = false;
   }
@@ -128,6 +129,7 @@ export async function logout() {
 
 export async function loadBootstrap() {
   const payload = await request("/api/bootstrap");
+  resetCharacterSessionData();
   Object.assign(state, {
     user: payload.user,
     projects: payload.projects || [],
@@ -161,8 +163,6 @@ export async function loadBootstrap() {
     settings: payload.settings || {},
     goalOptions: payload.goalOptions || []
   });
-  characterLoadsByProject.clear();
-  characterDetailLoads.clear();
   session.connected = true;
   session.error = "";
   if (!ui.projectId || !state.projects.some((item) => item.id === ui.projectId)) {
@@ -224,6 +224,22 @@ export const api = {
 
 export const characterLoadsByProject = new Map();
 export const characterDetailLoads = new Map();
+const latestCharacterDetailRequest = new Map();
+let characterSessionGeneration = 0;
+
+export function getCharacterSessionGeneration() {
+  return characterSessionGeneration;
+}
+
+function resetCharacterSessionData() {
+  characterSessionGeneration += 1;
+  state.charactersByProject = {};
+  state.availableCharactersByProject = {};
+  state.characterDetails = {};
+  characterLoadsByProject.clear();
+  characterDetailLoads.clear();
+  latestCharacterDetailRequest.clear();
+}
 
 function characterDetailKey(projectId, characterId, accountId) {
   return `${projectId}:${characterId}:${accountId || "owned"}`;
@@ -237,8 +253,11 @@ export function loadProjectCharacters(projectId, { accountIds, get = api.get, fo
       available: state.availableCharactersByProject[projectId] || []
     });
   }
-  if (!force && characterLoadsByProject.has(projectId)) return characterLoadsByProject.get(projectId);
+  const inFlight = characterLoadsByProject.get(projectId);
+  if (inFlight?.generation === characterSessionGeneration) return inFlight.promise;
 
+  const generation = characterSessionGeneration;
+  const entry = { generation, promise: null };
   const scopedAccountIds = accountIds || state.platformAccounts
     .filter((item) => item.projectId === projectId && !["inactive", "disabled", "停用"].includes(item.status))
     .map((item) => item.id);
@@ -247,16 +266,20 @@ export function loadProjectCharacters(projectId, { accountIds, get = api.get, fo
     ...scopedAccountIds.map((accountId) => get(`/api/projects/${projectId}/available-characters?accountId=${encodeURIComponent(accountId)}`)
       .then((response) => (response.items || []).map((item) => ({ ...item, consumerAccountId: accountId }))))
   ]).then(([ownedResponse, ...availableGroups]) => {
-    state.charactersByProject[projectId] = ownedResponse.items || [];
-    state.availableCharactersByProject[projectId] = availableGroups.flat();
-    return {
-      owned: state.charactersByProject[projectId],
-      available: state.availableCharactersByProject[projectId]
+    const result = {
+      owned: ownedResponse.items || [],
+      available: availableGroups.flat()
     };
+    if (generation === characterSessionGeneration && characterLoadsByProject.get(projectId) === entry) {
+      state.charactersByProject[projectId] = result.owned;
+      state.availableCharactersByProject[projectId] = result.available;
+    }
+    return result;
   }).finally(() => {
-    characterLoadsByProject.delete(projectId);
+    if (characterLoadsByProject.get(projectId) === entry) characterLoadsByProject.delete(projectId);
   });
-  characterLoadsByProject.set(projectId, promise);
+  entry.promise = promise;
+  characterLoadsByProject.set(projectId, entry);
   return promise;
 }
 
@@ -271,8 +294,12 @@ export function loadCharacterDetail(projectId, characterId, {
   const requestKey = `${detailKey}:${includeManagement ? "manage" : "read"}`;
   const cached = state.characterDetails[detailKey];
   if (!force && cached && (!includeManagement || cached.managementLoaded)) return Promise.resolve(cached);
-  if (!force && characterDetailLoads.has(requestKey)) return characterDetailLoads.get(requestKey);
+  const inFlight = characterDetailLoads.get(requestKey);
+  if (inFlight?.generation === characterSessionGeneration) return inFlight.promise;
 
+  const generation = characterSessionGeneration;
+  const entry = { generation, promise: null };
+  latestCharacterDetailRequest.set(detailKey, entry);
   const query = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
   const base = `/api/projects/${projectId}/characters/${characterId}`;
   const promise = get(`${base}${query}`).then(async (detailResponse) => {
@@ -288,16 +315,23 @@ export function loadCharacterDetail(projectId, characterId, {
       item,
       references: references?.items || [],
       promptVersions: owned ? (promptVersions?.items || []) : [item?.currentPromptVersion].filter(Boolean),
-      grants: owned && includeManagement ? (grants?.items || []) : [],
-      usage: owned && includeManagement ? (usage?.items || []) : [],
+      grants: owned && includeManagement ? (grants?.items || []) : null,
+      usage: owned && includeManagement ? (usage?.items || []) : null,
       managementLoaded: Boolean(owned && includeManagement)
     };
-    state.characterDetails[detailKey] = bundle;
+    if (generation === characterSessionGeneration && latestCharacterDetailRequest.get(detailKey) === entry) {
+      const current = state.characterDetails[detailKey];
+      state.characterDetails[detailKey] = current?.managementLoaded && !bundle.managementLoaded
+        ? { ...bundle, grants: current.grants, usage: current.usage, managementLoaded: true }
+        : bundle;
+    }
     return bundle;
   }).finally(() => {
-    characterDetailLoads.delete(requestKey);
+    if (characterDetailLoads.get(requestKey) === entry) characterDetailLoads.delete(requestKey);
+    if (latestCharacterDetailRequest.get(detailKey) === entry) latestCharacterDetailRequest.delete(detailKey);
   });
-  characterDetailLoads.set(requestKey, promise);
+  entry.promise = promise;
+  characterDetailLoads.set(requestKey, entry);
   return promise;
 }
 

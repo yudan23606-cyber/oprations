@@ -588,6 +588,33 @@ textarea:focus {
   border-top: 1px solid var(--line);
 }
 
+.field-group .check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-group .check input[type="radio"],
+.field-group .check input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+
+.grant-account-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: #f7f9fa;
+}
+
+.grant-account-panel[hidden] {
+  display: none;
+}
+
 .prompt-current {
   padding: 16px;
   color: #ecf5f2;

@@ -339,3 +339,395 @@ test("bootstrap clears character caches from the previous session", async () => 
   assert.deepEqual(store.state.availableCharactersByProject, {});
   assert.deepEqual(store.state.characterDetails, {});
 });
+
+test("forced character loads bypass completed cache but join the same in-flight request", async () => {
+  const store = await importBrowserModule("src/store.js");
+  let listCalls = 0;
+  let detailCalls = 0;
+  let releaseList;
+  let releaseDetail;
+  const listGate = new Promise((resolve) => { releaseList = resolve; });
+  const detailGate = new Promise((resolve) => { releaseDetail = resolve; });
+  const get = async (requestPath) => {
+    if (requestPath.endsWith("/characters")) {
+      listCalls += 1;
+      await listGate;
+      return { items: [] };
+    }
+    if (requestPath.endsWith("/characters/character-inflight")) {
+      detailCalls += 1;
+      await detailGate;
+      return { item: { id: "character-inflight", accessSource: "owned" } };
+    }
+    return { items: [] };
+  };
+
+  const list = store.loadProjectCharacters("project-inflight", { accountIds: [], get });
+  const forcedList = store.loadProjectCharacters("project-inflight", { accountIds: [], get, force: true });
+  await Promise.resolve();
+  const observedListCalls = listCalls;
+  releaseList();
+  await Promise.all([list, forcedList]);
+  assert.equal(observedListCalls, 1);
+
+  const detail = store.loadCharacterDetail("project-inflight", "character-inflight", { get });
+  const forcedDetail = store.loadCharacterDetail("project-inflight", "character-inflight", { get, force: true });
+  await Promise.resolve();
+  const observedDetailCalls = detailCalls;
+  releaseDetail();
+  await Promise.all([detail, forcedDetail]);
+  assert.equal(observedDetailCalls, 1);
+});
+
+test("a slower read-only detail request cannot overwrite a newer management bundle", async () => {
+  const store = await importBrowserModule("src/store.js");
+  const basePath = "/api/projects/project-detail-race/characters/character-detail-race";
+  let baseCalls = 0;
+  let releaseRead;
+  const readGate = new Promise((resolve) => { releaseRead = resolve; });
+  const get = async (requestPath) => {
+    if (requestPath === basePath) {
+      baseCalls += 1;
+      if (baseCalls === 1) await readGate;
+      return { item: { id: "character-detail-race", accessSource: "owned" } };
+    }
+    if (requestPath.endsWith("/grants")) return { items: [{ id: "grant-real" }] };
+    if (requestPath.endsWith("/usage")) return { items: [{ id: "usage-real" }] };
+    return { items: [] };
+  };
+
+  const slowRead = store.loadCharacterDetail("project-detail-race", "character-detail-race", { get });
+  await Promise.resolve();
+  const management = store.loadCharacterDetail("project-detail-race", "character-detail-race", { get, includeManagement: true });
+  await management;
+  releaseRead();
+  await slowRead;
+  const cached = store.state.characterDetails["project-detail-race:character-detail-race:owned"];
+  assert.equal(cached.managementLoaded, true);
+  assert.deepEqual(cached.grants.map((item) => item.id), ["grant-real"]);
+  assert.deepEqual(cached.usage.map((item) => item.id), ["usage-real"]);
+});
+
+test("responses from a logged-out session cannot repopulate character caches", async () => {
+  const store = await importBrowserModule("src/store.js");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const pending = store.loadProjectCharacters("project-old-session", {
+    accountIds: [],
+    get: async (requestPath) => {
+      if (requestPath.endsWith("/characters")) await gate;
+      return { items: [{ id: "secret-character" }] };
+    }
+  });
+
+  await Promise.resolve();
+  await store.logout();
+  release();
+  await pending;
+  assert.equal(store.state.charactersByProject["project-old-session"], undefined);
+  assert.equal(store.state.availableCharactersByProject["project-old-session"], undefined);
+});
+
+test("project-space loading registry never reuses a promise from an earlier session", async () => {
+  const { ensureProjectCharacterData } = await importBrowserModule("src/views/projectSpace.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  let releaseOld;
+  let newCalls = 0;
+  const oldGate = new Promise((resolve) => { releaseOld = resolve; });
+  const oldLoad = ensureProjectCharacterData("project-session-registry", async () => {
+    await oldGate;
+    return { owned: [], available: [] };
+  });
+
+  await Promise.resolve();
+  await store.logout();
+  const newLoad = ensureProjectCharacterData("project-session-registry", async () => {
+    newCalls += 1;
+    return { owned: [], available: [] };
+  });
+  await Promise.resolve();
+  const observedNewCalls = newCalls;
+  releaseOld();
+  await Promise.all([oldLoad, newLoad]);
+  assert.equal(observedNewCalls, 1);
+});
+
+test("grant effective status respects scheduling, expiry, revocation, and inactivity", async () => {
+  const { grantEffectiveState } = await importBrowserModule("src/views/characterDetail.js");
+  const now = new Date("2026-07-28T12:00:00.000Z");
+  assert.equal(grantEffectiveState({ status: "active", startsAt: "2026-07-29T00:00:00.000Z" }, now).key, "scheduled");
+  assert.equal(grantEffectiveState({ status: "active", expiresAt: "2026-07-28T11:59:59.000Z" }, now).key, "expired");
+  assert.equal(grantEffectiveState({ status: "active", revokedAt: "2026-07-27T00:00:00.000Z" }, now).key, "revoked");
+  assert.equal(grantEffectiveState({ status: "inactive" }, now).key, "inactive");
+  assert.equal(grantEffectiveState({ status: "active", startsAt: "2026-07-27T00:00:00.000Z", expiresAt: "2026-07-29T00:00:00.000Z" }, now).key, "active");
+});
+
+test("grant form covers accessible projects and selects target accounts by account name", async () => {
+  const detail = await importBrowserModule("src/views/characterDetail.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  store.state.projects = [
+    { id: "project-current", name: "Current Project" },
+    { id: "project-target", name: "Target Project" }
+  ];
+  store.state.platformAccounts = [
+    { id: "account-alpha-id", projectId: "project-target", accountName: "Alpha Account", status: "active" },
+    { id: "account-beta-id", projectId: "project-target", accountName: "Beta Account", status: "active" }
+  ];
+  const markup = detail.characterDetailMarkup({
+    item: { id: "char-grant", projectId: "project-current", name: "Grant Test", status: "active" },
+    promptVersions: [],
+    references: [],
+    grants: [{
+      id: "grant-old",
+      targetProjectId: "project-target",
+      status: "revoked",
+      startsAt: "2026-07-27T00:00:00.000Z",
+      expiresAt: "2026-07-29T00:00:00.000Z",
+      allowedAccountIds: ["account-alpha-id"]
+    }],
+    usage: [],
+    managementLoaded: true
+  }, { accessSource: "owned", canManage: true });
+  const visibleText = markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(visibleText, /Current Project/);
+  assert.match(visibleText, /Target Project/);
+  assert.match(visibleText, /Alpha Account/);
+  assert.match(visibleText, /Beta Account/);
+  assert.doesNotMatch(visibleText, /account-alpha-id|account-beta-id/);
+  assert.match(markup, /name="accountScope"/);
+  assert.match(markup, /name="allowedAccountIds"/);
+  assert.match(markup, /data-grant-starts-at/);
+  assert.match(markup, /data-clear-grant-expiry/);
+  assert.match(markup, /Current Project（当前项目已自有，无需授权）/);
+  assert.match(markup, /仅显示你当前可访问的项目/);
+
+  assert.deepEqual(detail.buildGrantPayload({
+    targetProjectId: "project-target",
+    accountScope: "all",
+    allowedAccountIds: ["account-alpha-id"],
+    startsAt: "",
+    expiresAt: ""
+  }, store.state.platformAccounts), {
+    targetProjectId: "project-target",
+    allowedAccountIds: [],
+    status: "active",
+    startsAt: null,
+    expiresAt: null
+  });
+  assert.deepEqual(detail.buildGrantPayload({
+    targetProjectId: "project-target",
+    accountScope: "selected",
+    allowedAccountIds: ["account-alpha-id", "account-alpha-id", "account-from-other-project"],
+    startsAt: "2026-07-28T20:00",
+    expiresAt: "2026-07-29T20:00"
+  }, store.state.platformAccounts).allowedAccountIds, ["account-alpha-id"]);
+  assert.throws(() => detail.buildGrantPayload({
+    targetProjectId: "project-target",
+    accountScope: "selected",
+    allowedAccountIds: [],
+    startsAt: "",
+    expiresAt: ""
+  }, store.state.platformAccounts), /至少选择一个目标账号/);
+});
+
+test("character cards distinguish real management counts from unavailable counts", async () => {
+  const { characterCountsForBundle, characterCardMarkup } = await importBrowserModule("src/views/projectCharacters.js");
+  const partial = { references: [{ id: "ref-1" }], grants: null, usage: null, managementLoaded: false };
+  assert.deepEqual(characterCountsForBundle(partial, "owned"), {
+    references: 1,
+    grants: "不可查看",
+    usage: "不可查看"
+  });
+  assert.deepEqual(characterCountsForBundle({ ...partial, grants: [{ id: "g1" }], usage: [], managementLoaded: true }, "owned"), {
+    references: 1,
+    grants: 1,
+    usage: 0
+  });
+  assert.deepEqual(characterCountsForBundle(partial, "granted"), {
+    references: 1,
+    grants: "不可查看",
+    usage: "不可查看"
+  });
+
+  const visibleText = characterCardMarkup({
+    character: { id: "unknown-counts", name: "Shared", ownerAccountId: "private-account-id", status: "active" },
+    counts: characterCountsForBundle(partial, "granted"),
+    accessSource: "granted"
+  }).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(visibleText, /授权 不可查看/);
+  assert.match(visibleText, /使用 不可查看/);
+  assert.doesNotMatch(visibleText, /private-account-id/);
+});
+
+test("non-managers receive a permission note instead of a fabricated granted-out list", async () => {
+  const view = await importBrowserModule("src/views/projectCharacters.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  const project = { id: "project-permission", name: "Permission Project", ownerId: "owner" };
+  store.state.user = { id: "viewer", role: "运营人员" };
+  store.state.projects = [project];
+  store.state.projectMembers = [];
+  store.state.charactersByProject[project.id] = [{ id: "owned-private", name: "Owned", status: "active" }];
+  store.state.availableCharactersByProject[project.id] = [];
+  store.state.characterDetails[`${project.id}:owned-private:owned`] = {
+    item: { id: "owned-private", name: "Owned", status: "active", accessSource: "owned" },
+    references: [],
+    promptVersions: [],
+    grants: null,
+    usage: null,
+    managementLoaded: false
+  };
+  const fakeRoot = {
+    innerHTML: "",
+    isConnected: true,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  view.renderProjectCharacters(fakeRoot, project);
+  assert.match(fakeRoot.innerHTML, /仅项目负责人可查看对外授权明细/);
+  assert.doesNotMatch(fakeRoot.innerHTML, /已授权给其他项目/);
+  assert.doesNotMatch(fakeRoot.innerHTML, /0 个[\s\S]*仅项目负责人可查看授权明细/);
+});
+
+test("managers see a pending grant summary until management counts are actually loaded", async () => {
+  const view = await importBrowserModule("src/views/projectCharacters.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  const project = { id: "project-grant-pending", name: "Pending Project", ownerId: "manager" };
+  store.state.user = { id: "manager", role: "运营人员" };
+  store.state.projects = [project];
+  store.state.projectMembers = [{ projectId: project.id, userId: "manager", role: "项目负责人" }];
+  store.state.charactersByProject[project.id] = [{ id: "owned-pending", name: "Owned Pending", status: "active" }];
+  store.state.availableCharactersByProject[project.id] = [];
+  store.state.characterDetails[`${project.id}:owned-pending:owned`] = {
+    item: { id: "owned-pending", name: "Owned Pending", status: "active", accessSource: "owned" },
+    references: [],
+    promptVersions: [],
+    grants: null,
+    usage: null,
+    managementLoaded: false
+  };
+  const fakeRoot = {
+    innerHTML: "",
+    isConnected: true,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  view.renderProjectCharacters(fakeRoot, project);
+  assert.match(fakeRoot.innerHTML, /授权明细正在加载或暂不可用/);
+  assert.doesNotMatch(fakeRoot.innerHTML, /已授权给其他项目[\s\S]*0 个/);
+});
+
+test("mutation coordinator reports a saved mutation separately from a failed refresh", async () => {
+  const { createMutationCoordinator } = await importBrowserModule("src/views/characterDetail.js");
+  const events = [];
+  let mutationCalls = 0;
+  let releaseMutation;
+  const mutationGate = new Promise((resolve) => { releaseMutation = resolve; });
+  const run = createMutationCoordinator({
+    refresh: async () => { throw new Error("GET failed"); },
+    setPending: (value) => events.push(`pending:${value}`),
+    onMutationSuccess: () => events.push("saved"),
+    onMutationError: () => events.push("mutation-error"),
+    onRefreshError: () => events.push("refresh-error")
+  });
+  const first = run(async () => {
+    mutationCalls += 1;
+    await mutationGate;
+  });
+  const duplicate = await run(async () => { mutationCalls += 1; });
+  assert.deepEqual(duplicate, { skipped: true });
+  assert.equal(mutationCalls, 1);
+  releaseMutation();
+  assert.deepEqual(await first, { mutationSucceeded: true, refreshSucceeded: false });
+  assert.deepEqual(events, ["pending:true", "saved", "refresh-error", "pending:false"]);
+});
+
+test("mutation coordinator does not attempt refresh when the mutation fails", async () => {
+  const { createMutationCoordinator } = await importBrowserModule("src/views/characterDetail.js");
+  let refreshCalls = 0;
+  let mutationErrors = 0;
+  const run = createMutationCoordinator({
+    refresh: async () => { refreshCalls += 1; },
+    onMutationError: () => { mutationErrors += 1; }
+  });
+  assert.deepEqual(await run(async () => { throw new Error("POST failed"); }), {
+    mutationSucceeded: false,
+    refreshSucceeded: false
+  });
+  assert.equal(refreshCalls, 0);
+  assert.equal(mutationErrors, 1);
+});
+
+test("granted detail loading falls back across every account that received access", async () => {
+  const { loadGrantedCharacterDetailWithFallback } = await importBrowserModule("src/views/characterDetail.js");
+  const calls = [];
+  const result = await loadGrantedCharacterDetailWithFallback("project-fallback", "character-fallback", ["account-old", "account-live"], {
+    loader: async (_projectId, _characterId, { accountId }) => {
+      calls.push(accountId);
+      if (accountId === "account-old") throw new Error("grant expired");
+      return { item: { id: "character-fallback" } };
+    }
+  });
+  assert.deepEqual(calls, ["account-old", "account-live"]);
+  assert.equal(result.accountId, "account-live");
+  assert.equal(result.bundle.item.id, "character-fallback");
+});
+
+test("a successful fallback account becomes the card preference and stops hydration retries", async () => {
+  const view = await importBrowserModule("src/views/projectCharacters.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  const project = { id: "project-fallback-card", name: "Fallback Card", ownerId: "owner" };
+  store.state.user = { id: "viewer", role: "运营人员" };
+  store.state.projects = [project];
+  store.state.projectMembers = [];
+  store.state.charactersByProject[project.id] = [];
+  store.state.availableCharactersByProject[project.id] = [
+    { source: "granted", consumerAccountId: "account-failed", character: { id: "shared-card", name: "Shared Card", status: "active" }, ownerAccount: { accountName: "Owner" }, promptVersion: { version: 1 } },
+    { source: "granted", consumerAccountId: "account-working", character: { id: "shared-card", name: "Shared Card", status: "active" }, ownerAccount: { accountName: "Owner" }, promptVersion: { version: 1 } }
+  ];
+  store.state.characterDetails[`${project.id}:shared-card:account-working`] = {
+    item: { id: "shared-card", name: "Shared Card", status: "active", accessSource: "granted" },
+    references: [],
+    promptVersions: [],
+    grants: null,
+    usage: null,
+    managementLoaded: false
+  };
+  let fetchCalls = 0;
+  global.fetch = async () => { fetchCalls += 1; throw new Error("should not hydrate again"); };
+  const fakeRoot = {
+    innerHTML: "",
+    isConnected: true,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  view.renderProjectCharacters(fakeRoot, project);
+  await Promise.resolve();
+  assert.match(fakeRoot.innerHTML, /data-account-id="account-working"/);
+  assert.equal(fetchCalls, 0);
+});
+
+test("detail usage and ownership render names without leaking internal identifiers", async () => {
+  const detail = await importBrowserModule("src/views/characterDetail.js");
+  const store = await import(pathToFileURL(path.join(root, "src/store.js")).href);
+  store.state.projects = [{ id: "project-name-id", name: "Named Project" }];
+  store.state.platformAccounts = [{ id: "account-name-id", accountName: "Named Account", projectId: "project-name-id", status: "active" }];
+  store.state.workflows = [{ id: "workflow-name-id", name: "Named Workflow" }];
+  const markup = detail.characterDetailMarkup({
+    item: { id: "character-name-id", name: "Character", ownerAccountId: "missing-owner-id", status: "active" },
+    promptVersions: [],
+    references: [],
+    grants: [],
+    usage: [
+      { id: "usage-1", consumerProjectId: "project-name-id", consumerAccountId: "account-name-id", workflowId: "workflow-name-id" },
+      { id: "usage-2", consumerProjectId: "missing-project-id", consumerAccountId: "missing-account-id", workflowId: "missing-workflow-id" }
+    ],
+    managementLoaded: true
+  }, { accessSource: "owned", canManage: true });
+  const visibleText = markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(visibleText, /Named Project/);
+  assert.match(visibleText, /Named Account/);
+  assert.match(visibleText, /Named Workflow/);
+  assert.match(visibleText, /账号已移除/);
+  assert.match(visibleText, /工作流已移除/);
+  assert.doesNotMatch(visibleText, /missing-owner-id|missing-project-id|missing-account-id|missing-workflow-id/);
+});
