@@ -9,8 +9,7 @@ import {
   state
 } from "../store.js";
 import { beginCharacterRender, createMutationCoordinator, isCurrentCharacterRender, loadGrantedCharacterDetailWithFallback, renderCharacterDetail } from "./characterDetail.js";
-
-const INACTIVE = new Set(["inactive", "disabled", "停用"]);
+import { characterStatusState } from "./characterStatus.js";
 
 export function canManageProjectCharacters(project) {
   if (!state.user || !project) return false;
@@ -22,9 +21,9 @@ export function canManageProjectCharacters(project) {
 }
 
 export function characterCardMarkup({ character, ownerAccount, promptVersion, counts = {}, accessSource, accountId = "", accountIds = [] }) {
-  const inactive = INACTIVE.has(character.status);
+  const status = characterStatusState(character.status);
   return `<article class="character-card" data-character-card="${esc(character.id)}">
-    <div class="item-top"><div><p class="eyebrow">${accessSource === "granted" ? "外部授权" : "项目自有"}</p><h3>${esc(character.name)}</h3></div><span class="tag ${inactive ? "red" : "green"}">${inactive ? "停用" : "启用"}</span></div>
+    <div class="item-top"><div><p class="eyebrow">${accessSource === "granted" ? "外部授权" : "项目自有"}</p><h3>${esc(character.name)}</h3></div><span class="tag ${status.className}">${status.label}</span></div>
     <p class="muted">${esc(character.summary || "暂无角色简介")}</p>
     <dl class="character-card-meta">
       <div><dt>归属账号</dt><dd>${esc(ownerAccount?.accountName || (character.ownerAccountId ? "账号信息不可查看" : "-"))}</dd></div>

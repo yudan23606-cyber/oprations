@@ -268,37 +268,80 @@ test("resolves owned and granted characters while exposing only access-safe reco
   assert.equal(available[0].source, "granted");
 });
 
-test("same-project grants enforce account and lifecycle restrictions for character usage", () => {
+test("same-project peers require grants while the exact owner account is never grant-gated", () => {
   const db = database();
   const character = create(db);
-  assert.equal(resolveCharacterAccess(db, {
-    characterId: character.id,
-    consumerProjectId: "owner-project",
-    consumerAccountId: "owner-account-2"
-  }).source, "owned");
-
-  const grant = createCharacterGrant(db, "owner-project", character.id, {
-    targetProjectId: "owner-project",
-    allowedAccountIds: ["owner-account"]
-  }, owner);
-  assert.equal(resolveCharacterAccess(db, {
-    characterId: character.id,
-    consumerProjectId: "owner-project",
-    consumerAccountId: "owner-account"
-  }).grant.id, grant.id);
-  expectsInvalidUse(() => resolveCharacterAccess(db, {
+  expectsNotFound(() => resolveCharacterAccess(db, {
     characterId: character.id,
     consumerProjectId: "owner-project",
     consumerAccountId: "owner-account-2"
   }));
-  assert.deepEqual(listAvailableCharacters(db, "owner-project", "owner-account-2"), []);
+  assert.equal(resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  }).source, "owned");
+
+  const grant = createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "owner-project",
+    allowedAccountIds: ["owner-account-2"]
+  }, owner);
+  const peer = resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account-2"
+  });
+  assert.equal(peer.source, "granted");
+  assert.equal(peer.grant.id, grant.id);
+  const ownerAccess = resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  });
+  assert.equal(ownerAccess.source, "owned");
+  assert.equal(ownerAccess.grant, null);
 
   updateCharacterGrant(db, "owner-project", character.id, grant.id, { status: "revoked" }, owner);
   expectsInvalidUse(() => resolveCharacterAccess(db, {
     characterId: character.id,
     consumerProjectId: "owner-project",
-    consumerAccountId: "owner-account"
+    consumerAccountId: "owner-account-2"
   }));
+  assert.equal(resolveCharacterAccess(db, {
+    characterId: character.id,
+    consumerProjectId: "owner-project",
+    consumerAccountId: "owner-account"
+  }).source, "owned");
+});
+
+test("fails closed when either side of character access has no live project", () => {
+  const db = database();
+  const character = create(db);
+  createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["consumer-account"]
+  }, owner);
+
+  db.projects = db.projects.filter((project) => project.id !== "owner-project");
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+
+  db.projects.push({ id: "owner-project", ownerId: owner.id });
+  db.projects = db.projects.filter((project) => project.id !== "consumer-project");
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character)));
+});
+
+test("treats a grant as expired at the exact expiry instant", () => {
+  const db = database();
+  const character = create(db);
+  createCharacterGrant(db, "owner-project", character.id, {
+    targetProjectId: "consumer-project",
+    allowedAccountIds: ["consumer-account"],
+    expiresAt: "2030-01-01T12:00:00.000Z"
+  }, owner);
+
+  expectsInvalidUse(() => resolveCharacterAccess(db, context(character, {
+    now: "2030-01-01T12:00:00.000Z"
+  })));
 });
 
 test("rejects a current prompt pointer that belongs to another character", () => {

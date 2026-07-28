@@ -1,5 +1,6 @@
 const { id } = require("./id");
 const { assertProjectAuthority } = require("./characters");
+const { isEnabledStatus, isUsableProject } = require("./lifecycle");
 
 const GRANT_STATUSES = new Set(["active", "inactive", "revoked"]);
 
@@ -29,12 +30,12 @@ function notFound() {
 }
 
 function isActive(item) {
-  return ["active", "enabled", "启用"].includes(item.status);
+  return isEnabledStatus(item.status);
 }
 
 function findProject(db, projectId) {
   const project = ensureCollection(db, "projects").find((item) => item.id === projectId);
-  if (!project) throw invalidUse("Target project was not found");
+  if (!isUsableProject(project)) throw invalidUse("Target project was not found or is inactive");
   return project;
 }
 
@@ -186,7 +187,7 @@ function validGrantAt(grant, now) {
   if (grant.status !== "active") return false;
   if (grant.revokedAt) return false;
   if (grant.startsAt && new Date(grant.startsAt) > now) return false;
-  if (grant.expiresAt && new Date(grant.expiresAt) < now) return false;
+  if (grant.expiresAt && new Date(grant.expiresAt) <= now) return false;
   return true;
 }
 
@@ -239,23 +240,25 @@ function resolveCharacterAccess(db, context = {}) {
   const characterId = requiredText(context.characterId, "characterId");
   const now = context.now ? new Date(context.now) : new Date();
   if (Number.isNaN(now.valueOf())) throw invalidUse("now must be a valid timestamp");
+  findProject(db, consumerProjectId);
   const consumer = consumerAccount(db, consumerProjectId, consumerAccountId);
   const character = ensureCollection(db, "characters").find((item) => item.id === characterId);
   if (!character) throw notFound();
+  const ownerProject = ensureCollection(db, "projects").find((item) => item.id === character.projectId);
+  if (!isUsableProject(ownerProject)) throw invalidUse("Owner project was not found or is inactive");
 
-  let source = "owned";
+  const exactOwner = character.projectId === consumerProjectId
+    && character.ownerAccountId === consumerAccountId;
+  let source = exactOwner ? "owned" : "granted";
   let grant = null;
   const grants = ensureCollection(db, "characterGrants")
     .filter((item) => item.characterId === character.id && item.ownerProjectId === character.projectId
       && item.targetProjectId === consumerProjectId);
-  const external = character.projectId !== consumerProjectId;
-  const enforceSameProjectGrant = !external && grants.length && !context.bypassSelfGrantRestrictions;
-  if (external || enforceSameProjectGrant) {
+  if (!exactOwner) {
     if (!grants.length) throw notFound();
     grant = grants.find((item) => validGrantAt(item, now)
       && (!item.allowedAccountIds.length || item.allowedAccountIds.includes(consumerAccountId)));
     if (!grant) throw invalidUse("Character grant is not active for this account");
-    if (external) source = "granted";
   }
   if (!isActive(character)) throw invalidUse("Character is not active");
   const owner = activeOwnerAccount(db, character);

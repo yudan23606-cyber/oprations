@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const { backupDatabase, dbPath, defaultDatabase, normalizeDatabase, writeDatabase } = require("./db");
+const { normalizeCharacterStatus } = require("./lifecycle");
 
 const CHARACTER_COLLECTIONS = [
   "characters",
@@ -45,9 +46,14 @@ function migrateDatabase(db) {
   for (const character of db.characters) {
     if (!character || typeof character !== "object" || Array.isArray(character)) continue;
     let normalized = false;
-    if (!character.status) {
-      character.status = "active";
-      normalized = true;
+    try {
+      const status = normalizeCharacterStatus(character.status);
+      if (character.status !== status) {
+        character.status = status;
+        normalized = true;
+      }
+    } catch {
+      // Preserve unknown legacy values; runtime access remains fail-closed until an operator repairs them.
     }
     for (const field of ["visualIdentity", "voiceConfig"]) {
       if (!character[field] || typeof character[field] !== "object" || Array.isArray(character[field])) {

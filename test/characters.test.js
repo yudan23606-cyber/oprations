@@ -109,6 +109,22 @@ test("rejects cross-project character updates and deactivates without deleting",
   assert.strictEqual(db.characters[0], character);
 });
 
+test("normalizes supported localized character statuses and rejects unknown values", () => {
+  const db = database();
+  const actor = { id: "u1" };
+  const stopped = createCharacter(db, {
+    projectId: "p1", ownerAccountId: "a1", name: "Stopped", type: "creator",
+    prompt: "Prompt", status: "已停用"
+  }, actor);
+  assert.equal(stopped.status, "inactive");
+  assert.throws(() => createCharacter(db, {
+    projectId: "p1", ownerAccountId: "a1", name: "Invalid", type: "creator",
+    prompt: "Prompt", status: "mystery"
+  }, actor), /status/i);
+  assert.throws(() => updateCharacter(db, "p1", stopped.id, { status: "mystery" }, actor), /status/i);
+  assert.equal(updateCharacter(db, "p1", stopped.id, { status: "启用" }, actor).status, "active");
+});
+
 test("ordinary patches cannot change character ownership or prompt-version pointers", () => {
   const db = database();
   const character = create(db);

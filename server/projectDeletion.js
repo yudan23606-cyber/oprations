@@ -1,0 +1,88 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { config } = require("./config");
+
+const PROJECT_COLLECTIONS = [
+  "projectMembers", "platformAccounts", "projectAiConfigs", "accountAiConfigs",
+  "knowledgeBase", "topics", "contentItems", "leads", "assets", "sourceDocuments",
+  "pendingKnowledgeItems", "materialPacks", "reviewRecords", "exceptionTasks", "agents",
+  "jobs", "ingestKeys", "workflows", "workflowRuns", "metricSnapshots", "publishRecords",
+  "retroReports"
+];
+
+function safeProjectId(value) {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!id || id === "." || id === ".." || /[\\/:]/.test(id)
+    || path.basename(id) !== id || path.win32.basename(id) !== id) {
+    throw new Error("projectId is invalid");
+  }
+  return id;
+}
+
+function projectAssetRoot(projectId) {
+  const assetsRoot = path.resolve(config.dataDir, "assets", "projects");
+  const target = path.resolve(assetsRoot, safeProjectId(projectId));
+  const relative = path.relative(assetsRoot, target);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error("project asset path is invalid");
+  }
+  return target;
+}
+
+function stageProjectAssetCleanup(projectId) {
+  const originalPath = projectAssetRoot(projectId);
+  if (!fs.existsSync(originalPath)) return { projectId, originalPath, stagedPath: "", stagedName: "", existed: false };
+  const stagingRoot = path.resolve(config.dataDir, "assets", ".project-deletion-staging");
+  fs.mkdirSync(stagingRoot, { recursive: true });
+  const stagedName = `${safeProjectId(projectId)}-${crypto.randomUUID()}`;
+  const stagedPath = path.resolve(stagingRoot, stagedName);
+  const relative = path.relative(stagingRoot, stagedPath);
+  if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("staging path is invalid");
+  fs.renameSync(originalPath, stagedPath);
+  return { projectId, originalPath, stagedPath, stagedName, existed: true };
+}
+
+function compensateProjectAssetCleanup(plan) {
+  if (!plan?.existed || !plan.stagedPath || !fs.existsSync(plan.stagedPath)) return;
+  if (fs.existsSync(plan.originalPath)) throw new Error("project asset compensation target already exists");
+  fs.mkdirSync(path.dirname(plan.originalPath), { recursive: true });
+  fs.renameSync(plan.stagedPath, plan.originalPath);
+}
+
+function finalizeProjectAssetCleanup(plan) {
+  if (!plan?.existed || !plan.stagedPath) return;
+  fs.rmSync(plan.stagedPath, { recursive: true, force: true });
+}
+
+function cascadeProjectData(db, projectId) {
+  const projectIds = new Set((db.projects || []).map((item) => item.id));
+  if (!projectIds.has(projectId)) return false;
+  const accountIds = new Set((db.platformAccounts || [])
+    .filter((item) => item.projectId === projectId).map((item) => item.id));
+  const characterIds = new Set((db.characters || [])
+    .filter((item) => item.projectId === projectId).map((item) => item.id));
+
+  db.projects = (db.projects || []).filter((item) => item.id !== projectId);
+  for (const key of PROJECT_COLLECTIONS) {
+    db[key] = (db[key] || []).filter((item) => item.projectId !== projectId);
+  }
+  db.accountAiConfigs = (db.accountAiConfigs || [])
+    .filter((item) => item.projectId !== projectId && !accountIds.has(item.accountId));
+  db.characters = (db.characters || []).filter((item) => !characterIds.has(item.id));
+  db.characterPromptVersions = (db.characterPromptVersions || [])
+    .filter((item) => !characterIds.has(item.characterId));
+  db.characterReferences = (db.characterReferences || [])
+    .filter((item) => !characterIds.has(item.characterId));
+  db.characterGrants = (db.characterGrants || []).filter((item) =>
+    item.ownerProjectId !== projectId && item.targetProjectId !== projectId && !characterIds.has(item.characterId));
+  return true;
+}
+
+module.exports = {
+  cascadeProjectData,
+  compensateProjectAssetCleanup,
+  finalizeProjectAssetCleanup,
+  projectAssetRoot,
+  stageProjectAssetCleanup
+};

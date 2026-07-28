@@ -1,5 +1,6 @@
 const { id } = require("./id");
 const { ROLES } = require("./permissions");
+const { isEnabledStatus, normalizeCharacterStatus } = require("./lifecycle");
 
 function requiredText(value, field) {
   const normalized = typeof value === "string" ? value.trim() : "";
@@ -23,7 +24,7 @@ function structuredArray(value) {
 }
 
 function isActive(account) {
-  return ["active", "enabled", "启用"].includes(account.status);
+  return isEnabledStatus(account.status);
 }
 
 function ownedAccount(db, projectId, accountId) {
@@ -115,7 +116,7 @@ function createCharacter(db, input = {}, actor = {}) {
     ownerAccountId,
     name: requiredText(input.name, "name"),
     type: requiredText(input.type, "type"),
-    status: input.status || "active",
+    status: normalizeCharacterStatus(input.status),
     currentPromptVersionId: null,
     visualIdentity: structuredObject(input.visualIdentity),
     voiceConfig: structuredObject(input.voiceConfig),
@@ -150,6 +151,7 @@ function updateCharacter(db, projectId, characterId, patch = {}, actor = {}) {
   ]) delete changes[field];
   if (Object.hasOwn(changes, "name")) changes.name = requiredText(changes.name, "name");
   if (Object.hasOwn(changes, "type")) changes.type = requiredText(changes.type, "type");
+  if (Object.hasOwn(changes, "status")) changes.status = normalizeCharacterStatus(changes.status);
   if (Object.hasOwn(changes, "visualIdentity")) {
     changes.visualIdentity = structuredObject(changes.visualIdentity);
   }

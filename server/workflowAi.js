@@ -1,13 +1,12 @@
 const { buildModelResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
+const { isInactiveStatus } = require("./lifecycle");
 const {
   characterUsageLog,
   consumerSafeInput,
   contextForExecution,
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
-
-const INACTIVE_STATUSES = new Set(["inactive", "disabled", "stopped", "停用", "已停用"]);
 
 function invalidAccount(message) {
   const error = new Error(message);
@@ -25,7 +24,7 @@ function resolveWorkflowAccounts(db, projectId, platformAccountIds, legacySnapsh
   for (const accountId of ids) {
     const account = accounts.find((item) => item.id === accountId && item.projectId === projectId);
     if (!account) throw invalidAccount(`Platform account ${accountId} was not found in project ${projectId}`);
-    if (INACTIVE_STATUSES.has(String(account.status || "").toLowerCase())) {
+    if (isInactiveStatus(account.status)) {
       throw invalidAccount(`Platform account ${accountId} is inactive`);
     }
   }

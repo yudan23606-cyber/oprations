@@ -61,6 +61,7 @@ function defaultDatabase() {
     characterReferences: [],
     characterGrants: [],
     characterUsageLogs: [],
+    assetCleanupTasks: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
     aiExecutionLogs: [],
@@ -147,20 +148,23 @@ function writeDatabase(db) {
   db.meta ||= {};
   db.meta.updatedAt = new Date().toISOString();
   const tmpPath = `${dbPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2));
-  fs.renameSync(tmpPath, dbPath);
-  cachedDb = db;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2));
+    fs.renameSync(tmpPath, dbPath);
+    cachedDb = db;
+  } catch (error) {
+    cachedDb = null;
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+    throw error;
+  }
 }
 
 function transaction(mutator) {
-  const db = readDatabase();
+  const db = structuredClone(readDatabase());
   let result;
   try {
     result = mutator(db);
   } catch (error) {
-    // Discard the cache so a partially-mutated in-memory object (from a
-    // mutator that threw midway) can't diverge from what's on disk.
-    cachedDb = null;
     throw error;
   }
   writeDatabase(db);
@@ -251,6 +255,7 @@ function normalizeDatabase(db) {
   db.projectAiConfigs ||= [];
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];
+  db.assetCleanupTasks ||= [];
   db.jobs ||= [];
   db.ingestKeys ||= [];
   db.metricSnapshots ||= [];

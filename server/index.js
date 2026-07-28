@@ -23,6 +23,12 @@ const {
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
 const { sanitizeSensitive } = require("./sanitize");
+const {
+  cascadeProjectData,
+  compensateProjectAssetCleanup,
+  finalizeProjectAssetCleanup,
+  stageProjectAssetCleanup
+} = require("./projectDeletion");
 
 const IMPORT_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const RESTRICTED_CONTENT_STATUSES = ["审核通过", "已发布", "拒绝"];
@@ -787,23 +793,39 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
       forbidden(res, cors, user, "project:delete", "project", projectId, req.socket.remoteAddress);
       return;
     }
-    const removed = transaction((db) => {
-      const before = db.projects.length;
-      db.projects = db.projects.filter((item) => item.id !== projectId);
-      if (db.projects.length === before) return false;
-      // 级联清理该项目下的全部数据。
-      db.projectMembers = db.projectMembers.filter((item) => item.projectId !== projectId);
-      ["knowledgeBase", "topics", "contentItems", "leads", "assets", "aiCostLogs", "workflows", "workflowRuns", "metricSnapshots", "publishRecords", "retroReports"].forEach((key) => {
-        db[key] = (db[key] || []).filter((item) => item.projectId !== projectId);
-      });
-      return true;
-    });
+    const cleanupPlan = stageProjectAssetCleanup(projectId);
+    let removed;
+    try {
+      removed = transaction((db) => cascadeProjectData(db, projectId));
+    } catch (error) {
+      try {
+        compensateProjectAssetCleanup(cleanupPlan);
+      } catch (compensationError) {
+        throw new AggregateError([error, compensationError], "Project deletion failed and asset staging could not be restored");
+      }
+      throw error;
+    }
     if (!removed) {
+      compensateProjectAssetCleanup(cleanupPlan);
       notFound(res, cors);
       return;
     }
+    let assetCleanupPending = false;
+    try {
+      finalizeProjectAssetCleanup(cleanupPlan);
+    } catch (error) {
+      assetCleanupPending = true;
+      transaction((db) => {
+        db.assetCleanupTasks ||= [];
+        db.assetCleanupTasks.push({
+          id: id("asset_cleanup"), projectId, stagedName: cleanupPlan.stagedName,
+          status: "pending", error: String(error.message || "asset cleanup failed").slice(0, 300),
+          createdAt: new Date().toISOString()
+        });
+      });
+    }
     auditLog({ userId: user.id, action: "delete", resourceType: "project", resourceId: projectId, projectId, ip: req.socket.remoteAddress });
-    sendJson(res, 200, { ok: true }, cors);
+    sendJson(res, 200, { ok: true, assetCleanupPending }, cors);
     return;
   }
 

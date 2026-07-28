@@ -1,8 +1,7 @@
 const { resolveCharacterAccess } = require("./characterAccess");
 const { systemPromptForTask } = require("./modelGateway");
 const crypto = require("node:crypto");
-
-const INACTIVE_STATUSES = new Set(["inactive", "disabled", "stopped"]);
+const { isEnabledStatus } = require("./lifecycle");
 
 function contextText(value) {
   if (value === undefined || value === null || value === "") return "(none)";
@@ -83,7 +82,7 @@ function invalidWorkflowCharacter(message) {
 function activeKnowledge(db, consumerProjectId) {
   return (Array.isArray(db?.knowledgeBase) ? db.knowledgeBase : [])
     .filter((item) => item.projectId === consumerProjectId
-      && !INACTIVE_STATUSES.has(String(item.status || "").toLowerCase()))
+      && isEnabledStatus(item.status, { missingIsEnabled: true }))
     .map((item) => ({
       category: item.category || "",
       title: item.title || "",

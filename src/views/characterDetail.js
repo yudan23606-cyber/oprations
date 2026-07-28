@@ -7,8 +7,9 @@ import {
   refreshCharacterData,
   state
 } from "../store.js";
+import { characterStatusState, isCharacterInactive } from "./characterStatus.js";
 
-const INACTIVE = new Set(["inactive", "disabled", "停用"]);
+const INACTIVE = new Set(["inactive", "disabled", "stopped", "停用", "已停用"]);
 const characterRenderTokens = new WeakMap();
 let characterRenderSequence = 0;
 
@@ -63,11 +64,11 @@ function splitList(value) {
 }
 
 function statusLabel(status) {
-  return INACTIVE.has(status) ? "停用" : "启用";
+  return characterStatusState(status).label;
 }
 
 function statusClass(status) {
-  return INACTIVE.has(status) ? "red" : "green";
+  return characterStatusState(status).className;
 }
 
 export function grantEffectiveState(grant, now = new Date()) {
@@ -211,7 +212,7 @@ function editForm(item) {
       <label class="wide">知识规则（逗号或换行分隔）<textarea name="knowledgeRules">${esc((item.knowledgeRules || []).join("\n"))}</textarea></label>
       <div class="button-row wide">
         <button class="primary" type="submit">保存角色资料</button>
-        ${INACTIVE.has(item.status) ? "" : `<button class="danger" type="button" data-deactivate-character="${esc(item.id)}">停用角色</button>`}
+        ${isCharacterInactive(item.status) ? "" : `<button class="danger" type="button" data-deactivate-character="${esc(item.id)}">停用角色</button>`}
       </div>
     </form>`;
 }
