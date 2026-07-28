@@ -1,5 +1,5 @@
 import { esc, formatDateTime } from "../render.js";
-import { api, currentProject, pollJob, state } from "../store.js";
+import { api, currentProject, loadWorkflowCharacters, pollJob, state } from "../store.js";
 
 const PLATFORMS = ["微信公众号", "小红书", "抖音", "视频号", "今日头条", "知乎", "微博", "网站"];
 const PURPOSES = ["日常内容运营", "产品推广", "活动推广", "品牌宣传", "用户增长", "数据复盘", "自定义"];
@@ -26,6 +26,103 @@ function nodeModelSelector(nodeKey, label, capability) {
     <option value="">继承账号/项目默认模型</option>
     ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.displayName || model.modelName || model.id)}</option>`).join("")}
   </select></label>`;
+}
+
+function selectedAccountIds(accountInputs) {
+  return accountInputs.filter((input) => input.checked).map((input) => input.value);
+}
+
+function characterOption(item) {
+  const character = item?.character || {};
+  const ownerAccount = item?.ownerAccount || {};
+  return `<option value="${esc(character.id || "")}">${esc(character.name || "未命名角色")} / ${esc(ownerAccount.accountName || "所属账号已移除")}</option>`;
+}
+
+export function createWorkflowCharacterSelector({
+  projectId,
+  accountInputs,
+  select,
+  status,
+  retry,
+  loadCharacters = loadWorkflowCharacters
+}) {
+  let requestGeneration = 0;
+
+  function setRetryVisible(visible) {
+    if (retry) retry.hidden = !visible;
+  }
+
+  async function refresh() {
+    const generation = ++requestGeneration;
+    const accountIds = selectedAccountIds(accountInputs);
+    if (accountIds.length !== 1) {
+      select.disabled = true;
+      select.value = "";
+      select.innerHTML = '<option value="">请先且仅选择一个平台账号</option>';
+      status.textContent = "角色需绑定到唯一的平台账号";
+      setRetryVisible(false);
+      return [];
+    }
+
+    const accountId = accountIds[0];
+    const selectedCharacterId = select.value;
+    select.disabled = true;
+    select.innerHTML = '<option value="">角色加载中…</option>';
+    status.textContent = "正在加载该账号可用的角色";
+    setRetryVisible(false);
+    try {
+      const items = await loadCharacters(projectId, accountId, { force: true });
+      if (generation !== requestGeneration
+        || selectedAccountIds(accountInputs).length !== 1
+        || selectedAccountIds(accountInputs)[0] !== accountId) {
+        return items;
+      }
+      const availableIds = new Set(items.map((item) => item?.character?.id).filter(Boolean));
+      select.innerHTML = [
+        '<option value="">不使用角色</option>',
+        ...items.map(characterOption)
+      ].join("");
+      select.value = availableIds.has(selectedCharacterId) ? selectedCharacterId : "";
+      select.disabled = false;
+      status.textContent = items.length ? `可用角色 ${items.length} 个` : "该账号暂无可用角色";
+      setRetryVisible(false);
+      return items;
+    } catch (error) {
+      if (generation === requestGeneration) {
+        select.disabled = true;
+        select.value = "";
+        select.innerHTML = '<option value="">角色加载失败</option>';
+        status.textContent = `角色加载失败：${error.message}`;
+        setRetryVisible(true);
+      }
+      throw error;
+    }
+  }
+
+  retry?.addEventListener("click", () => refresh().catch(() => {}));
+  return { refresh };
+}
+
+export function workflowPayloadFromFormData(formData) {
+  const data = Object.fromEntries(formData);
+  delete data.characterSnapshot;
+  delete data.promptSnapshot;
+  data.topicIds = formData.getAll("topicIds");
+  data.targetPlatforms = formData.getAll("targetPlatforms");
+  data.topicSources = formData.getAll("topicSources");
+  data.materialSources = formData.getAll("materialSources");
+  data.platformAccountIds = formData.getAll("platformAccountIds");
+  data.characterId = formData.get("characterId") || "";
+  data.reviewTopic = formData.has("reviewTopic");
+  data.reviewMaterial = formData.has("reviewMaterial");
+  data.reviewContent = formData.has("reviewContent");
+  data.requireFactCheck = formData.has("requireFactCheck");
+  data.allowSearch = formData.has("allowSearch");
+  data.allowAutoPublish = formData.has("allowAutoPublish");
+  data.autoRetry = formData.has("autoRetry");
+  data.notifyAdmin = formData.has("notifyAdmin");
+  data.trigger = `${data.triggerType}：${data.schedule || ""}`;
+  return data;
 }
 
 export function renderWorkflows(root) {
@@ -58,6 +155,13 @@ export function renderWorkflows(root) {
               ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
               : `<span class="small muted">当前项目暂无启用的平台账号，请先在项目空间创建账号。</span>`}
           </div>
+          <label class="wide">工作流角色
+            <select name="characterId" data-workflow-character disabled>
+              <option value="">请先且仅选择一个平台账号</option>
+            </select>
+            <span class="small muted" data-workflow-character-status>角色需绑定到唯一的平台账号</span>
+            <button class="secondary" type="button" data-workflow-character-retry hidden>重新加载角色</button>
+          </label>
           <h3 class="wide">节点 AI 模型（只显示能力匹配的模型）</h3>
           ${nodeModelSelector("material", "素材模型", "text_generation")}
           ${nodeModelSelector("content", "成品模型", "text_generation")}
@@ -154,25 +258,24 @@ export function renderWorkflows(root) {
     <div id="jobProgress"></div>
   `;
 
-  root.querySelector("#workflowForm").addEventListener("submit", async (event) => {
+  const workflowForm = root.querySelector("#workflowForm");
+  const accountInputs = [...workflowForm.querySelectorAll('input[name="platformAccountIds"]')];
+  const characterSelector = createWorkflowCharacterSelector({
+    projectId: project.id,
+    accountInputs,
+    select: workflowForm.querySelector("[data-workflow-character]"),
+    status: workflowForm.querySelector("[data-workflow-character-status]"),
+    retry: workflowForm.querySelector("[data-workflow-character-retry]")
+  });
+  accountInputs.forEach((input) => input.addEventListener("change", () => {
+    characterSelector.refresh().catch(() => {});
+  }));
+
+  workflowForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const formData = new FormData(form);
-    const data = Object.fromEntries(formData);
-    data.topicIds = formData.getAll("topicIds");
-    data.targetPlatforms = formData.getAll("targetPlatforms");
-    data.topicSources = formData.getAll("topicSources");
-    data.materialSources = formData.getAll("materialSources");
-    data.platformAccountIds = formData.getAll("platformAccountIds");
-    data.reviewTopic = formData.has("reviewTopic");
-    data.reviewMaterial = formData.has("reviewMaterial");
-    data.reviewContent = formData.has("reviewContent");
-    data.requireFactCheck = formData.has("requireFactCheck");
-    data.allowSearch = formData.has("allowSearch");
-    data.allowAutoPublish = formData.has("allowAutoPublish");
-    data.autoRetry = formData.has("autoRetry");
-    data.notifyAdmin = formData.has("notifyAdmin");
-    data.trigger = `${data.triggerType}：${data.schedule || ""}`;
+    const data = workflowPayloadFromFormData(formData);
     try {
       const response = await api.post(`/api/projects/${project.id}/workflows`, data);
       state.workflows.unshift(response.item);

@@ -16,6 +16,160 @@ async function importBrowserModule(file) {
   return import(`${pathToFileURL(path.join(root, file)).href}?test=${Date.now()}-${Math.random()}`);
 }
 
+test("workflow character lists deduplicate by account, retry failures, and ignore an old session", async () => {
+  const store = await importBrowserModule("src/store.js");
+  const calls = [];
+  let releaseOldSession;
+  const oldSessionGate = new Promise((resolve) => { releaseOldSession = resolve; });
+  const get = async (requestPath) => {
+    calls.push(requestPath);
+    if (requestPath.includes("account-old-session")) await oldSessionGate;
+    if (requestPath.includes("account-retry")
+      && calls.filter((item) => item === requestPath).length === 1) {
+      throw new Error("temporary selector failure");
+    }
+    return {
+      items: [{
+        character: { id: `character-${calls.length}`, name: "Named character" },
+        ownerAccount: { id: "owner-account", accountName: "Named owner" }
+      }]
+    };
+  };
+
+  const first = store.loadWorkflowCharacters("project-selector", "account-a", { get });
+  const duplicate = store.loadWorkflowCharacters("project-selector", "account-a", { get });
+  assert.equal(first, duplicate);
+  assert.deepEqual(await first, [{
+    character: { id: "character-1", name: "Named character" },
+    ownerAccount: { id: "owner-account", accountName: "Named owner" }
+  }]);
+
+  await store.loadWorkflowCharacters("project-selector", "account-b", { get });
+  assert.equal(calls.filter((item) => item.includes("available-characters")).length, 2);
+
+  await assert.rejects(
+    store.loadWorkflowCharacters("project-selector", "account-retry", { get }),
+    /temporary selector failure/
+  );
+  await store.loadWorkflowCharacters("project-selector", "account-retry", { get });
+  assert.equal(calls.filter((item) => item.includes("account-retry")).length, 2);
+
+  const pending = store.loadWorkflowCharacters("project-old-session", "account-old-session", { get });
+  await Promise.resolve();
+  await store.logout();
+  releaseOldSession();
+  await pending;
+  assert.equal(
+    Object.keys(store.state.workflowCharactersBySelection).some((key) => key.includes("old-session")),
+    false
+  );
+});
+
+test("workflow character selector loads only after one account and rejects stale account results", async () => {
+  const { createWorkflowCharacterSelector } = await importBrowserModule("src/views/workflows.js");
+  const accountA = { value: "account-a", checked: false };
+  const accountB = { value: "account-b", checked: false };
+  const select = { disabled: false, value: "", innerHTML: "" };
+  const status = { textContent: "" };
+  const releases = {};
+  const calls = [];
+  const loadOptions = [];
+  const controller = createWorkflowCharacterSelector({
+    projectId: "project-a",
+    accountInputs: [accountA, accountB],
+    select,
+    status,
+    loadCharacters: (_projectId, accountId, options) => {
+      calls.push(accountId);
+      loadOptions.push(options);
+      return new Promise((resolve) => { releases[accountId] = resolve; });
+    }
+  });
+
+  await controller.refresh();
+  assert.equal(select.disabled, true);
+  assert.equal(select.value, "");
+  assert.deepEqual(calls, []);
+
+  accountA.checked = true;
+  const slowA = controller.refresh();
+  assert.equal(select.disabled, true);
+  accountA.checked = false;
+  accountB.checked = true;
+  const fastB = controller.refresh();
+  releases["account-b"]([{ character: { id: "character-b", name: "Beta" }, ownerAccount: { accountName: "Beta owner" } }]);
+  await fastB;
+  assert.equal(select.disabled, false);
+  assert.match(select.innerHTML, /Beta \/ Beta owner/);
+  assert.doesNotMatch(select.innerHTML, /character-b[^>]*>character-b/);
+  assert.deepEqual(loadOptions, [{ force: true }, { force: true }]);
+
+  releases["account-a"]([{ character: { id: "character-a", name: "Alpha" }, ownerAccount: { accountName: "Alpha owner" } }]);
+  await slowA;
+  assert.match(select.innerHTML, /Beta \/ Beta owner/);
+  assert.doesNotMatch(select.innerHTML, /Alpha/);
+
+  accountA.checked = true;
+  await controller.refresh();
+  assert.equal(select.disabled, true);
+  assert.equal(select.value, "");
+  assert.deepEqual(calls, ["account-a", "account-b"]);
+});
+
+test("workflow character selector clears unavailable choices and can retry a failed load", async () => {
+  const { createWorkflowCharacterSelector } = await importBrowserModule("src/views/workflows.js");
+  const account = { value: "account-retry", checked: true };
+  const select = { disabled: false, value: "character-old", innerHTML: "" };
+  const status = { textContent: "" };
+  const retry = {
+    hidden: true,
+    addEventListener(eventName, handler) {
+      assert.equal(eventName, "click");
+      this.click = handler;
+    }
+  };
+  let attempts = 0;
+  const controller = createWorkflowCharacterSelector({
+    projectId: "project-retry",
+    accountInputs: [account],
+    select,
+    status,
+    retry,
+    loadCharacters: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("network unavailable");
+      return [{ character: { id: "character-new", name: "New" }, ownerAccount: { accountName: "Owner" } }];
+    }
+  });
+
+  await assert.rejects(controller.refresh(), /network unavailable/);
+  assert.equal(select.disabled, true);
+  assert.match(status.textContent, /network unavailable/);
+  assert.equal(retry.hidden, false);
+  await retry.click();
+  assert.equal(attempts, 2);
+  assert.equal(select.disabled, false);
+  assert.equal(retry.hidden, true);
+  assert.equal(select.value, "");
+  assert.match(select.innerHTML, /New \/ Owner/);
+});
+
+test("workflow form serialization sends only the stable character id", async () => {
+  const { workflowPayloadFromFormData } = await importBrowserModule("src/views/workflows.js");
+  const formData = new URLSearchParams([
+    ["name", "Character workflow"],
+    ["platformAccountIds", "account-one"],
+    ["characterId", "character-stable"],
+    ["characterSnapshot", "attacker snapshot"],
+    ["promptSnapshot", "attacker prompt"]
+  ]);
+  const payload = workflowPayloadFromFormData(formData);
+  assert.equal(payload.characterId, "character-stable");
+  assert.deepEqual(payload.platformAccountIds, ["account-one"]);
+  assert.equal(Object.hasOwn(payload, "characterSnapshot"), false);
+  assert.equal(Object.hasOwn(payload, "promptSnapshot"), false);
+});
+
 test("character lists deduplicate concurrent project loads, isolate project switches, and retry failures", async () => {
   const store = await importBrowserModule("src/store.js");
   const calls = [];

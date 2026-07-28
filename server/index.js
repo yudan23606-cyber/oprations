@@ -956,6 +956,7 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
       const existing = workflowDb.workflows.find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
       const requestedCharacterUpdate = Object.hasOwn(body, "characterId");
       delete body.characterSnapshot;
+      delete body.promptSnapshot;
       if (Array.isArray(body.platformAccountIds)) {
         const resolved = resolveWorkflowAccounts(workflowDb, projectId, body.platformAccountIds);
         body.platformAccountIds = resolved.platformAccountIds;

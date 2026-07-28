@@ -21,6 +21,7 @@ export const state = {
   accountAiConfigs: {},
   charactersByProject: {},
   availableCharactersByProject: {},
+  workflowCharactersBySelection: {},
   characterDetails: {},
   characterGrantDirectoriesByProject: {},
   projectMembers: [],
@@ -137,6 +138,7 @@ export async function loadBootstrap() {
     platformAccounts: payload.platformAccounts || [],
     charactersByProject: {},
     availableCharactersByProject: {},
+    workflowCharactersBySelection: {},
     characterDetails: {},
     characterGrantDirectoriesByProject: {},
     projectMembers: payload.projectMembers || [],
@@ -226,6 +228,7 @@ export const api = {
 
 export const characterLoadsByProject = new Map();
 export const characterDetailLoads = new Map();
+export const workflowCharacterLoads = new Map();
 const characterGrantDirectoryLoads = new Map();
 const latestCharacterDetailRequest = new Map();
 let characterSessionGeneration = 0;
@@ -238,12 +241,47 @@ function resetCharacterSessionData() {
   characterSessionGeneration += 1;
   state.charactersByProject = {};
   state.availableCharactersByProject = {};
+  state.workflowCharactersBySelection = {};
   state.characterDetails = {};
   state.characterGrantDirectoriesByProject = {};
   characterLoadsByProject.clear();
   characterDetailLoads.clear();
+  workflowCharacterLoads.clear();
   characterGrantDirectoryLoads.clear();
   latestCharacterDetailRequest.clear();
+}
+
+function workflowCharacterKey(projectId, accountId) {
+  return JSON.stringify([projectId, accountId]);
+}
+
+export function loadWorkflowCharacters(projectId, accountId, { get = api.get, force = false } = {}) {
+  if (!projectId || !accountId) {
+    return Promise.reject(new Error("projectId and accountId are required"));
+  }
+  const key = workflowCharacterKey(projectId, accountId);
+  if (!force && Object.hasOwn(state.workflowCharactersBySelection, key)) {
+    return Promise.resolve(state.workflowCharactersBySelection[key]);
+  }
+  const inFlight = workflowCharacterLoads.get(key);
+  if (inFlight?.generation === characterSessionGeneration) return inFlight.promise;
+
+  const generation = characterSessionGeneration;
+  const entry = { generation, promise: null };
+  const promise = get(`/api/projects/${projectId}/available-characters?accountId=${encodeURIComponent(accountId)}`)
+    .then((response) => {
+      const items = response.items || [];
+      if (generation === characterSessionGeneration && workflowCharacterLoads.get(key) === entry) {
+        state.workflowCharactersBySelection[key] = items;
+      }
+      return items;
+    })
+    .finally(() => {
+      if (workflowCharacterLoads.get(key) === entry) workflowCharacterLoads.delete(key);
+    });
+  entry.promise = promise;
+  workflowCharacterLoads.set(key, entry);
+  return promise;
 }
 
 function characterDetailKey(projectId, characterId, accountId) {

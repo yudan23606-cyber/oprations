@@ -1,8 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 
 const {
   composeCharacterContext,
@@ -181,6 +182,41 @@ function characterWorkflow(overrides = {}) {
     },
     ...overrides
   };
+}
+
+async function availablePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+async function waitForServer(baseUrl, child) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode}`);
+    try {
+      const response = await fetch(`${baseUrl}/api/health`);
+      if (response.ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("server did not become ready");
+}
+
+async function apiRequest(baseUrl, method, pathname, token, body) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { "Content-Type": "application/json" })
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  return { status: response.status, body: await response.json() };
 }
 
 test("composes the exact character system-context order", () => {
@@ -624,4 +660,151 @@ test("manual queue, workflow.run, and retro.run handlers revalidate character ac
   );
   assert.ok(retroHandler.indexOf("validateWorkflowExecutionCharacter") >= 0);
   assert.ok(retroHandler.indexOf("validateWorkflowExecutionCharacter") < retroHandler.indexOf("runRetroAnalysis"));
+});
+
+test("workflow HTTP API filters selectable characters and owns every persisted snapshot", async (t) => {
+  const temp = createTempDataDir();
+  const originalDataDir = process.env.DATA_DIR;
+  process.env.DATA_DIR = temp.dataDir;
+  const { defaultDatabase, hashPassword } = require("../server/db");
+  const { ROLES } = require("../server/permissions");
+  const db = defaultDatabase();
+  const token = "workflow-character-http-token";
+  const now = "2026-07-28T00:00:00.000Z";
+  const userId = "workflow-character-admin";
+  db.users = [{
+    id: userId, name: "Workflow admin", phone: userId,
+    passwordHash: hashPassword("test-password"), role: ROLES.SUPER_ADMIN,
+    status: "启用", createdAt: now
+  }];
+  db.sessions = [{ id: "workflow-character-session", token, userId, expiresAt: "2999-01-01T00:00:00.000Z" }];
+  db.projects = [
+    { id: "workflow-owner-project", name: "Owner project", ownerId: userId, status: "active" },
+    { id: "workflow-consumer-project", name: "Consumer project", ownerId: userId, status: "active" }
+  ];
+  db.platformAccounts = [
+    { id: "workflow-owner-account", projectId: "workflow-owner-project", platform: "web", accountName: "Owner Name", status: "active" },
+    { id: "workflow-consumer-account", projectId: "workflow-consumer-project", platform: "wechat", accountName: "Consumer One", status: "active" },
+    { id: "workflow-consumer-account-2", projectId: "workflow-consumer-project", platform: "wechat", accountName: "Consumer Two", status: "active" }
+  ];
+  const characterRows = [
+    ["workflow-owned-character", "workflow-consumer-project", "workflow-consumer-account", "Owned Character", "active"],
+    ["workflow-granted-character", "workflow-owner-project", "workflow-owner-account", "Granted Character", "active"],
+    ["workflow-inactive-character", "workflow-owner-project", "workflow-owner-account", "Inactive Character", "inactive"],
+    ["workflow-future-character", "workflow-owner-project", "workflow-owner-account", "Future Character", "active"],
+    ["workflow-expired-character", "workflow-owner-project", "workflow-owner-account", "Expired Character", "active"],
+    ["workflow-revoked-character", "workflow-owner-project", "workflow-owner-account", "Revoked Character", "active"]
+  ];
+  db.characters = characterRows.map(([idValue, projectId, ownerAccountId, name, status], index) => ({
+    id: idValue, projectId, ownerAccountId, name, type: "creator", status,
+    currentPromptVersionId: `workflow-prompt-${index}`,
+    visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [], knowledgeRules: [],
+    createdBy: userId, createdAt: now, updatedAt: now
+  }));
+  db.characterPromptVersions = characterRows.map(([characterId], index) => ({
+    id: `workflow-prompt-${index}`, characterId, version: 1, prompt: `Prompt ${index}`,
+    changeSummary: "seed", createdBy: userId, createdAt: now
+  }));
+  db.characterGrants = [
+    ["workflow-grant-active", "workflow-granted-character", "active", null, null, null],
+    ["workflow-grant-inactive-character", "workflow-inactive-character", "active", null, null, null],
+    ["workflow-grant-future", "workflow-future-character", "active", "2999-01-01T00:00:00.000Z", null, null],
+    ["workflow-grant-expired", "workflow-expired-character", "active", null, "2000-01-01T00:00:00.000Z", null],
+    ["workflow-grant-revoked", "workflow-revoked-character", "revoked", null, null, now]
+  ].map(([idValue, characterId, status, startsAt, expiresAt, revokedAt]) => ({
+    id: idValue, characterId, ownerProjectId: "workflow-owner-project",
+    targetProjectId: "workflow-consumer-project", allowedAccountIds: ["workflow-consumer-account"],
+    status, startsAt, expiresAt, revokedAt, createdBy: userId, createdAt: now, updatedAt: now
+  }));
+  fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
+
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.join(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    temp.cleanup();
+    if (originalDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = originalDataDir;
+  });
+  await waitForServer(baseUrl, child).catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
+
+  const available = await apiRequest(baseUrl, "GET",
+    "/api/projects/workflow-consumer-project/available-characters?accountId=workflow-consumer-account", token);
+  assert.equal(available.status, 200);
+  assert.deepEqual(
+    available.body.items.map((item) => [item.character.name, item.ownerAccount.accountName]).sort(),
+    [["Granted Character", "Owner Name"], ["Owned Character", "Consumer One"]]
+  );
+
+  const created = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
+    name: "Character workflow", platformAccountIds: ["workflow-consumer-account"],
+    characterId: "workflow-granted-character",
+    characterSnapshot: { name: "Forged", ownerAccountId: "forged", promptVersionId: "forged" },
+    promptSnapshot: "must not persist"
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.item.characterId, "workflow-granted-character");
+  assert.deepEqual(created.body.item.characterSnapshot, {
+    name: "Granted Character", ownerAccountId: "workflow-owner-account", promptVersionId: "workflow-prompt-1"
+  });
+  assert.equal(Object.hasOwn(created.body.item, "promptSnapshot"), false);
+
+  const accountFirst = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
+    name: "Invalid account first", platformAccountIds: ["account-does-not-exist"],
+    characterId: "character-does-not-exist"
+  });
+  assert.equal(accountFirst.status, 400);
+  assert.match(accountFirst.body.error, /account/i);
+
+  const refreshedSnapshot = await apiRequest(baseUrl, "PATCH",
+    `/api/projects/workflow-consumer-project/workflows/${created.body.item.id}`, token,
+    {
+      characterId: "workflow-granted-character",
+      characterSnapshot: { name: "FORGED-PATCH-CHARACTER" },
+      promptSnapshot: "FORGED-PATCH-PROMPT"
+    });
+  assert.equal(refreshedSnapshot.status, 200);
+  assert.deepEqual(refreshedSnapshot.body.item.characterSnapshot, {
+    name: "Granted Character", ownerAccountId: "workflow-owner-account", promptVersionId: "workflow-prompt-1"
+  });
+
+  const invalidSwitch = await apiRequest(baseUrl, "PATCH",
+    `/api/projects/workflow-consumer-project/workflows/${created.body.item.id}`, token,
+    { platformAccountIds: ["workflow-consumer-account-2"] });
+  assert.equal(invalidSwitch.status, 400);
+
+  const removed = await apiRequest(baseUrl, "PATCH",
+    `/api/projects/workflow-consumer-project/workflows/${created.body.item.id}`, token,
+    {
+      characterId: "",
+      characterSnapshot: { name: "CLIENT-CHARACTER-SNAPSHOT-MUST-NOT-PERSIST" },
+      promptSnapshot: "CLIENT-PROMPT-SNAPSHOT-MUST-NOT-PERSIST"
+    });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.item.characterId, "");
+  assert.equal(removed.body.item.characterSnapshot, null);
+  assert.equal(Object.hasOwn(removed.body.item, "promptSnapshot"), false);
+  const persistedAfterRemoval = fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8");
+  assert.doesNotMatch(
+    persistedAfterRemoval,
+    /CLIENT-(?:CHARACTER|PROMPT)-SNAPSHOT-MUST-NOT-PERSIST|FORGED-PATCH-(?:CHARACTER|PROMPT)/
+  );
+
+  const legacy = await apiRequest(baseUrl, "POST", "/api/projects/workflow-consumer-project/workflows", token, {
+    name: "Legacy workflow",
+    platformAccountIds: ["workflow-consumer-account", "workflow-consumer-account-2"]
+  });
+  assert.equal(legacy.status, 201);
+  assert.equal(Boolean(legacy.body.item.characterId), false);
 });
