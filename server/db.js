@@ -3,6 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { config } = require("./config");
 const { id } = require("./id");
+const { normalizeCharacterReferenceCleanupTask } = require("./characterReferenceCleanupPolicy");
 
 const dbPath = path.join(config.dataDir, "ops-platform-db.json");
 
@@ -254,6 +255,12 @@ function normalizeDatabase(db) {
   db.characterGrants ||= [];
   db.characterUsageLogs ||= [];
   db.characterReferenceCleanupTasks ||= [];
+  if (Array.isArray(db.characterReferenceCleanupTasks)) {
+    for (const task of db.characterReferenceCleanupTasks) {
+      if (!task || typeof task !== "object" || Array.isArray(task)) continue;
+      Object.assign(task, normalizeCharacterReferenceCleanupTask(task));
+    }
+  }
   db.projectAiConfigs ||= [];
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];

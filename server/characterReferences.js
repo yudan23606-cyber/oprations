@@ -5,6 +5,11 @@ const { config } = require("./config");
 const { id } = require("./id");
 const { assertProjectAuthority } = require("./characters");
 const { resolveCharacterAccess } = require("./characterAccess");
+const {
+  MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+  normalizeCharacterReferenceCleanupAttempts,
+  normalizeCharacterReferenceCleanupTask
+} = require("./characterReferenceCleanupPolicy");
 
 const FILE_TYPES = new Map([
   ["image/png", { extension: "png", extensions: new Set([".png"]), maxBytes: () => config.characterReferenceImageMaxBytes }],
@@ -13,8 +18,6 @@ const FILE_TYPES = new Map([
   ["video/mp4", { extension: "mp4", extensions: new Set([".mp4"]), maxBytes: () => config.characterReferenceVideoMaxBytes }],
   ["video/webm", { extension: "webm", extensions: new Set([".webm"]), maxBytes: () => config.characterReferenceVideoMaxBytes }]
 ]);
-const MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS = 5;
-
 function invalidUse(message) {
   const error = new Error(message);
   error.statusCode = 400;
@@ -280,12 +283,14 @@ function retryPendingCharacterReferenceCleanups(tasks, dependencies = {}) {
   return (Array.isArray(tasks) ? tasks : [])
     .filter((task) => task?.status === "pending")
     .map((task) => {
-      const attempts = Number(task.attempts || 0);
+      const normalizedTask = normalizeCharacterReferenceCleanupTask(task);
+      const attempts = normalizedTask.attempts;
       if (attempts >= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS) {
         return {
           id: task.id,
           ok: false,
           exhausted: true,
+          attempts,
           error: "character reference cleanup retry limit reached"
         };
       }
@@ -293,12 +298,14 @@ function retryPendingCharacterReferenceCleanups(tasks, dependencies = {}) {
         const fields = ["targetName", "stagedName"].filter((field) => task[field]);
         if (!fields.length) throw invalidUse("reference cleanup target is required");
         for (const field of fields) removeFile(controlledReferenceCleanupPath(task, field));
-        return { id: task.id, ok: true, exhausted: false, error: "" };
+        return { id: task.id, ok: true, exhausted: false, attempts, error: "" };
       } catch {
+        const nextAttempts = normalizeCharacterReferenceCleanupAttempts(attempts + 1);
         return {
           id: task.id,
           ok: false,
-          exhausted: attempts + 1 >= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+          exhausted: nextAttempts >= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+          attempts: nextAttempts,
           error: "character reference cleanup retry failed"
         };
       }
@@ -321,14 +328,13 @@ function resumePendingCharacterReferenceCleanups(dependencies = {}) {
         const result = byId.get(task.id);
         if (!result) return [task];
         if (result.ok) return [];
-        const attempts = Math.min(
-          Number(task.attempts || 0) + 1,
-          MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS
-        );
+        const normalizedTask = normalizeCharacterReferenceCleanupTask(task);
+        const attempts = normalizeCharacterReferenceCleanupAttempts(result.attempts);
         return [{
-          ...task,
+          ...normalizedTask,
           status: result.exhausted ? "failed" : "pending",
           attempts,
+          maxAttempts: MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
           error: result.error,
           lastAttemptAt: new Date().toISOString()
         }];

@@ -406,6 +406,69 @@ test("reference cleanup persists each failure, stops after five attempts, and ne
   assert.equal(db.characterReferenceCleanupTasks[0].attempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
 });
 
+test("legacy malformed reference cleanup counters are bounded to five removals", () => {
+  for (const [label, malformedAttempts] of [
+    ["string", "not-a-number"],
+    ["NaN", Number.NaN],
+    ["infinity", Number.POSITIVE_INFINITY],
+    ["negative", -4],
+    ["fraction", 1.5]
+  ]) {
+    const db = database();
+    const character = create(db);
+    db.characterReferenceCleanupTasks = [cleanupTask(character, `orphan-${label}.tmp`, {
+      attempts: malformedAttempts,
+      maxAttempts: "not-a-number"
+    })];
+    let removals = 0;
+    const dependencies = {
+      readDatabase: () => db,
+      transaction: (mutator) => mutator(db),
+      removeFile: () => {
+        removals += 1;
+        throw new Error("cleanup failed");
+      }
+    };
+
+    for (let attempt = 1; attempt <= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS; attempt += 1) {
+      resumePendingCharacterReferenceCleanups(dependencies);
+      const stored = db.characterReferenceCleanupTasks[0];
+      assert.equal(stored.attempts, attempt, `${label} attempt ${attempt}`);
+      assert.equal(Number.isSafeInteger(stored.attempts), true, `${label} stores a safe integer`);
+      assert.equal(stored.maxAttempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+    }
+
+    resumePendingCharacterReferenceCleanups(dependencies);
+    assert.equal(removals, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS, `${label} has no sixth removal`);
+    assert.equal(db.characterReferenceCleanupTasks[0].status, "failed");
+  }
+
+  for (const malformedAttempts of [
+    MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+    MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS + 1,
+    Number.MAX_SAFE_INTEGER
+  ]) {
+    const db = database();
+    const character = create(db);
+    db.characterReferenceCleanupTasks = [cleanupTask(character, "orphan-exhausted.tmp", {
+      attempts: malformedAttempts,
+      maxAttempts: -1
+    })];
+    let removals = 0;
+
+    resumePendingCharacterReferenceCleanups({
+      readDatabase: () => db,
+      transaction: (mutator) => mutator(db),
+      removeFile: () => { removals += 1; }
+    });
+
+    assert.equal(removals, 0);
+    assert.equal(db.characterReferenceCleanupTasks[0].attempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+    assert.equal(db.characterReferenceCleanupTasks[0].maxAttempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+    assert.equal(db.characterReferenceCleanupTasks[0].status, "failed");
+  }
+});
+
 test("reference cleanup status persistence failure is explicit and path-free", () => {
   const db = database();
   const character = create(db);

@@ -90,6 +90,41 @@ test("normalization adds M2 character collections without replacing existing arr
   }
 });
 
+test("reference cleanup counter normalization and migration are idempotent", () => {
+  const cases = [
+    { id: "string", status: "pending", attempts: "not-a-number", maxAttempts: "bad" },
+    { id: "nan", status: "pending", attempts: Number.NaN, maxAttempts: Number.NaN },
+    { id: "negative", status: "pending", attempts: -1, maxAttempts: -2 },
+    { id: "fraction", status: "pending", attempts: 1.5, maxAttempts: 1.5 },
+    { id: "huge", status: "pending", attempts: Number.MAX_SAFE_INTEGER, maxAttempts: Number.MAX_SAFE_INTEGER }
+  ];
+  const expected = [
+    { id: "string", status: "pending", attempts: 0, maxAttempts: 5 },
+    { id: "nan", status: "pending", attempts: 0, maxAttempts: 5 },
+    { id: "negative", status: "pending", attempts: 0, maxAttempts: 5 },
+    { id: "fraction", status: "pending", attempts: 0, maxAttempts: 5 },
+    { id: "huge", status: "failed", attempts: 5, maxAttempts: 5 }
+  ];
+
+  const normalizedDb = defaultDatabase();
+  const originalArray = structuredClone(cases);
+  normalizedDb.characterReferenceCleanupTasks = originalArray;
+  normalizeDatabase(normalizedDb);
+  assert.strictEqual(normalizedDb.characterReferenceCleanupTasks, originalArray);
+  assert.deepEqual(normalizedDb.characterReferenceCleanupTasks, expected);
+  const normalizedOnce = structuredClone(normalizedDb.characterReferenceCleanupTasks);
+  normalizeDatabase(normalizedDb);
+  assert.deepEqual(normalizedDb.characterReferenceCleanupTasks, normalizedOnce);
+
+  const migratedDb = defaultDatabase();
+  migratedDb.characterReferenceCleanupTasks = structuredClone(cases);
+  migrateDatabase(migratedDb);
+  assert.deepEqual(migratedDb.characterReferenceCleanupTasks, expected);
+  const migratedOnce = structuredClone(migratedDb.characterReferenceCleanupTasks);
+  migrateDatabase(migratedDb);
+  assert.deepEqual(migratedDb.characterReferenceCleanupTasks, migratedOnce);
+});
+
 test("M2 migration adds its collections once while preserving a realistic M1 database", () => {
   const db = defaultDatabase();
   normalizeDatabase(db);
