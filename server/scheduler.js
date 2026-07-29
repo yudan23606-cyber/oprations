@@ -63,14 +63,14 @@ function checkSchedules(now = new Date(), dependencies = {}) {
   const logFailure = dependencies.logFailure
     || ((failure) => console.error("Scheduled workflow failed", failure));
   const db = load();
-  const due = db.workflows.filter((workflow) => shouldRunNow(workflow, now));
   const created = [];
 
-  for (const workflow of due) {
+  for (const workflow of Array.isArray(db.workflows) ? db.workflows : []) {
     try {
+      if (!shouldRunNow(workflow, now)) continue;
       validateScheduledWorkflow(db, workflow);
       transact((nextDb) => {
-        const nextWorkflow = nextDb.workflows.find((item) => item.id === workflow.id);
+        const nextWorkflow = nextDb.workflows.find((item) => item?.id === workflow.id);
         if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
       });
       created.push(createJob({
@@ -84,7 +84,9 @@ function checkSchedules(now = new Date(), dependencies = {}) {
         }
       }));
     } catch {
-      logFailure({ scheduleId: safeScheduleId(workflow.id), error: "scheduled workflow failed" });
+      try {
+        logFailure({ scheduleId: safeScheduleId(workflow?.id), error: "scheduled workflow failed" });
+      } catch {}
     }
   }
   return created;

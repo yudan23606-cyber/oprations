@@ -8,7 +8,8 @@ const { migrateDatabase } = require("../server/migrate");
 const { createTempDataDir } = require("./helpers/temp-db");
 
 const M2_COLLECTIONS = [
-  "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"
+  "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs",
+  "characterReferenceCleanupTasks"
 ];
 
 test("default database includes M1 account, AI, and M2 character collections", () => {
@@ -16,7 +17,8 @@ test("default database includes M1 account, AI, and M2 character collections", (
 
   for (const key of [
     "platformAccounts", "projectAiConfigs", "accountAiConfigs", "aiExecutionLogs",
-    "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"
+    "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs",
+    "characterReferenceCleanupTasks"
   ]) {
     assert.deepEqual(db[key], []);
   }
@@ -58,6 +60,7 @@ test("normalization adds M2 character collections without replacing existing arr
   const characterReferences = [{ id: "reference_1" }];
   const characterGrants = [{ id: "grant_1" }];
   const characterUsageLogs = [{ id: "usage_1" }];
+  const characterReferenceCleanupTasks = [{ id: "cleanup_1" }];
   const db = {
     settings: {},
     projects: [],
@@ -65,7 +68,8 @@ test("normalization adds M2 character collections without replacing existing arr
     characterPromptVersions,
     characterReferences,
     characterGrants,
-    characterUsageLogs
+    characterUsageLogs,
+    characterReferenceCleanupTasks
   };
 
   assert.strictEqual(normalizeDatabase(db), db);
@@ -74,10 +78,14 @@ test("normalization adds M2 character collections without replacing existing arr
   assert.strictEqual(db.characterReferences, characterReferences);
   assert.strictEqual(db.characterGrants, characterGrants);
   assert.strictEqual(db.characterUsageLogs, characterUsageLogs);
+  assert.strictEqual(db.characterReferenceCleanupTasks, characterReferenceCleanupTasks);
 
   const legacy = { settings: {}, projects: [] };
   normalizeDatabase(legacy);
-  for (const key of ["characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs"]) {
+  for (const key of [
+    "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs",
+    "characterReferenceCleanupTasks"
+  ]) {
     assert.deepEqual(legacy[key], []);
   }
 });
@@ -111,7 +119,7 @@ test("M2 migration adds its collections once while preserving a realistic M1 dat
   assert.deepEqual(first, {
     createdAccounts: 0,
     backfilledReferences: 0,
-    createdCharacterCollections: 5,
+    createdCharacterCollections: 6,
     normalizedCharacters: 0,
     repairedPromptPointers: 0
   });
@@ -245,7 +253,7 @@ test("migration backs up the original M1 file before writing and reports a zero-
       ok: true,
       createdAccounts: 0,
       backfilledReferences: 0,
-      createdCharacterCollections: 5,
+      createdCharacterCollections: 6,
       normalizedCharacters: 0,
       repairedPromptPointers: 0,
       backupPath: "<backup>"

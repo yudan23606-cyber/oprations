@@ -86,13 +86,24 @@ function allowlistedObject(value, fields, sensitiveStrings) {
   }));
 }
 
+function safeSnapshotIdentifier(value, sensitiveStrings) {
+  const text = typeof value === "string" ? value.trim() : "";
+  const normalized = normalizedKey(text);
+  const safe = sanitizeSnapshotValue(text, sensitiveStrings);
+  if (!text || safe !== text || normalized.includes("credential") || normalized.includes("password")
+    || normalized.includes("secret") || normalized.includes("apikey")) {
+    throw new Error("Unsafe snapshot identifier");
+  }
+  return text;
+}
+
 function safeCharacterExecutionSnapshot(access) {
   const sensitiveStrings = collectSensitiveStrings(access);
   return {
     schemaVersion: 1,
-    characterId: access.character.id,
-    promptVersionId: access.promptVersion.id,
-    ownerAccountId: access.ownerAccount.id,
+    characterId: safeSnapshotIdentifier(access.character.id, sensitiveStrings),
+    promptVersionId: safeSnapshotIdentifier(access.promptVersion.id, sensitiveStrings),
+    ownerAccountId: safeSnapshotIdentifier(access.ownerAccount.id, sensitiveStrings),
     characterName: sanitizeSnapshotValue(String(access.character.name || ""), sensitiveStrings) || "",
     prompt: sanitizeSnapshotValue(String(access.promptVersion.prompt || ""), sensitiveStrings) || "",
     visualIdentity: allowlistedObject(access.character.visualIdentity, VISUAL_IDENTITY_FIELDS, sensitiveStrings),

@@ -61,6 +61,7 @@ function defaultDatabase() {
     characterReferences: [],
     characterGrants: [],
     characterUsageLogs: [],
+    characterReferenceCleanupTasks: [],
     assetCleanupTasks: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
@@ -252,6 +253,7 @@ function normalizeDatabase(db) {
   db.characterReferences ||= [];
   db.characterGrants ||= [];
   db.characterUsageLogs ||= [];
+  db.characterReferenceCleanupTasks ||= [];
   db.projectAiConfigs ||= [];
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];

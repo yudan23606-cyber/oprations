@@ -7,7 +7,8 @@ const CHARACTER_COLLECTIONS = [
   "characterPromptVersions",
   "characterReferences",
   "characterGrants",
-  "characterUsageLogs"
+  "characterUsageLogs",
+  "characterReferenceCleanupTasks"
 ];
 
 function countLegacyState(db) {

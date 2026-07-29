@@ -24,6 +24,7 @@ const {
 } = require("./characterPrompt");
 const { sanitizeSensitive } = require("./sanitize");
 const { runContentRevision } = require("./contentRevision");
+const { resumePendingCharacterReferenceCleanups } = require("./characterReferences");
 const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
@@ -2689,6 +2690,7 @@ server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
   resumePendingAssetCleanups();
+  resumePendingCharacterReferenceCleanups();
   jobs.resumeStaleJobs();
   scheduler.start();
 });

@@ -8,6 +8,7 @@ const PROJECT_COLLECTIONS = [
   "knowledgeBase", "topics", "contentItems", "leads", "assets", "sourceDocuments",
   "pendingKnowledgeItems", "materialPacks", "reviewRecords", "exceptionTasks", "agents",
   "jobs", "ingestKeys", "workflows", "workflowRuns", "metricSnapshots", "publishRecords",
+  "characterReferenceCleanupTasks",
   "retroReports"
 ];
 const MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS = 5;

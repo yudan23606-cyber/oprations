@@ -341,6 +341,35 @@ test("execution snapshot preserves safe prompt text while redacting credentials 
   assert.equal(JSON.stringify(snapshot).includes("unrestricted"), false);
 });
 
+test("execution snapshot rejects unsafe top-level identifiers while preserving normal identifiers", () => {
+  const access = {
+    character: { id: "character-safe", name: "Safe", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [] },
+    promptVersion: { id: "prompt-safe", prompt: "safe prompt text" },
+    ownerAccount: { id: "account-safe" }
+  };
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(safeCharacterExecutionSnapshot(access))
+      .filter(([key]) => ["characterId", "promptVersionId", "ownerAccountId", "prompt"].includes(key))),
+    {
+      characterId: "character-safe",
+      promptVersionId: "prompt-safe",
+      ownerAccountId: "account-safe",
+      prompt: "safe prompt text"
+    }
+  );
+
+  for (const [pathName, unsafeId] of [
+    ["character", "sk-live-character-secret"],
+    ["promptVersion", "private/voice.wav"],
+    ["ownerAccount", "C:\\private\\account.json"],
+    ["character", "credential-secret-value"]
+  ]) {
+    const poisoned = structuredClone(access);
+    poisoned[pathName].id = unsafeId;
+    assert.throws(() => safeCharacterExecutionSnapshot(poisoned), /unsafe snapshot identifier/i);
+  }
+});
+
 test("character workflow selection and runtime require the sole target platform to match its account", () => {
   const db = fixtureDb();
   for (const targetPlatforms of [[], ["web"], ["wechat", "web"]]) {
@@ -823,6 +852,39 @@ test("scheduler isolates one invalid workflow and logs only sanitized failure da
   assert.equal(failures[0].scheduleId, "invalid-schedule");
   assert.equal(JSON.stringify(failures).includes("sk-live"), false);
   assert.equal(JSON.stringify(failures).includes("private/voice.wav"), false);
+});
+
+test("scheduler isolates invalid due-state data, malformed workflows, and a throwing failure logger", () => {
+  const now = new Date("2026-07-29T05:30:00.000Z");
+  const db = fixtureDb();
+  db.workflows = [
+    characterWorkflow({
+      id: "invalid-last-run",
+      characterId: "",
+      trigger: "* * * * *",
+      lastScheduledRunAt: "not-a-date"
+    }),
+    null,
+    characterWorkflow({ id: "valid-after-invalid", characterId: "", trigger: "* * * * *" })
+  ];
+  const created = [];
+  let logAttempts = 0;
+
+  assert.doesNotThrow(() => checkSchedules(now, {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    createJob: (job) => {
+      created.push(job.payload.workflowId);
+      return { id: `job-${job.payload.workflowId}` };
+    },
+    logFailure: () => {
+      logAttempts += 1;
+      throw new Error("C:\\private\\logger.txt sk-live-logger-secret");
+    }
+  }));
+
+  assert.equal(logAttempts, 2);
+  assert.deepEqual(created, ["valid-after-invalid"]);
 });
 
 test("the default workflow persistence writes character usage to disk", () => {

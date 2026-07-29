@@ -20,6 +20,7 @@ const {
   readCharacterReference,
   characterReferenceRoot,
   persistCharacterReference,
+  resumePendingCharacterReferenceCleanups,
   MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS
 } = require("../server/characterReferences");
 const { createCharacterGrant } = require("../server/characterAccess");
@@ -329,4 +330,96 @@ test("failed reference compensation persists a bounded safe retry record", () =>
   assert.equal(JSON.stringify(retryRecord).includes("uploaded-secret-bytes"), false);
   assert.equal(JSON.stringify(retryRecord).includes("sk-live"), false);
   assert.equal(JSON.stringify(retryRecord).includes("private"), false);
+});
+
+function cleanupTask(character, filename, overrides = {}) {
+  return {
+    id: `cleanup-${filename}`,
+    projectId: "owner-project",
+    characterId: character.id,
+    targetName: filename,
+    status: "pending",
+    attempts: 0,
+    maxAttempts: MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+    error: "character reference cleanup failed",
+    ...overrides
+  };
+}
+
+test("pending reference cleanup rebuilds a controlled path and removes successful tasks", () => {
+  const db = database();
+  const character = create(db);
+  const root = characterReferenceRoot("owner-project", character.id);
+  fs.mkdirSync(root, { recursive: true });
+  const target = path.join(root, "orphan-safe.tmp");
+  const outside = path.join(dataDir, "outside-reference.tmp");
+  fs.writeFileSync(target, "orphan");
+  fs.writeFileSync(outside, "outside");
+  db.characterReferenceCleanupTasks = [
+    cleanupTask(character, "orphan-safe.tmp"),
+    cleanupTask(character, "../outside-reference.tmp", { id: "cleanup-invalid" })
+  ];
+
+  const results = resumePendingCharacterReferenceCleanups({
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db)
+  });
+
+  assert.deepEqual(results.map((result) => [result.id, result.ok]), [
+    ["cleanup-orphan-safe.tmp", true],
+    ["cleanup-invalid", false]
+  ]);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(fs.existsSync(outside), true);
+  assert.equal(db.characterReferenceCleanupTasks.length, 1);
+  assert.equal(db.characterReferenceCleanupTasks[0].id, "cleanup-invalid");
+  assert.equal(db.characterReferenceCleanupTasks[0].attempts, 1);
+});
+
+test("reference cleanup persists each failure, stops after five attempts, and never performs a sixth removal", () => {
+  const db = database();
+  const character = create(db);
+  db.characterReferenceCleanupTasks = [cleanupTask(character, "orphan-retry.tmp")];
+  let removals = 0;
+  const dependencies = {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    removeFile: () => {
+      removals += 1;
+      throw new Error("C:\\private\\orphan-retry.tmp sk-live-do-not-persist");
+    }
+  };
+
+  for (let attempt = 1; attempt <= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS; attempt += 1) {
+    resumePendingCharacterReferenceCleanups(dependencies);
+    assert.equal(db.characterReferenceCleanupTasks[0].attempts, attempt);
+    assert.equal(
+      db.characterReferenceCleanupTasks[0].status,
+      attempt === MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS ? "failed" : "pending"
+    );
+    assert.equal(JSON.stringify(db.characterReferenceCleanupTasks[0]).includes("private"), false);
+    assert.equal(JSON.stringify(db.characterReferenceCleanupTasks[0]).includes("sk-live"), false);
+  }
+
+  resumePendingCharacterReferenceCleanups(dependencies);
+  assert.equal(removals, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+  assert.equal(db.characterReferenceCleanupTasks[0].attempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+});
+
+test("reference cleanup status persistence failure is explicit and path-free", () => {
+  const db = database();
+  const character = create(db);
+  db.characterReferenceCleanupTasks = [cleanupTask(character, "orphan-persist.tmp")];
+
+  assert.throws(() => resumePendingCharacterReferenceCleanups({
+    readDatabase: () => db,
+    removeFile: () => { throw new Error("C:\\private\\remove.txt"); },
+    transaction: (mutator) => {
+      mutator(structuredClone(db));
+      throw new Error("C:\\private\\database.json sk-live-database-secret");
+    }
+  }), (error) => error.message === "Character reference cleanup status could not be persisted"
+    && !error.message.includes("private") && !error.message.includes("sk-live"));
+  assert.equal(db.characterReferenceCleanupTasks[0].attempts, 0);
+  assert.equal(db.characterReferenceCleanupTasks[0].status, "pending");
 });

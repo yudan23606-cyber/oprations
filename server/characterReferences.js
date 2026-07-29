@@ -262,6 +262,84 @@ function persistReferenceCleanupRetry(record, persistCleanupRetry, primaryError)
   }
 }
 
+function controlledReferenceCleanupPath(task, field) {
+  const projectId = safePathPart(task.projectId, "projectId");
+  const characterId = safePathPart(task.characterId, "characterId");
+  const filename = safePathPart(task[field], field);
+  const root = path.resolve(characterReferenceRoot(projectId, characterId));
+  const target = path.resolve(root, filename);
+  const relative = path.relative(root, target);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw invalidUse("reference cleanup path is invalid");
+  }
+  return target;
+}
+
+function retryPendingCharacterReferenceCleanups(tasks, dependencies = {}) {
+  const removeFile = dependencies.removeFile || ((target) => fs.rmSync(target, { force: true }));
+  return (Array.isArray(tasks) ? tasks : [])
+    .filter((task) => task?.status === "pending")
+    .map((task) => {
+      const attempts = Number(task.attempts || 0);
+      if (attempts >= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS) {
+        return {
+          id: task.id,
+          ok: false,
+          exhausted: true,
+          error: "character reference cleanup retry limit reached"
+        };
+      }
+      try {
+        const fields = ["targetName", "stagedName"].filter((field) => task[field]);
+        if (!fields.length) throw invalidUse("reference cleanup target is required");
+        for (const field of fields) removeFile(controlledReferenceCleanupPath(task, field));
+        return { id: task.id, ok: true, exhausted: false, error: "" };
+      } catch {
+        return {
+          id: task.id,
+          ok: false,
+          exhausted: attempts + 1 >= MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS,
+          error: "character reference cleanup retry failed"
+        };
+      }
+    });
+}
+
+function resumePendingCharacterReferenceCleanups(dependencies = {}) {
+  const load = dependencies.readDatabase || require("./db").readDatabase;
+  const transact = dependencies.transaction || require("./db").transaction;
+  const database = load();
+  const results = retryPendingCharacterReferenceCleanups(
+    database.characterReferenceCleanupTasks,
+    dependencies
+  );
+  if (!results.length) return [];
+  const byId = new Map(results.map((result) => [result.id, result]));
+  try {
+    transact((db) => {
+      db.characterReferenceCleanupTasks = (db.characterReferenceCleanupTasks || []).flatMap((task) => {
+        const result = byId.get(task.id);
+        if (!result) return [task];
+        if (result.ok) return [];
+        const attempts = Math.min(
+          Number(task.attempts || 0) + 1,
+          MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS
+        );
+        return [{
+          ...task,
+          status: result.exhausted ? "failed" : "pending",
+          attempts,
+          error: result.error,
+          lastAttemptAt: new Date().toISOString()
+        }];
+      });
+    });
+  } catch {
+    throw new Error("Character reference cleanup status could not be persisted");
+  }
+  return results;
+}
+
 function persistCharacterReference(context, input, actor, dependencies = {}) {
   const database = dependencies.read ? dependencies.read() : require("./db").readDatabase();
   const transact = dependencies.transact || require("./db").transaction;
@@ -337,5 +415,7 @@ module.exports = {
   deactivateCharacterReference,
   readCharacterReference,
   characterReferenceRoot,
+  retryPendingCharacterReferenceCleanups,
+  resumePendingCharacterReferenceCleanups,
   MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS
 };
