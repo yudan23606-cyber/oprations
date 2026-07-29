@@ -63,6 +63,14 @@ function defaultDatabase() {
     characterGrants: [],
     characterUsageLogs: [],
     characterReferenceCleanupTasks: [],
+    videoProjects: [],
+    scriptVersions: [],
+    storyboards: [],
+    shots: [],
+    shotVersions: [],
+    assetCandidates: [],
+    storyboardReviews: [],
+    storyboardReviewPolicies: [],
     assetCleanupTasks: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
@@ -255,6 +263,14 @@ function normalizeDatabase(db) {
   db.characterGrants ||= [];
   db.characterUsageLogs ||= [];
   db.characterReferenceCleanupTasks ||= [];
+  db.videoProjects ||= [];
+  db.scriptVersions ||= [];
+  db.storyboards ||= [];
+  db.shots ||= [];
+  db.shotVersions ||= [];
+  db.assetCandidates ||= [];
+  db.storyboardReviews ||= [];
+  db.storyboardReviewPolicies ||= [];
   if (Array.isArray(db.characterReferenceCleanupTasks)) {
     for (const task of db.characterReferenceCleanupTasks) {
       if (!task || typeof task !== "object" || Array.isArray(task)) continue;

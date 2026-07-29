@@ -12,6 +12,11 @@ const M2_COLLECTIONS = [
   "characterReferenceCleanupTasks"
 ];
 
+const M3_COLLECTIONS = [
+  "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions", "assetCandidates",
+  "storyboardReviews", "storyboardReviewPolicies"
+];
+
 test("default database includes M1 account, AI, and M2 character collections", () => {
   const db = defaultDatabase();
 
@@ -88,6 +93,18 @@ test("normalization adds M2 character collections without replacing existing arr
   ]) {
     assert.deepEqual(legacy[key], []);
   }
+});
+
+test("normalization adds M3 storyboard collections without replacing existing arrays", () => {
+  const existing = Object.fromEntries(M3_COLLECTIONS.map((key) => [key, [{ id: `${key}_1` }]]));
+  const db = { settings: {}, projects: [], ...existing };
+
+  assert.strictEqual(normalizeDatabase(db), db);
+  for (const key of M3_COLLECTIONS) assert.strictEqual(db[key], existing[key]);
+
+  const legacy = { settings: {}, projects: [] };
+  normalizeDatabase(legacy);
+  for (const key of M3_COLLECTIONS) assert.deepEqual(legacy[key], []);
 });
 
 test("reference cleanup counter normalization and migration are idempotent", () => {
