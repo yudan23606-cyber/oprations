@@ -21,51 +21,94 @@ function unsafeString(value) {
     || /^[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}$/i.test(text);
 }
 
-function sanitizeSnapshotValue(value) {
+function sensitiveField(key) {
+  const normalized = normalizedKey(key);
+  return isSensitiveKey(key) || normalized.includes("credential") || normalized.includes("token")
+    || normalized.includes("path") || normalized.includes("bytes") || normalized === "data";
+}
+
+function collectSensitiveStrings(value, key = "", collected = new Set(), underSensitiveKey = false) {
+  const sensitive = underSensitiveKey || sensitiveField(key);
+  if (typeof value === "string") {
+    if (sensitive && value) collected.add(value);
+    return collected;
+  }
+  if (!value || typeof value !== "object" || Buffer.isBuffer(value)
+    || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return collected;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSensitiveStrings(item, key, collected, sensitive);
+    return collected;
+  }
+  for (const [nestedKey, nested] of Object.entries(value)) {
+    collectSensitiveStrings(nested, nestedKey, collected, sensitive);
+  }
+  return collected;
+}
+
+function sanitizeSnapshotString(value, sensitiveStrings) {
+  let text = String(value);
+  if (unsafeString(text)) return undefined;
+  for (const sensitive of sensitiveStrings) {
+    if (sensitive) text = text.split(sensitive).join("[redacted]");
+  }
+  text = text
+    .replace(/\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/gi, "[redacted]")
+    .replace(/\bbearer\s+\S+/gi, "[redacted]")
+    .replace(/\b[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/gi, "[redacted]")
+    .replace(/(?:[a-z]:[\\/]|[/\\]{1,2})[^\s"'<>]+/gi, "[redacted]")
+    .replace(/\b[^\s"'<>:]+[\\/][^\s"'<>]+\.[a-z0-9]{1,8}\b/gi, "[redacted]");
+  return unsafeString(text) ? undefined : text;
+}
+
+function sanitizeSnapshotValue(value, sensitiveStrings = new Set()) {
   if (Buffer.isBuffer(value) || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return undefined;
-  if (typeof value === "string") return unsafeString(value) ? undefined : value;
+  if (typeof value === "string") return sanitizeSnapshotString(value, sensitiveStrings);
   if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map(sanitizeSnapshotValue).filter((item) => item !== undefined);
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeSnapshotValue(item, sensitiveStrings)).filter((item) => item !== undefined);
+  }
   if (!value || typeof value !== "object") return value;
   const entries = [];
   for (const [key, nested] of Object.entries(value)) {
-    const normalized = normalizedKey(key);
-    if (isSensitiveKey(key) || normalized.includes("credential") || normalized.includes("token")
-      || normalized.includes("path") || normalized.includes("bytes") || normalized === "data") continue;
-    const safe = sanitizeSnapshotValue(nested);
+    if (sensitiveField(key)) continue;
+    const safe = sanitizeSnapshotValue(nested, sensitiveStrings);
     if (safe !== undefined) entries.push([key, safe]);
   }
   return Object.fromEntries(entries);
 }
 
-function allowlistedObject(value, fields) {
+function allowlistedObject(value, fields, sensitiveStrings) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return Object.fromEntries(fields.flatMap((field) => {
     if (!Object.hasOwn(value, field)) return [];
-    const safe = sanitizeSnapshotValue(value[field]);
+    const safe = sanitizeSnapshotValue(value[field], sensitiveStrings);
     return safe === undefined ? [] : [[field, safe]];
   }));
 }
 
-function executionCharacterSnapshot(access) {
+function safeCharacterExecutionSnapshot(access) {
+  const sensitiveStrings = collectSensitiveStrings(access);
   return {
     schemaVersion: 1,
     characterId: access.character.id,
     promptVersionId: access.promptVersion.id,
     ownerAccountId: access.ownerAccount.id,
-    characterName: String(access.character.name || ""),
-    prompt: String(access.promptVersion.prompt || ""),
-    visualIdentity: allowlistedObject(access.character.visualIdentity, VISUAL_IDENTITY_FIELDS),
-    voiceConfig: allowlistedObject(access.character.voiceConfig, VOICE_CONFIG_FIELDS),
+    characterName: sanitizeSnapshotValue(String(access.character.name || ""), sensitiveStrings) || "",
+    prompt: sanitizeSnapshotValue(String(access.promptVersion.prompt || ""), sensitiveStrings) || "",
+    visualIdentity: allowlistedObject(access.character.visualIdentity, VISUAL_IDENTITY_FIELDS, sensitiveStrings),
+    voiceConfig: allowlistedObject(access.character.voiceConfig, VOICE_CONFIG_FIELDS, sensitiveStrings),
     prohibitedExpressions: sanitizeSnapshotValue(Array.isArray(access.character.prohibitedExpressions)
       ? access.character.prohibitedExpressions.map((item) => String(item))
-      : []) || []
+      : [], sensitiveStrings) || []
   };
 }
+
+const executionCharacterSnapshot = safeCharacterExecutionSnapshot;
 
 module.exports = {
   VISUAL_IDENTITY_FIELDS,
   VOICE_CONFIG_FIELDS,
   executionCharacterSnapshot,
+  safeCharacterExecutionSnapshot,
   sanitizeSnapshotValue
 };

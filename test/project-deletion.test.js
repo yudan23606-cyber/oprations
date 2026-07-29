@@ -12,6 +12,8 @@ const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   projectAssetRoot,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
@@ -95,4 +97,35 @@ test("pending project asset compensation retries only controlled staging names",
     ["cleanup-valid", true], ["cleanup-invalid", false]
   ]);
   assert.equal(fs.existsSync(staged.stagedPath), false);
+});
+
+test("failed project cleanup persists a bounded safe retry record and persistence failure is fatal", () => {
+  const root = projectAssetRoot("durable-owner");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "asset.bin"), "asset");
+  const staged = stageProjectAssetCleanup("durable-owner");
+  let retryRecord;
+
+  const result = finalizeProjectAssetCleanupDurably(staged, {
+    remove: () => { throw new Error("C:\\private\\asset.bin sk-live-do-not-store"); },
+    persistRetry: (record) => { retryRecord = record; }
+  });
+
+  assert.equal(result.pending, true);
+  assert.equal(retryRecord.projectId, "durable-owner");
+  assert.equal(retryRecord.stagedName, staged.stagedName);
+  assert.equal(retryRecord.attempts, 0);
+  assert.equal(retryRecord.maxAttempts, MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS);
+  assert.equal(path.isAbsolute(retryRecord.stagedName), false);
+  assert.equal(JSON.stringify(retryRecord).includes(dataDir), false);
+  assert.equal(JSON.stringify(retryRecord).includes("sk-live"), false);
+  assert.equal(JSON.stringify(retryRecord).includes("asset.bin"), false);
+
+  const secondRoot = projectAssetRoot("untracked-owner");
+  fs.mkdirSync(secondRoot, { recursive: true });
+  const second = stageProjectAssetCleanup("untracked-owner");
+  assert.throws(() => finalizeProjectAssetCleanupDurably(second, {
+    remove: () => { throw new Error("cleanup failed"); },
+    persistRetry: () => { throw new Error("database failed"); }
+  }), /retry record could not be persisted/i);
 });

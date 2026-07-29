@@ -10,6 +10,7 @@ const PROJECT_COLLECTIONS = [
   "jobs", "ingestKeys", "workflows", "workflowRuns", "metricSnapshots", "publishRecords",
   "retroReports"
 ];
+const MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS = 5;
 
 function safeProjectId(value) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -55,11 +56,52 @@ function finalizeProjectAssetCleanup(plan) {
   fs.rmSync(plan.stagedPath, { recursive: true, force: true });
 }
 
+function projectAssetCleanupRetryRecord(plan) {
+  return {
+    id: `asset_cleanup_${crypto.randomUUID()}`,
+    projectId: safeProjectId(plan.projectId),
+    stagedName: safeProjectId(plan.stagedName),
+    status: "pending",
+    attempts: 0,
+    maxAttempts: MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+    error: "project asset cleanup failed",
+    createdAt: new Date().toISOString()
+  };
+}
+
+function finalizeProjectAssetCleanupDurably(plan, dependencies = {}) {
+  const remove = dependencies.remove || (() => finalizeProjectAssetCleanup(plan));
+  try {
+    remove(plan.stagedPath, plan);
+    return { pending: false, retryRecord: null };
+  } catch (cleanupError) {
+    const retryRecord = projectAssetCleanupRetryRecord(plan);
+    if (typeof dependencies.persistRetry !== "function") {
+      throw new AggregateError(
+        [cleanupError],
+        "Project asset cleanup failed and retry record could not be persisted"
+      );
+    }
+    try {
+      dependencies.persistRetry(retryRecord);
+    } catch (persistenceError) {
+      throw new AggregateError(
+        [cleanupError, persistenceError],
+        "Project asset cleanup failed and retry record could not be persisted"
+      );
+    }
+    return { pending: true, retryRecord };
+  }
+}
+
 function retryPendingProjectAssetCleanups(tasks) {
   const stagingRoot = path.resolve(config.dataDir, "assets", ".project-deletion-staging");
   return (Array.isArray(tasks) ? tasks : [])
     .filter((task) => task?.status === "pending")
     .map((task) => {
+      if (Number(task.attempts || 0) >= MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS) {
+        return { id: task.id, ok: false, exhausted: true, error: "project asset cleanup retry limit reached" };
+      }
       try {
         const stagedName = safeProjectId(task.stagedName);
         const stagedPath = path.resolve(stagingRoot, stagedName);
@@ -69,8 +111,13 @@ function retryPendingProjectAssetCleanups(tasks) {
         }
         fs.rmSync(stagedPath, { recursive: true, force: true });
         return { id: task.id, ok: true, error: "" };
-      } catch (error) {
-        return { id: task.id, ok: false, error: String(error.message || "asset cleanup retry failed").slice(0, 300) };
+      } catch {
+        return {
+          id: task.id,
+          ok: false,
+          exhausted: Number(task.attempts || 0) + 1 >= MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+          error: "project asset cleanup retry failed"
+        };
       }
     });
 }
@@ -103,6 +150,8 @@ module.exports = {
   cascadeProjectData,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   projectAssetRoot,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup

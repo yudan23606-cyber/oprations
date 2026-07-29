@@ -13,7 +13,8 @@ const {
 const { executeWorkflowNode } = require("../server/workflowAi");
 const { callRealModel } = require("../server/modelGateway");
 const { runContentRevision } = require("../server/contentRevision");
-const { validateScheduledWorkflow } = require("../server/scheduler");
+const { safeCharacterExecutionSnapshot } = require("../server/characterSnapshot");
+const { checkSchedules, validateScheduledWorkflow } = require("../server/scheduler");
 const { createTempDataDir } = require("./helpers/temp-db");
 
 function model(id) {
@@ -311,6 +312,33 @@ test("resolves the current character version and access at workflow execution ti
     ),
     /grant/i
   );
+});
+
+test("execution snapshot preserves safe prompt text while redacting credentials and paths hidden in free text", () => {
+  const snapshot = safeCharacterExecutionSnapshot({
+    character: {
+      id: "character-safe-snapshot",
+      name: "Safe character",
+      visualIdentity: {
+        appearance: "calm sk-live-supersecret private/voice.wav",
+        clothing: { description: "blue", note: "private/voice.wav" },
+        unrestricted: "must not be copied"
+      },
+      voiceConfig: {
+        style: "warm sk-live-supersecret",
+        provider: "test",
+        unrestricted: "must not be copied"
+      },
+      prohibitedExpressions: ["avoid sk-live-supersecret", "avoid private/voice.wav"]
+    },
+    promptVersion: { id: "prompt-safe-snapshot", prompt: "safe prompt text" },
+    ownerAccount: { id: "owner-safe-snapshot", apiToken: "sk-live-supersecret" }
+  });
+
+  assert.equal(snapshot.prompt, "safe prompt text");
+  assert.equal(JSON.stringify(snapshot).includes("sk-live"), false);
+  assert.equal(JSON.stringify(snapshot).includes("private/voice.wav"), false);
+  assert.equal(JSON.stringify(snapshot).includes("unrestricted"), false);
 });
 
 test("character workflow selection and runtime require the sole target platform to match its account", () => {
@@ -718,6 +746,83 @@ test("content revision uses the legacy direct path only when content has no work
   await assert.rejects(runContentRevision({
     db, original: { ...original, workflowId: "missing-workflow" }, note: "unsafe fallback", workflowRunId: "missing"
   }), /工作流不存在/);
+});
+
+test("workflow-linked revision resolves one live matching account before invoking each node once", async () => {
+  const db = fixtureDb();
+  const workflow = characterWorkflow({ characterId: "", characterSnapshot: null });
+  db.workflows = [workflow];
+  const original = {
+    id: "account-safe-revision", projectId: "consumer-project", topicId: "missing",
+    workflowId: workflow.id, platform: "wechat", title: "Old", body: "Body"
+  };
+  const calls = [];
+  const executeNode = async (options) => {
+    calls.push({ nodeKey: options.nodeKey, accountId: options.accountId });
+    return options.nodeKey === "content"
+      ? { output: { title: "New", body: "Safe" } }
+      : { output: { riskLevel: "low", summary: "safe" } };
+  };
+
+  await runContentRevision({ db, original, note: "revise", workflowRunId: "account-safe" }, { executeNode });
+  assert.deepEqual(calls, [
+    { nodeKey: "content", accountId: "consumer-account" },
+    { nodeKey: "review", accountId: "consumer-account" }
+  ]);
+
+  calls.length = 0;
+  await assert.rejects(
+    runContentRevision({
+      db,
+      original: { ...original, platform: "web" },
+      note: "mismatch",
+      workflowRunId: "account-mismatch"
+    }, { executeNode }),
+    /platform/i
+  );
+  assert.equal(calls.length, 0);
+
+  workflow.platformAccountIds = ["missing-account"];
+  await assert.rejects(
+    runContentRevision({ db, original, note: "missing", workflowRunId: "account-missing" }, { executeNode }),
+    /account/i
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("scheduler isolates one invalid workflow and logs only sanitized failure data", () => {
+  const now = new Date("2026-07-29T05:30:00.000Z");
+  const db = fixtureDb();
+  db.workflows = [
+    characterWorkflow({
+      id: "invalid-schedule",
+      characterId: "",
+      platformAccountIds: ["sk-live-do-not-log"],
+      targetPlatforms: ["private/voice.wav"],
+      trigger: "* * * * *"
+    }),
+    characterWorkflow({ id: "valid-schedule-a", characterId: "", trigger: "* * * * *" }),
+    characterWorkflow({ id: "valid-schedule-b", characterId: "", trigger: "* * * * *" })
+  ];
+  const created = [];
+  const failures = [];
+
+  const results = checkSchedules(now, {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    createJob: (job) => {
+      created.push(job.payload.workflowId);
+      return { id: `job-${job.payload.workflowId}` };
+    },
+    logFailure: (failure) => failures.push(failure)
+  });
+
+  assert.deepEqual(created, ["valid-schedule-a", "valid-schedule-b"]);
+  assert.equal(results.length, 2);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].scheduleId, "invalid-schedule");
+  assert.equal(JSON.stringify(failures).includes("sk-live"), false);
+  assert.equal(JSON.stringify(failures).includes("private/voice.wav"), false);
 });
 
 test("the default workflow persistence writes character usage to disk", () => {

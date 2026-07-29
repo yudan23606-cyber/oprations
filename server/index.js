@@ -27,7 +27,8 @@ const { runContentRevision } = require("./contentRevision");
 const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
-  finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 } = require("./projectDeletion");
@@ -812,20 +813,13 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
       notFound(res, cors);
       return;
     }
-    let assetCleanupPending = false;
-    try {
-      finalizeProjectAssetCleanup(cleanupPlan);
-    } catch (error) {
-      assetCleanupPending = true;
-      transaction((db) => {
+    const cleanup = finalizeProjectAssetCleanupDurably(cleanupPlan, {
+      persistRetry: (retryRecord) => transaction((db) => {
         db.assetCleanupTasks ||= [];
-        db.assetCleanupTasks.push({
-          id: id("asset_cleanup"), projectId, stagedName: cleanupPlan.stagedName,
-          status: "pending", error: String(error.message || "asset cleanup failed").slice(0, 300),
-          createdAt: new Date().toISOString()
-        });
-      });
-    }
+        db.assetCleanupTasks.push(retryRecord);
+      })
+    });
+    const assetCleanupPending = cleanup.pending;
     auditLog({ userId: user.id, action: "delete", resourceType: "project", resourceId: projectId, projectId, ip: req.socket.remoteAddress });
     sendJson(res, 200, { ok: true, assetCleanupPending }, cors);
     return;
@@ -2677,9 +2671,11 @@ function resumePendingAssetCleanups() {
       const result = byId.get(task.id);
       if (!result) return [task];
       if (result.ok) return [];
+      const attempts = Math.min(Number(task.attempts || 0) + 1, MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS);
       return [{
         ...task,
-        attempts: Number(task.attempts || 0) + 1,
+        status: result.exhausted ? "failed" : "pending",
+        attempts,
         error: result.error,
         lastAttemptAt: new Date().toISOString()
       }];

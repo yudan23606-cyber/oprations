@@ -19,7 +19,8 @@ const {
   deactivateCharacterReference,
   readCharacterReference,
   characterReferenceRoot,
-  persistCharacterReference
+  persistCharacterReference,
+  MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS
 } = require("../server/characterReferences");
 const { createCharacterGrant } = require("../server/characterAccess");
 
@@ -295,4 +296,37 @@ test("failed duplicate persistence never deletes a pre-existing deduplicated ass
   ), /injected duplicate failure/);
   assert.equal(fs.existsSync(existingPath), true);
   assert.equal(db.characterReferences.length, 1);
+});
+
+test("failed reference compensation persists a bounded safe retry record", () => {
+  const db = database();
+  const character = create(db);
+  let retryRecord;
+  const transact = (mutator) => {
+    const draft = structuredClone(db);
+    mutator(draft);
+    throw new Error("metadata persistence failed");
+  };
+
+  assert.throws(() => persistCharacterReference(
+    context(character),
+    payload("orphan.png", "image/png", Buffer.from("uploaded-secret-bytes")),
+    owner,
+    {
+      read: () => db,
+      transact,
+      removeFile: () => { throw new Error("C:\\private\\orphan.png sk-live-do-not-store"); },
+      persistCleanupRetry: (record) => { retryRecord = record; }
+    }
+  ), /metadata persistence failed/);
+
+  assert.equal(retryRecord.projectId, "owner-project");
+  assert.equal(retryRecord.characterId, character.id);
+  assert.equal(retryRecord.attempts, 0);
+  assert.equal(retryRecord.maxAttempts, MAX_CHARACTER_REFERENCE_CLEANUP_ATTEMPTS);
+  assert.equal(path.isAbsolute(retryRecord.targetName), false);
+  assert.equal(JSON.stringify(retryRecord).includes(dataDir), false);
+  assert.equal(JSON.stringify(retryRecord).includes("uploaded-secret-bytes"), false);
+  assert.equal(JSON.stringify(retryRecord).includes("sk-live"), false);
+  assert.equal(JSON.stringify(retryRecord).includes("private"), false);
 });

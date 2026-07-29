@@ -1,6 +1,6 @@
 const { buildModelResult } = require("./modelGateway");
 const { assessContentRisk, forbiddenWordHits } = require("./risk");
-const { executeWorkflowNode } = require("./workflowAi");
+const { executeWorkflowNode, validateWorkflowExecutionAccounts } = require("./workflowAi");
 
 function revisionInput(project, topic, original, note) {
   return {
@@ -26,6 +26,21 @@ function riskFromModel(project, text, modelResult) {
   };
 }
 
+function revisionWorkflowAccount(db, workflow, original) {
+  const resolved = validateWorkflowExecutionAccounts(db, workflow);
+  const accountIds = [...new Set(resolved.platformAccountIds.filter(Boolean))];
+  if (accountIds.length !== 1) throw new Error("Workflow-linked revision requires exactly one live account");
+  const account = (db.platformAccounts || []).find((item) => item.id === accountIds[0]
+    && item.projectId === workflow.projectId);
+  if (!account) throw new Error("Workflow-linked revision account was not found");
+  const targetPlatforms = [...new Set((workflow.targetPlatforms || []).filter(Boolean))];
+  if (targetPlatforms.length !== 1 || targetPlatforms[0] !== account.platform
+    || (original.platform && original.platform !== account.platform)) {
+    throw new Error("Workflow-linked revision platform must match its sole live account");
+  }
+  return account;
+}
+
 async function runContentRevision({ db, original, note, workflowRunId }, dependencies = {}) {
   if (!db || !original) throw new Error("原内容不存在");
   const project = (db.projects || []).find((item) => item.id === original.projectId);
@@ -49,7 +64,7 @@ async function runContentRevision({ db, original, note, workflowRunId }, depende
   }
 
   const executeNode = dependencies.executeNode || executeWorkflowNode;
-  const accountId = workflow.platformAccountIds?.[0];
+  const accountId = revisionWorkflowAccount(db, workflow, original).id;
   const ai = await executeNode({
     db, workflow, workflowRunId, accountId,
     nodeKey: "content", capability: "text_generation", taskType: "文案生成", input
@@ -63,4 +78,4 @@ async function runContentRevision({ db, original, note, workflowRunId }, depende
   return { ai, risk: riskFromModel(project, riskText, riskResult), riskResult, workflow };
 }
 
-module.exports = { runContentRevision };
+module.exports = { runContentRevision, revisionWorkflowAccount };

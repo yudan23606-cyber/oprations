@@ -51,27 +51,43 @@ function shouldRunNow(workflow, now) {
   return true;
 }
 
-function checkSchedules(now = new Date()) {
-  const db = readDatabase();
-  const due = db.workflows.filter((workflow) => shouldRunNow(workflow, now));
+function safeScheduleId(value) {
+  const id = String(value || "");
+  return /^[a-z0-9_-]{1,100}$/i.test(id) ? id : "unknown-schedule";
+}
 
-  return due.map((workflow) => {
-    validateScheduledWorkflow(db, workflow);
-    transaction((nextDb) => {
-      const nextWorkflow = nextDb.workflows.find((item) => item.id === workflow.id);
-      if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
-    });
-    return jobs.createJob({
-      type: "workflow.run",
-      projectId: workflow.projectId,
-      payload: {
-        workflowId: workflow.id,
-        platforms: workflow.targetPlatforms,
-        userId: workflow.ownerId || "",
-        reviewerName: "定时任务"
-      }
-    });
-  });
+function checkSchedules(now = new Date(), dependencies = {}) {
+  const load = dependencies.readDatabase || readDatabase;
+  const transact = dependencies.transaction || transaction;
+  const createJob = dependencies.createJob || jobs.createJob;
+  const logFailure = dependencies.logFailure
+    || ((failure) => console.error("Scheduled workflow failed", failure));
+  const db = load();
+  const due = db.workflows.filter((workflow) => shouldRunNow(workflow, now));
+  const created = [];
+
+  for (const workflow of due) {
+    try {
+      validateScheduledWorkflow(db, workflow);
+      transact((nextDb) => {
+        const nextWorkflow = nextDb.workflows.find((item) => item.id === workflow.id);
+        if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
+      });
+      created.push(createJob({
+        type: "workflow.run",
+        projectId: workflow.projectId,
+        payload: {
+          workflowId: workflow.id,
+          platforms: workflow.targetPlatforms,
+          userId: workflow.ownerId || "",
+          reviewerName: "定时任务"
+        }
+      }));
+    } catch {
+      logFailure({ scheduleId: safeScheduleId(workflow.id), error: "scheduled workflow failed" });
+    }
+  }
+  return created;
 }
 
 function validateScheduledWorkflow(db, workflow) {
