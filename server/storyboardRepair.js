@@ -1,7 +1,7 @@
 const { resolveModelConfig } = require("./ai/modelResolver");
 const { validateModelSelection } = require("./ai/modelCatalog");
 const { runModel } = require("./modelGateway");
-const { invokeLiveProvider, parseProviderOutput, repairSource } = require("./storyboardProvider");
+const { invokeLiveProvider, repairSource, validateProviderOutput } = require("./storyboardProvider");
 
 function repairExecutionDb(db) {
   return {
@@ -50,11 +50,13 @@ async function runStoryboardRepair(options) {
     }
   };
   let successfulState;
-  const repaired = await runModel({
-    db: executionDb,
-    context: repairContext,
-    request: repairRequest,
-    invoke: async (repairModel, mutableRequest, metadata) => {
+  let repaired;
+  try {
+    repaired = await runModel({
+      db: executionDb,
+      context: repairContext,
+      request: repairRequest,
+      invoke: async (repairModel, mutableRequest, metadata) => {
       let current;
       let liveModel;
       try {
@@ -82,21 +84,32 @@ async function runStoryboardRepair(options) {
       const response = await invokeLiveProvider(
         invokeProvider, liveModel, mutableRequest, metadata, current
       );
-      const parsed = parseProviderOutput(response, nodeType, liveModel);
-      const validated = validateOutput(nodeType, parsed, current.validationContext);
+      const validated = validateProviderOutput(
+        response,
+        nodeType,
+        liveModel,
+        current.validationContext,
+        validateOutput
+      );
       successfulState = current;
       return { ...response, output: validated, executedModel: liveModel };
-    },
-    onSuccessfulAttempt: ({ invocationId, response }) => recordUsage(
-      db,
-      successfulState,
-      context,
-      repairKey,
-      invocationId,
-      response?.output
-    ),
-    persistDatabase: async () => persistDatabase(db)
-  });
+      },
+      onSuccessfulAttempt: ({ invocationId, response }) => recordUsage(
+        db,
+        successfulState,
+        context,
+        repairKey,
+        invocationId,
+        response?.output
+      ),
+      persistDatabase: async () => persistDatabase(db)
+    });
+  } catch (error) {
+    if (error?.code === "MALFORMED_STORYBOARD_JSON" && Object.hasOwn(error, "malformedOutput")) {
+      delete error.malformedOutput;
+    }
+    throw error;
+  }
   return { ...repaired, parentInvocationId };
 }
 

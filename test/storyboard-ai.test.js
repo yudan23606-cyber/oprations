@@ -878,6 +878,7 @@ test("repair logs and costs survive when every live-state reload returns a fresh
 test("does not make a second repair attempt when repaired JSON is still malformed", async () => {
   const db = executionDb();
   let attempts = 0;
+  let failure;
   const beforeDomain = {
     scriptVersions: structuredClone(db.scriptVersions),
     storyboards: structuredClone(db.storyboards),
@@ -891,12 +892,22 @@ test("does not make a second repair attempt when repaired JSON is still malforme
       {},
       async () => {
         attempts += 1;
-        return { output: '{"still":', usage: { total_tokens: 1 }, cost: 0.01 };
+        return {
+          output: attempts === 1 ? '{"still":' : '{"still":"FINAL_REPAIR_RAW_SECRET"',
+          usage: { total_tokens: 1 },
+          cost: 0.01
+        };
       }
     ),
-    /model attempts failed|malformed json/i
+    (error) => {
+      failure = error;
+      assert.match(error.message, /model attempts failed|malformed json/i);
+      return true;
+    }
   );
   assert.equal(attempts, 2);
+  assert.equal(Object.hasOwn(failure, "malformedOutput"), false);
+  assert.doesNotMatch(JSON.stringify(failure), /FINAL_REPAIR_RAW_SECRET/);
   assert.deepEqual(db.scriptVersions, beforeDomain.scriptVersions);
   assert.deepEqual(db.storyboards, beforeDomain.storyboards);
   assert.deepEqual(db.shotVersions, beforeDomain.shotVersions);
@@ -1130,12 +1141,12 @@ test("persistence adapter restores every domain collection when the final domain
     "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions",
     "assetCandidates", "assetConfirmations", "storyboardReviews"
   ].map((name) => [name, structuredClone(db[name])]));
-  let persistenceCalls = 0;
   const context = executionContext(db, "restaurant", {
     persistOutput: true,
-    persistDatabase: async () => {
-      persistenceCalls += 1;
-      if (persistenceCalls === 3) throw new Error("domain persistence unavailable");
+    persistDatabase: async (current) => {
+      if (current.storyboardReviews.length > before.storyboardReviews.length) {
+        throw new Error("domain persistence unavailable");
+      }
     }
   });
   await assert.rejects(
@@ -1398,6 +1409,208 @@ test("fallback and repair invoke the latest validated model definitions for thei
   assert.equal(repairDb.aiCostLogs[0].cost, 4);
 });
 
+test("schema-invalid primary retry and fallback attempts retain safe billed live attribution", async () => {
+  const db = executionDb();
+  db.workflows[0].nodeAiConfig.video_script = {
+    primaryModelId: "node-model",
+    fallbackModelId: "fallback-model",
+    retryCount: 1
+  };
+  const beforeScripts = structuredClone(db.scriptVersions);
+  const seen = [];
+  let failure;
+
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      executionContext(db),
+      "video_script",
+      {},
+      async (model) => {
+        seen.push({ provider: model.provider, modelName: model.modelName });
+        if (seen.length === 1) {
+          Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+            provider: "live-retry-provider",
+            modelName: "live-retry-name",
+            unitCost: 2
+          });
+        }
+        if (seen.length === 2) {
+          Object.assign(db.aiModels.find((item) => item.id === "fallback-model"), {
+            provider: "live-fallback-provider",
+            modelName: "live-fallback-name",
+            unitCost: 3
+          });
+        }
+        return {
+          output: {
+            ...restaurantScriptOutput(),
+            [`SCHEMA_RAW_SECRET_${seen.length}`]: "must not enter audit metadata"
+          },
+          usage: { total_tokens: 1000 }
+        };
+      }
+    ),
+    (error) => {
+      failure = error;
+      assert.match(error.message, /all model attempts failed/i);
+      return true;
+    }
+  );
+
+  assert.deepEqual(seen, [
+    { provider: "test", modelName: "node-model-name" },
+    { provider: "live-retry-provider", modelName: "live-retry-name" },
+    { provider: "live-fallback-provider", modelName: "live-fallback-name" }
+  ]);
+  assert.equal(failure.cause.recordModelAttempt, true);
+  assert.deepEqual(failure.cause.attemptResponse, { usage: { total_tokens: 1000 } });
+  assert.equal(Object.hasOwn(failure.cause.attemptResponse, "output"), false);
+  assert.equal(db.aiExecutionLogs.length, 3);
+  assert.equal(db.aiCostLogs.length, 3);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => ({
+    status: item.status,
+    provider: item.provider,
+    modelName: item.modelName,
+    tokens: item.tokenUsage?.total_tokens,
+    cost: item.cost,
+    output: item.outputSnapshot
+  })), [
+    { status: "failed", provider: "test", modelName: "node-model-name", tokens: 1000, cost: 0.5, output: null },
+    { status: "failed", provider: "live-retry-provider", modelName: "live-retry-name", tokens: 1000, cost: 2, output: null },
+    { status: "failed", provider: "live-fallback-provider", modelName: "live-fallback-name", tokens: 1000, cost: 3, output: null }
+  ]);
+  const costsByInvocation = new Map(db.aiCostLogs.map((item) => [item.invocationId, item]));
+  for (const log of db.aiExecutionLogs) {
+    const cost = costsByInvocation.get(log.invocationId);
+    assert.ok(cost);
+    assert.deepEqual(
+      { provider: cost.provider, modelName: cost.modelName, tokens: cost.tokens, cost: cost.cost },
+      { provider: log.provider, modelName: log.modelName, tokens: 1000, cost: log.cost }
+    );
+  }
+  assert.doesNotMatch(JSON.stringify({ logs: db.aiExecutionLogs, costs: db.aiCostLogs, failure }), /SCHEMA_RAW_SECRET/);
+  assert.deepEqual(db.scriptVersions, beforeScripts);
+  assert.equal(db.characterUsageLogs.length, 0);
+});
+
+test("schema-invalid repair retains safe billed live attribution without persisting an artifact", async () => {
+  const db = executionDb();
+  db.workflows[0].nodeAiConfig.video_script = { primaryModelId: "node-model", retryCount: 0 };
+  const beforeScripts = structuredClone(db.scriptVersions);
+  let calls = 0;
+  let failure;
+
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      executionContext(db),
+      "video_script",
+      {},
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+            provider: "live-repair-provider",
+            modelName: "live-repair-name",
+            unitCost: 4
+          });
+          return { output: '{"title":', usage: { total_tokens: 1000 } };
+        }
+        return {
+          output: {
+            ...restaurantScriptOutput(),
+            REPAIR_SCHEMA_RAW_SECRET: "must not enter audit metadata"
+          },
+          usage: { total_tokens: 1000 }
+        };
+      }
+    ),
+    (error) => {
+      failure = error;
+      assert.match(error.message, /all model attempts failed/i);
+      return true;
+    }
+  );
+
+  assert.equal(calls, 2);
+  assert.equal(failure.cause.recordModelAttempt, true);
+  assert.deepEqual(failure.cause.attemptResponse, { usage: { total_tokens: 1000 } });
+  assert.equal(Object.hasOwn(failure.cause.attemptResponse, "output"), false);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => ({
+    nodeKey: item.nodeKey,
+    status: item.status,
+    provider: item.provider,
+    modelName: item.modelName,
+    tokens: item.tokenUsage?.total_tokens,
+    cost: item.cost
+  })), [
+    { nodeKey: "video_script", status: "failed", provider: "test", modelName: "node-model-name", tokens: 1000, cost: 0.5 },
+    { nodeKey: "video_script_repair", status: "failed", provider: "live-repair-provider", modelName: "live-repair-name", tokens: 1000, cost: 4 }
+  ]);
+  assert.equal(db.aiExecutionLogs[1].parentInvocationId, db.aiExecutionLogs[0].invocationId);
+  assert.equal(db.aiCostLogs.length, 2);
+  assert.deepEqual(
+    new Set(db.aiCostLogs.map((item) => item.invocationId)),
+    new Set(db.aiExecutionLogs.map((item) => item.invocationId))
+  );
+  assert.doesNotMatch(JSON.stringify({ logs: db.aiExecutionLogs, costs: db.aiCostLogs, failure }), /REPAIR_SCHEMA_RAW_SECRET/);
+  assert.deepEqual(db.scriptVersions, beforeScripts);
+  assert.equal(db.characterUsageLogs.length, 0);
+});
+
+test("schema-invalid nested zero-token usage creates one safe zero-cost attempt record", async () => {
+  const db = executionDb();
+  db.workflows[0].nodeAiConfig.video_script = { primaryModelId: "node-model", retryCount: 0 };
+  const beforeScripts = structuredClone(db.scriptVersions);
+  let failure;
+
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      executionContext(db),
+      "video_script",
+      {},
+      async () => ({
+        output: {
+          ...restaurantScriptOutput(),
+          NESTED_USAGE_SCHEMA_RAW_SECRET: "must not enter audit metadata"
+        },
+        usage: {
+          prompt_tokens_details: { cached_tokens: 0, provider_note: "NESTED_USAGE_RAW_SECRET" },
+          completion_tokens_details: { reasoning_tokens: 0 },
+          provider_note: "NESTED_USAGE_RAW_SECRET"
+        }
+      })
+    ),
+    (error) => {
+      failure = error;
+      assert.match(error.message, /all model attempts failed/i);
+      return true;
+    }
+  );
+
+  const safeUsage = {
+    prompt_tokens_details: { cached_tokens: 0 },
+    completion_tokens_details: { reasoning_tokens: 0 }
+  };
+  assert.deepEqual(failure.cause.attemptResponse, { usage: safeUsage });
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual(db.aiExecutionLogs[0].tokenUsage, safeUsage);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    tokens: 0,
+    cost: 0
+  });
+  assert.doesNotMatch(JSON.stringify({ failure, logs: db.aiExecutionLogs, costs: db.aiCostLogs }), /NESTED_USAGE_RAW_SECRET/);
+  assert.deepEqual(db.scriptVersions, beforeScripts);
+});
+
 function fakeProviderTransport(contents) {
   const calls = [];
   return {
@@ -1419,6 +1632,46 @@ function fakeProviderTransport(contents) {
     }
   };
 }
+
+test("default real-provider schema-invalid JSON records billed failure without raw output or persistence", async () => {
+  const db = executionDb();
+  Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+    provider: "openai",
+    modelName: "structured-live-model",
+    unitCost: 2
+  });
+  db.workflows[0].nodeAiConfig.video_script = { primaryModelId: "node-model", retryCount: 0 };
+  const transport = fakeProviderTransport([
+    JSON.stringify({
+      ...restaurantScriptOutput(),
+      DEFAULT_SCHEMA_RAW_SECRET: "must not enter audit metadata"
+    })
+  ]);
+  const beforeScripts = structuredClone(db.scriptVersions);
+  const context = executionContext(db, "restaurant", { providerTransport: transport.options });
+  delete context.persistOutput;
+
+  await assert.rejects(executeStoryboardNode(db, context, "video_script", {}), /all model attempts failed/i);
+
+  assert.equal(transport.calls.length, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    provider: db.aiExecutionLogs[0].provider,
+    modelName: db.aiExecutionLogs[0].modelName,
+    tokens: db.aiExecutionLogs[0].tokenUsage?.total_tokens,
+    cost: db.aiExecutionLogs[0].cost,
+    costInvocationId: db.aiCostLogs[0].invocationId
+  }, {
+    provider: "openai",
+    modelName: "structured-live-model",
+    tokens: 10,
+    cost: 0.02,
+    costInvocationId: db.aiExecutionLogs[0].invocationId
+  });
+  assert.doesNotMatch(JSON.stringify({ logs: db.aiExecutionLogs, costs: db.aiCostLogs }), /DEFAULT_SCHEMA_RAW_SECRET/);
+  assert.deepEqual(db.scriptVersions, beforeScripts);
+});
 
 test("default real-provider composition repairs malformed JSON once and persists the repair producer", async () => {
   const db = executionDb();

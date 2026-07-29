@@ -2,6 +2,7 @@ const { config } = require("./config");
 const { id, readDatabase, transaction, writeDatabase } = require("./db");
 const { goalHint } = require("./goals-catalog");
 const { executeModel } = require("./ai/modelExecutor");
+const { totalTokenUsage } = require("./ai/executionLog");
 
 // 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
 function goalOf(input) {
@@ -80,52 +81,35 @@ async function runModel(options) {
 
 async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt }) {
   db.aiCostLogs ||= [];
-  let result;
-  try {
-    result = await executeModel({
-      db,
-      context,
-      request,
-      invoke,
-      now,
-      onSuccessfulAttempt,
-      persistAttempt: () => persistDatabase(db)
-    });
-  } catch (error) {
-    if (error?.recordModelAttempt === true && error?.invocationId && error?.executedModel) {
-      db.aiCostLogs.unshift(costLogFromAttempt(
-        context,
-        error.invocationId,
-        error.executedModel,
-        error.attemptResponse
-      ));
+  return executeModel({
+    db,
+    context,
+    request,
+    invoke,
+    now,
+    onSuccessfulAttempt,
+    persistAttempt: async (_attemptDb, log) => {
+      if (log.status === "success" || log.tokenUsage !== null || Number.isFinite(log.cost)) {
+        db.aiCostLogs.unshift(costLogFromExecutionLog(log));
+      }
       await persistDatabase(db);
     }
-    throw error;
-  }
-  db.aiCostLogs.unshift(costLogFromAttempt(context, result.invocationId, result.model, {
-    usage: result.usage,
-    cost: result.cost
-  }));
-  await persistDatabase(db);
-  return result;
+  });
 }
 
-function costLogFromAttempt(context, invocationId, model, response = {}) {
-  const tokens = response?.usage?.total_tokens ?? response?.usage?.tokens ?? 0;
-  const derivedCost = Number(((tokens / 1000) * Number(model.unitCost || 0)).toFixed(4));
+function costLogFromExecutionLog(log) {
   return {
     id: id("cost"),
-    invocationId: invocationId || "",
-    parentInvocationId: context.parentInvocationId || "",
-    rootInvocationId: context.rootInvocationId || context.parentInvocationId || invocationId || "",
-    projectId: context.projectId || "",
-    taskType: context.taskType || "",
-    modelName: model.modelName,
-    provider: model.provider,
-    tokens,
-    cost: response?.cost ?? response?.usage?.cost ?? derivedCost,
-    createdAt: new Date().toISOString()
+    invocationId: log.invocationId || "",
+    parentInvocationId: log.parentInvocationId || "",
+    rootInvocationId: log.rootInvocationId || log.invocationId || "",
+    projectId: log.projectId || "",
+    taskType: log.taskType || "",
+    modelName: log.modelName || "",
+    provider: log.provider || "",
+    tokens: totalTokenUsage(log.tokenUsage) ?? 0,
+    cost: log.cost ?? 0,
+    createdAt: log.createdAt || new Date().toISOString()
   };
 }
 

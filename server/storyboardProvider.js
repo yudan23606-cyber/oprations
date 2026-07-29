@@ -5,6 +5,44 @@ function normalizeProviderResponse(response) {
   return { output: response };
 }
 
+function safeNumericUsage(value, insideUsageBranch = false, depth = 0) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 6) return {};
+  const projected = {};
+  for (const [key, nested] of Object.entries(value).slice(0, 50)) {
+    const safeBranch = insideUsageBranch || /token|cost/i.test(key);
+    if (Number.isFinite(nested) && nested >= 0) {
+      if (safeBranch) projected[key] = nested;
+      continue;
+    }
+    const safeNested = safeNumericUsage(nested, safeBranch, depth + 1);
+    if (Object.keys(safeNested).length) projected[key] = safeNested;
+  }
+  return projected;
+}
+
+function safeAttemptResponse(response) {
+  const usage = safeNumericUsage(response?.usage);
+  return {
+    ...(Object.keys(usage).length ? { usage } : {}),
+    ...(Number.isFinite(response?.cost) && response.cost >= 0 ? { cost: response.cost } : {})
+  };
+}
+
+function attachAttemptMetadata(error, response, executedModel) {
+  const attemptError = error && typeof error === "object" ? error : new Error(String(error));
+  Object.defineProperties(attemptError, {
+    recordModelAttempt: { value: true, enumerable: false, writable: true, configurable: true },
+    attemptResponse: {
+      value: safeAttemptResponse(response),
+      enumerable: false,
+      writable: true,
+      configurable: true
+    },
+    executedModel: { value: executedModel, enumerable: false, writable: true, configurable: true }
+  });
+  return attemptError;
+}
+
 async function invokeLiveProvider(invokeProvider, liveModel, request, metadata, liveState) {
   try {
     const response = normalizeProviderResponse(await invokeProvider(
@@ -31,11 +69,14 @@ function malformedJsonError(nodeType, response, executedModel) {
   const error = new Error(`${nodeType} returned malformed JSON`);
   error.code = "MALFORMED_STORYBOARD_JSON";
   error.stopModelExecution = true;
-  error.recordModelAttempt = true;
+  attachAttemptMetadata(error, response, executedModel);
   Object.defineProperties(error, {
-    malformedOutput: { value: response?.output, enumerable: false, writable: true },
-    attemptResponse: { value: response, enumerable: false, writable: true },
-    executedModel: { value: executedModel, enumerable: false, writable: true }
+    malformedOutput: {
+      value: response?.output,
+      enumerable: false,
+      writable: true,
+      configurable: true
+    }
   });
   return error;
 }
@@ -46,6 +87,18 @@ function parseProviderOutput(response, nodeType, executedModel) {
     return JSON.parse(response.output);
   } catch {
     throw malformedJsonError(nodeType, response, executedModel);
+  }
+}
+
+function validateProviderOutput(response, nodeType, executedModel, validationContext, validateOutput) {
+  const parsed = parseProviderOutput(response, nodeType, executedModel);
+  try {
+    return validateOutput(nodeType, parsed, validationContext);
+  } catch (error) {
+    const validationError = new Error(`${nodeType} provider output failed schema validation`);
+    validationError.code = "INVALID_STORYBOARD_OUTPUT";
+    if (Number.isInteger(error?.statusCode)) validationError.statusCode = error.statusCode;
+    throw attachAttemptMetadata(validationError, response, executedModel);
   }
 }
 
@@ -100,5 +153,6 @@ module.exports = {
   malformedJsonError,
   normalizeProviderResponse,
   parseProviderOutput,
-  repairSource
+  repairSource,
+  validateProviderOutput
 };

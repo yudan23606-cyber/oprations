@@ -309,6 +309,127 @@ test("gateway executes an explicit orchestration request and preserves legacy co
   );
 });
 
+test("gateway persists one cost log for a failed attempt carrying billable metadata", async () => {
+  const db = fixtureDb({ aiExecutionLogs: [], aiCostLogs: [] });
+  const liveModel = model("primary", {
+    provider: "live-provider",
+    modelName: "live-primary-name",
+    unitCost: 2
+  });
+
+  await assert.rejects(runModel({
+    db,
+    context: fixtureContext({
+      nodeConfig: { primaryModelId: "primary", retryCount: 0 }
+    }),
+    request: { prompt: "bill failed validation" },
+    invoke: async () => {
+      const error = new Error("schema invalid");
+      error.recordModelAttempt = true;
+      error.attemptResponse = { usage: { total_tokens: 1000 } };
+      error.executedModel = liveModel;
+      throw error;
+    },
+    persistDatabase: () => {}
+  }), /all model attempts failed/i);
+
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].invocationId, db.aiCostLogs[0].invocationId);
+  assert.deepEqual({
+    provider: db.aiCostLogs[0].provider,
+    modelName: db.aiCostLogs[0].modelName,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    provider: "live-provider",
+    modelName: "live-primary-name",
+    tokens: 1000,
+    cost: 2
+  });
+});
+
+test("gateway retains one zero-valued cost log for a successful attempt without usage", async () => {
+  const db = fixtureDb({ aiExecutionLogs: [], aiCostLogs: [] });
+
+  const result = await runModel({
+    db,
+    context: fixtureContext({
+      nodeConfig: { primaryModelId: "primary", retryCount: 0 }
+    }),
+    request: { prompt: "successful response without usage" },
+    invoke: async () => ({ output: { ok: true } }),
+    persistDatabase: () => {}
+  });
+
+  assert.deepEqual(result.output, { ok: true });
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    tokens: 0,
+    cost: 0
+  });
+});
+
+test("gateway derives failed-attempt billing from standard split token usage", async () => {
+  for (const { usage, safeUsage } of [
+    {
+      usage: { prompt_tokens: 400, completion_tokens: 600 },
+      safeUsage: { prompt_tokens: 400, completion_tokens: 600 }
+    },
+    {
+      usage: { input_tokens: 250, output_tokens: 750 },
+      safeUsage: { input_tokens: 250, output_tokens: 750 }
+    },
+    {
+      usage: { total_tokens: "unknown", tokens: 1000 },
+      safeUsage: { tokens: 1000 }
+    }
+  ]) {
+    const db = fixtureDb({ aiExecutionLogs: [], aiCostLogs: [] });
+    const liveModel = model("primary", {
+      provider: "live-provider",
+      modelName: "live-primary-name",
+      unitCost: 2
+    });
+
+    await assert.rejects(runModel({
+      db,
+      context: fixtureContext({
+        nodeConfig: { primaryModelId: "primary", retryCount: 0 }
+      }),
+      request: { prompt: "split token billing" },
+      invoke: async () => {
+        const error = new Error("schema invalid");
+        error.recordModelAttempt = true;
+        error.attemptResponse = { usage };
+        error.executedModel = liveModel;
+        throw error;
+      },
+      persistDatabase: () => {}
+    }), /all model attempts failed/i);
+
+    assert.equal(db.aiExecutionLogs.length, 1);
+    assert.equal(db.aiCostLogs.length, 1);
+    assert.deepEqual(db.aiExecutionLogs[0].tokenUsage, safeUsage);
+    assert.equal(db.aiExecutionLogs[0].cost, 2);
+    assert.deepEqual({
+      invocationId: db.aiCostLogs[0].invocationId,
+      tokens: db.aiCostLogs[0].tokens,
+      cost: db.aiCostLogs[0].cost
+    }, {
+      invocationId: db.aiExecutionLogs[0].invocationId,
+      tokens: 1000,
+      cost: 2
+    });
+  }
+});
+
 test("gateway audit logs survive database reload after success and total failure", () => {
   const temp = createTempDataDir();
   try {

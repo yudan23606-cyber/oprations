@@ -26,7 +26,7 @@ function promptHash(request) {
 
 function executionLog({ invocationId, context, model, configSource, request, response, error, startedAt, durationMs }) {
   const usage = response?.usage;
-  const totalTokens = usage?.total_tokens ?? usage?.tokens;
+  const totalTokens = totalTokenUsage(usage);
   const derivedCost = Number.isFinite(totalTokens)
     ? Number(((totalTokens / 1000) * Number(model.unitCost || 0)).toFixed(4))
     : null;
@@ -60,11 +60,40 @@ function executionLog({ invocationId, context, model, configSource, request, res
 }
 
 function sanitizeUsage(usage) {
-  const snapshot = sanitizeExecutionSnapshot(usage);
-  for (const [key, value] of Object.entries(usage)) {
-    if (/token/i.test(key) && Number.isFinite(value)) snapshot[key] = value;
+  return safeUsageSnapshot(usage);
+}
+
+function safeUsageSnapshot(value, insideUsageBranch = false, depth = 0) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 6) return {};
+  const snapshot = {};
+  for (const [key, nested] of Object.entries(value).slice(0, 50)) {
+    const safeBranch = insideUsageBranch || /token|cost/i.test(key);
+    if (Number.isFinite(nested) && nested >= 0) {
+      if (safeBranch) snapshot[key] = nested;
+      continue;
+    }
+    const safeNested = safeUsageSnapshot(nested, safeBranch, depth + 1);
+    if (Object.keys(safeNested).length) snapshot[key] = safeNested;
   }
   return snapshot;
+}
+
+function totalTokenUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  for (const direct of [usage.total_tokens, usage.tokens]) {
+    if (Number.isFinite(direct) && direct >= 0) return direct;
+  }
+  for (const [first, second] of [
+    [usage.prompt_tokens, usage.completion_tokens],
+    [usage.input_tokens, usage.output_tokens]
+  ]) {
+    const validFirst = Number.isFinite(first) && first >= 0;
+    const validSecond = Number.isFinite(second) && second >= 0;
+    if (validFirst || validSecond) {
+      return (validFirst ? first : 0) + (validSecond ? second : 0);
+    }
+  }
+  return null;
 }
 
 function sanitizeError(error) {
@@ -79,5 +108,6 @@ function sanitizeError(error) {
 module.exports = {
   executionLog,
   promptHash,
-  sanitizeExecutionSnapshot
+  sanitizeExecutionSnapshot,
+  totalTokenUsage
 };

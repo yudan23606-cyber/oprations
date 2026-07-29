@@ -14,7 +14,7 @@ const { JSON_SCHEMAS, NODE_TYPES, validateStoryboardOutput } = require("./storyb
 const {
   createStoryboardProvider,
   invokeLiveProvider,
-  parseProviderOutput
+  validateProviderOutput
 } = require("./storyboardProvider");
 const { persistValidatedOutput } = require("./storyboardPersistence");
 const { runStoryboardRepair } = require("./storyboardRepair");
@@ -268,8 +268,13 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
         const response = await invokeLiveProvider(
           invokeProvider, liveModel, mutableRequest, metadata, live
         );
-        const parsed = parseProviderOutput(response, nodeType, liveModel);
-        const validated = validateStoryboardOutput(nodeType, parsed, live.validationContext);
+        const validated = validateProviderOutput(
+          response,
+          nodeType,
+          liveModel,
+          live.validationContext,
+          validateStoryboardOutput
+        );
         successfulState = live;
         executionDb.aiExecutionLogs = db.aiExecutionLogs;
         executionDb.aiCostLogs = db.aiCostLogs;
