@@ -895,14 +895,68 @@ test("runs the live pre-provider guard before a malformed-output repair invocati
   assert.equal(providerInvocations, 1);
 });
 
+test("persists the validated-result checkpoint with the successful execution and cost records", async () => {
+  const db = executionDb();
+  db.jobs = [{ id: "checkpoint-job", providerCheckpointProbes: [] }];
+  let liveDb = structuredClone(db);
+  const persisted = [];
+  let checkpoints = 0;
+  let callbackPayload;
+  const result = await executeStoryboardNode(
+    db,
+    executionContext(db, "restaurant", {
+      onValidatedProviderResult: (completed) => {
+        callbackPayload = completed;
+        const { db: liveDb, nodeType, invocationId, output } = completed;
+        checkpoints += 1;
+        liveDb.jobs[0].providerCheckpointProbes.push({
+          nodeType, invocationId, output: structuredClone(output)
+        });
+      },
+      loadDatabase: () => structuredClone(liveDb),
+      persistDatabase: async (current) => {
+        persisted.push(structuredClone(current));
+        liveDb = structuredClone(current);
+      }
+    }),
+    "video_script",
+    {},
+    async () => ({
+      output: restaurantScriptOutput(),
+      usage: { total_tokens: 4 },
+      cost: 0.04,
+      rawProviderPayload: "Bearer must-not-enter-checkpoint"
+    })
+  );
+
+  assert.equal(checkpoints, 1);
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].jobs[0].providerCheckpointProbes[0].invocationId, result.invocationId);
+  assert.deepEqual(persisted[0].jobs[0].providerCheckpointProbes[0].output, restaurantScriptOutput());
+  assert.equal(persisted[0].aiExecutionLogs.length, 1);
+  assert.equal(persisted[0].aiCostLogs.length, 1);
+  assert.deepEqual(Object.keys(callbackPayload).sort(), ["db", "invocationId", "nodeType", "output"]);
+  assert.doesNotMatch(
+    JSON.stringify(persisted[0].jobs[0].providerCheckpointProbes),
+    /must-not-enter-checkpoint/i
+  );
+});
+
 test("repairs malformed JSON exactly once and logs repair separately", async () => {
   const db = executionDb();
   const requests = [];
+  const completedResults = [];
   const malformedMarker = "REPAIR_INPUT_RAW_MARKER";
   const beforeScripts = structuredClone(db.scriptVersions);
   const result = await executeStoryboardNode(
     db,
-    executionContext(db),
+    executionContext(db, "restaurant", {
+      onValidatedProviderResult: (completed) => completedResults.push({
+        nodeType: completed.nodeType,
+        invocationId: completed.invocationId,
+        output: structuredClone(completed.output)
+      })
+    }),
     "video_script",
     {},
     async (_model, request) => {
@@ -924,6 +978,11 @@ test("repairs malformed JSON exactly once and logs repair separately", async () 
   assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "success"]);
   assert.equal(db.aiExecutionLogs[1].parentInvocationId, db.aiExecutionLogs[0].invocationId);
   assert.equal(db.aiCostLogs.length, 2);
+  assert.deepEqual(completedResults, [{
+    nodeType: "video_script",
+    invocationId: db.aiExecutionLogs[1].invocationId,
+    output: restaurantScriptOutput()
+  }]);
   assert.doesNotMatch(JSON.stringify({
     executionLogs: db.aiExecutionLogs,
     costLogs: db.aiCostLogs

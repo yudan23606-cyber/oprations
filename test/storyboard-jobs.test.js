@@ -518,6 +518,152 @@ test("explicitly retries a FAILED node/version once while passive redelivery sta
   assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
 });
 
+test("reuses a durably completed provider result when only the domain transaction failed", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  const originalId = db.jobs[0].id;
+  const originalKey = db.jobs[0].idempotencyKey;
+  let providerInvocations = 0;
+  let failDomainCommit = true;
+  const output = {
+    title: "Launch",
+    totalDurationSeconds: 30,
+    referenceIds: ["video-a"],
+    scenes: [{
+      sequence: 1,
+      narration: "A safe launch",
+      durationSeconds: 30,
+      characterIds: ["character-primary"]
+    }]
+  };
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    providerInvocations += 1;
+    const invocationId = `billed-provider-${providerInvocations}`;
+    executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output
+    });
+    executionDb.aiExecutionLogs.push({ id: `execution-${providerInvocations}`, invocationId, status: "success" });
+    executionDb.aiCostLogs.push({ id: `cost-${providerInvocations}`, invocationId, cost: 0.04 });
+    return { invocationId, output };
+  });
+  dependencies.transaction = (mutator) => {
+    const draft = structuredClone(db);
+    const result = mutator(draft);
+    if (failDomainCommit && draft.scriptVersions.length > db.scriptVersions.length) {
+      failDomainCommit = false;
+      throw new Error("domain persistence unavailable");
+    }
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, draft);
+    return result;
+  };
+
+  await assert.rejects(
+    processStoryboardJob(db.jobs[0], dependencies),
+    /failed safely/i
+  );
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.doesNotMatch(
+    JSON.stringify(storyboardJobDto(db.jobs[0])),
+    /providerResult|checkpoint|A safe launch/i
+  );
+
+  const retry = queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  assert.equal(retry.id, originalId);
+  assert.equal(retry.idempotencyKey, originalKey);
+
+  const validatedCheckpointOutput = structuredClone(db.jobs[0].providerResultCheckpoints[0].output);
+  db.jobs[0].providerResultCheckpoints[0].output.title = "";
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  db.jobs[0].providerResultCheckpoints[0].output = validatedCheckpointOutput;
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+
+  db.videoProjects[0].currentScriptVersionId = "external-script-v1";
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  db.videoProjects[0].currentScriptVersionId = null;
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+
+  db.characters[0].status = "inactive";
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  db.characters[0].status = "active";
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.equal(db.scriptVersions.length, 1);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
+  assert.doesNotMatch(JSON.stringify(completed), /providerResult|checkpoint|A safe launch/i);
+});
+
+test("a manual policy drift blocks a cached AI pass before recovery commit", async () => {
+  const db = storyboardDatabase({ policy: "ai_auto" });
+  queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+  let providerInvocations = 0;
+  let failDomainCommit = true;
+  const output = {
+    decision: "pass",
+    summary: "The storyboard passes review.",
+    referenceIds: ["script-v1"],
+    issues: []
+  };
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    providerInvocations += 1;
+    const invocationId = "billed-review-1";
+    executionContext.onValidatedProviderResult?.({
+      db: executionDb, nodeType, invocationId, output
+    });
+    executionDb.aiExecutionLogs.push({ id: "review-execution-1", invocationId, status: "success" });
+    executionDb.aiCostLogs.push({ id: "review-cost-1", invocationId, cost: 0.03 });
+    return { invocationId, output };
+  });
+  dependencies.transaction = (mutator) => {
+    const draft = structuredClone(db);
+    const result = mutator(draft);
+    if (failDomainCommit && draft.storyboardReviews.length > db.storyboardReviews.length) {
+      failDomainCommit = false;
+      throw new Error("review domain persistence unavailable");
+    }
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, draft);
+    return result;
+  };
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.storyboardReviews.length, 0);
+  assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 0);
+
+  db.storyboardReviewPolicies[0].policy = "manual";
+  queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(completed.result.outcome, "manual");
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.equal(db.storyboardReviews.length, 0);
+  assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 0);
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+});
+
 test("asset planning revalidates queued shot versions, routes and ranks without duplicate versions or candidates", async () => {
   const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
   db.assetCandidates.push({

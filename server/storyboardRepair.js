@@ -108,14 +108,18 @@ async function runStoryboardRepair(options) {
       successfulState = current;
       return { ...response, output: validated, executedModel: liveModel };
       },
-      onSuccessfulAttempt: ({ invocationId, response }) => recordUsage(
-        db,
-        successfulState,
-        context,
-        repairKey,
-        invocationId,
-        response?.output
-      ),
+      onSuccessfulAttempt: async ({ invocationId, response }) => {
+        recordUsage(db, successfulState, context, repairKey, invocationId, response?.output);
+        if (typeof context.onValidatedProviderResult === "function") {
+          await context.onValidatedProviderResult({
+            db,
+            nodeType,
+            invocationId,
+            output: structuredClone(response?.output)
+          });
+        }
+        executionDb.jobs = db.jobs;
+      },
       persistDatabase: async () => persistDatabase(db)
     });
   } catch (error) {

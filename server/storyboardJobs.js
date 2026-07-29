@@ -11,7 +11,10 @@ const {
 } = require("./videoProjects");
 const { getStoryboardReviewPolicy } = require("./storyboardPolicy");
 const { createStoryboard, createShotVersion, replaceGeneratedShots } = require("./storyboards");
-const { executeStoryboardNode: defaultExecuteStoryboardNode } = require("./storyboardAi");
+const {
+  executeStoryboardNode: defaultExecuteStoryboardNode,
+  validateStoryboardNodeResult: defaultValidateStoryboardNodeResult
+} = require("./storyboardAi");
 const {
   readDatabase: defaultReadDatabase,
   transaction: defaultTransaction,
@@ -333,6 +336,8 @@ function dependenciesForProcessing(dependencies = {}) {
     writeDatabase: dependencies.writeDatabase || defaultWriteDatabase,
     transaction: dependencies.transaction || defaultTransaction,
     executeStoryboardNode: dependencies.executeStoryboardNode || defaultExecuteStoryboardNode,
+    validateStoryboardNodeResult: dependencies.validateStoryboardNodeResult
+      || defaultValidateStoryboardNodeResult,
     invoker: dependencies.invoker
   };
 }
@@ -342,6 +347,64 @@ function storedJob(db, job) {
   return jobs.find((item) => item.id === job?.id)
     || jobs.find((item) => item.type === job?.type && item.idempotencyKey === job?.idempotencyKey)
     || null;
+}
+
+function checkpointShotId(patch = {}) {
+  return typeof patch.currentShotId === "string" ? patch.currentShotId : "";
+}
+
+function providerResultCheckpoints(stored) {
+  if (stored.providerResultCheckpoints === undefined) stored.providerResultCheckpoints = [];
+  if (!Array.isArray(stored.providerResultCheckpoints)) {
+    throw errorWithStatus("Storyboard provider checkpoint state is invalid", 409);
+  }
+  return stored.providerResultCheckpoints;
+}
+
+function matchingProviderCheckpoint(stored, nodeType, currentShotId) {
+  return providerResultCheckpoints(stored).find((item) => item?.nodeType === nodeType
+    && item.currentShotId === currentShotId) || null;
+}
+
+function saveProviderResultCheckpoint(db, job, expectedNodeType, currentShotId, completed = {}) {
+  const stored = storedJob(db, job);
+  if (!stored || stored.status !== "RUNNING") {
+    throw errorWithStatus("Running storyboard job is required for provider recovery", 409);
+  }
+  if (completed.nodeType !== expectedNodeType) {
+    throw errorWithStatus("Completed storyboard provider stage does not match the job", 409);
+  }
+  const invocationId = typeof completed.invocationId === "string" ? completed.invocationId : "";
+  if (!/^[a-z0-9_-]{1,200}$/i.test(invocationId)) {
+    throw errorWithStatus("Completed storyboard provider invocation is invalid", 409);
+  }
+  if (!completed.output || typeof completed.output !== "object" || Array.isArray(completed.output)) {
+    throw errorWithStatus("Completed storyboard provider output is invalid", 409);
+  }
+  const existing = matchingProviderCheckpoint(stored, expectedNodeType, currentShotId);
+  if (existing) {
+    if (existing.invocationId === invocationId && existing.state === "READY") return;
+    throw errorWithStatus("A different storyboard provider result is already recoverable", 409);
+  }
+  providerResultCheckpoints(stored).push({
+    nodeType: expectedNodeType,
+    currentShotId,
+    invocationId,
+    output: structuredClone(completed.output),
+    state: "READY"
+  });
+  stored.updatedAt = new Date().toISOString();
+}
+
+function markProviderCheckpointApplied(state, nodeType, currentShotId, result, domainResult) {
+  const checkpoint = matchingProviderCheckpoint(state.stored, nodeType, currentShotId);
+  if (!checkpoint) return;
+  if (checkpoint.state !== "READY" || checkpoint.invocationId !== result.invocationId) {
+    throw errorWithStatus("Storyboard provider recovery checkpoint does not match the domain result", 409);
+  }
+  checkpoint.state = "APPLIED";
+  checkpoint.domainResult = structuredClone(domainResult);
+  delete checkpoint.output;
 }
 
 function patchStoredJob(dependencies, job, patch) {
@@ -471,9 +534,43 @@ function executionContext(state, dependencies, patch = {}) {
 
 async function invokeStoryboardNode(job, dependencies, nodeType, input = {}, patch = {}) {
   const state = liveJobState(job, dependencies);
+  const currentShotId = checkpointShotId(patch);
+  const checkpoint = matchingProviderCheckpoint(state.stored, nodeType, currentShotId);
+  if (checkpoint?.state === "APPLIED") {
+    if (!checkpoint.domainResult || typeof checkpoint.domainResult !== "object"
+      || Array.isArray(checkpoint.domainResult)) {
+      throw errorWithStatus("Applied storyboard provider checkpoint is invalid", 409);
+    }
+    return { state, appliedResult: structuredClone(checkpoint.domainResult) };
+  }
+  if (checkpoint?.state === "READY") {
+    return {
+      state,
+      result: dependencies.validateStoryboardNodeResult(
+        state.db,
+        executionContext(state, dependencies, patch),
+        nodeType,
+        input,
+        checkpoint
+      )
+    };
+  }
+  const suppliedCheckpointHook = patch.onValidatedProviderResult;
   const result = await dependencies.executeStoryboardNode(
     state.db,
-    executionContext(state, dependencies, patch),
+    executionContext(state, dependencies, {
+      ...patch,
+      onValidatedProviderResult: async (completed) => {
+        saveProviderResultCheckpoint(
+          completed.db,
+          job,
+          nodeType,
+          currentShotId,
+          completed
+        );
+        if (typeof suppliedCheckpointHook === "function") await suppliedCheckpointHook(completed);
+      }
+    }),
     nodeType,
     input,
     dependencies.invoker
@@ -522,7 +619,9 @@ function applyScriptResult(job, dependencies, result) {
     const confirmed = confirmScriptVersion(
       db, context, created.id, state.videoProject.currentScriptVersionId, state.actor
     );
-    return { scriptVersionId: confirmed.id };
+    const domainResult = { scriptVersionId: confirmed.id };
+    markProviderCheckpointApplied(state, "video_script", "", result, domainResult);
+    return domainResult;
   });
 }
 
@@ -546,7 +645,9 @@ function applyStoryboardResult(job, dependencies, result) {
     } else {
       state.videoProject.storyboardReviewReason = "Manual storyboard review is required.";
     }
-    return { storyboardId: board.id, reviewPolicy: policy };
+    const domainResult = { storyboardId: board.id, reviewPolicy: policy };
+    markProviderCheckpointApplied(state, "storyboard_generate", "", result, domainResult);
+    return domainResult;
   });
 }
 
@@ -609,7 +710,9 @@ function applyReviewResult(job, dependencies, result) {
     if (effectiveReviewPolicy(db, state.videoProject, state.snapshot) !== "ai_auto") {
       const reason = "Manual storyboard review is required by the effective policy.";
       state.videoProject.storyboardReviewReason = reason;
-      return { outcome: "manual", reason };
+      const domainResult = { outcome: "manual", reason };
+      markProviderCheckpointApplied(state, "storyboard_review", "", result, domainResult);
+      return domainResult;
     }
     const decision = reviewOutcome(result.output);
     collection(db, "storyboardReviews").push(safeReviewRecord(
@@ -626,7 +729,9 @@ function applyReviewResult(job, dependencies, result) {
         state.actor
       );
     }
-    return { outcome: decision.outcome, reason: decision.reason };
+    const domainResult = { outcome: decision.outcome, reason: decision.reason };
+    markProviderCheckpointApplied(state, "storyboard_review", "", result, domainResult);
+    return domainResult;
   });
 }
 
@@ -648,7 +753,9 @@ function applyShotResult(job, dependencies, result) {
     if (SHOT_REGEN_REVIEW_INVALIDATION_STATUSES.has(state.videoProject.status)) {
       transitionVideoProjectStatus(state.videoProject, "STORYBOARD_REVIEW", state.actor);
     }
-    return { shotId: shot.id, shotVersionId: version.id };
+    const domainResult = { shotId: shot.id, shotVersionId: version.id };
+    markProviderCheckpointApplied(state, "shot_prompt_generate", shot.id, result, domainResult);
+    return domainResult;
   });
 }
 
@@ -668,6 +775,13 @@ function applyAssetRoute(job, dependencies, shotId, result) {
       mergedShotVersion(current, result.output, result.invocationId),
       current.id,
       state.actor
+    );
+    markProviderCheckpointApplied(
+      state,
+      "shot_route",
+      shotId,
+      result,
+      { shotVersionId: version.id }
     );
     return version.id;
   });
@@ -718,6 +832,7 @@ function applyAssetRank(job, dependencies, shotId, result) {
       });
       ranked.push(candidate.id);
     }
+    markProviderCheckpointApplied(state, "asset_rank", shotId, result, { ranked });
     return ranked;
   });
 }
@@ -729,32 +844,35 @@ async function processAssetPlan(job, dependencies) {
   for (const item of initial.snapshot.shotVersionIds || []) {
     const state = liveJobState(job, dependencies);
     const liveShot = queuedShot(state.db, state.videoProject.id, item);
-    const invoked = await dependencies.executeStoryboardNode(
-      state.db,
-      executionContext(state, dependencies, { currentShotId: liveShot.id }),
+    const invoked = await invokeStoryboardNode(
+      job,
+      dependencies,
       "shot_route",
       state.stored.payload?.input || {},
-      dependencies.invoker
+      { currentShotId: liveShot.id }
     );
-    if (!invoked?.output || typeof invoked.output !== "object") {
+    if (!invoked.appliedResult && (!invoked.result?.output || typeof invoked.result.output !== "object")) {
       throw errorWithStatus("Storyboard provider returned no validated output", 502);
     }
-    planned.push({ shotId: liveShot.id, shotVersionId: applyAssetRoute(
-      job, dependencies, liveShot.id, invoked
-    ) });
+    planned.push({
+      shotId: liveShot.id,
+      shotVersionId: invoked.appliedResult
+        ? invoked.appliedResult.shotVersionId
+        : applyAssetRoute(job, dependencies, liveShot.id, invoked.result)
+    });
     const rankState = liveJobState(job, dependencies);
     if (candidatesForShot(rankState, liveShot.id).length) {
-      const ranked = await dependencies.executeStoryboardNode(
-        rankState.db,
-        executionContext(rankState, dependencies, { currentShotId: liveShot.id }),
+      const ranked = await invokeStoryboardNode(
+        job,
+        dependencies,
         "asset_rank",
         rankState.stored.payload?.input || {},
-        dependencies.invoker
+        { currentShotId: liveShot.id }
       );
-      if (!ranked?.output || typeof ranked.output !== "object") {
+      if (!ranked.appliedResult && (!ranked.result?.output || typeof ranked.result.output !== "object")) {
         throw errorWithStatus("Storyboard provider returned no validated output", 502);
       }
-      applyAssetRank(job, dependencies, liveShot.id, ranked);
+      if (!ranked.appliedResult) applyAssetRank(job, dependencies, liveShot.id, ranked.result);
     }
   }
   dependencies.transaction((db) => {
@@ -813,12 +931,12 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
       const invoked = await invokeStoryboardNode(
         activeJob, dependencies, "video_script", activeJob.payload?.input || {}
       );
-      result = applyScriptResult(activeJob, dependencies, invoked.result);
+      result = invoked.appliedResult ?? applyScriptResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.storyboard.generate") {
       const invoked = await invokeStoryboardNode(
         activeJob, dependencies, "storyboard_generate", activeJob.payload?.input || {}
       );
-      result = applyStoryboardResult(activeJob, dependencies, invoked.result);
+      result = invoked.appliedResult ?? applyStoryboardResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.storyboard.review") {
       const invoked = await invokeStoryboardNode(
         activeJob,
@@ -831,7 +949,7 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
           )
         }
       );
-      result = applyReviewResult(activeJob, dependencies, invoked.result);
+      result = invoked.appliedResult ?? applyReviewResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.assets.plan") {
       result = await processAssetPlan(activeJob, dependencies);
     } else if (activeJob.type === "video.shot.regenerate") {
@@ -842,11 +960,12 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
         activeJob.payload?.input || {},
         { currentShotId: activeJob.payload?.context?.shotId }
       );
-      result = applyShotResult(activeJob, dependencies, invoked.result);
+      result = invoked.appliedResult ?? applyShotResult(activeJob, dependencies, invoked.result);
     }
     return patchStoredJob(dependencies, activeJob, {
       status: "SUCCEEDED",
       result: structuredClone(result || {}),
+      providerResultCheckpoints: [],
       error: ""
     });
   } catch (error) {
@@ -857,6 +976,7 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
       return patchStoredJob(dependencies, activeJob, {
         status: "SUCCEEDED",
         result: structuredClone(result),
+        providerResultCheckpoints: [],
         error: ""
       });
     }

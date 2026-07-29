@@ -289,14 +289,12 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
         executionDb.characterUsageLogs = db.characterUsageLogs;
         return { ...response, output: validated, executedModel: liveModel };
       },
-      onSuccessfulAttempt: ({ invocationId, response }) => recordCharacterUsage(
-        db,
-        successfulState,
-        context,
-        nodeType,
-        invocationId,
-        response?.output
-      ),
+      onSuccessfulAttempt: async ({ invocationId, response }) => {
+        await recordSuccessfulStoryboardAttempt(
+          db, successfulState, context, nodeType, invocationId, response?.output
+        );
+        executionDb.jobs = db.jobs;
+      },
       persistDatabase
     });
   } catch (error) {
@@ -334,6 +332,18 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
     persistDatabase
   );
   return result;
+}
+
+function validateStoryboardNodeResult(db, context = {}, nodeType, input = {}, result = {}) {
+  if (!NODE_TYPES.includes(nodeType)) throw new Error(`Unsupported storyboard node type "${nodeType}"`);
+  if (!db || typeof db !== "object") throw new Error("Structured storyboard recovery requires a database");
+  const invocationId = requiredText(result.invocationId, "invocationId");
+  if (!/^[a-z0-9_-]{1,200}$/i.test(invocationId)) throw new Error("invocationId is invalid");
+  const state = liveStoryboardState(db, context, nodeType, input);
+  return {
+    invocationId,
+    output: validateStoryboardOutput(nodeType, result.output, state.validationContext)
+  };
 }
 
 function requiredText(value, field) {
@@ -665,8 +675,21 @@ function recordCharacterUsage(db, state, context, nodeKey, invocationId, output)
   }
 }
 
+async function recordSuccessfulStoryboardAttempt(db, state, context, nodeType, invocationId, output) {
+  recordCharacterUsage(db, state, context, nodeType, invocationId, output);
+  if (typeof context.onValidatedProviderResult === "function") {
+    await context.onValidatedProviderResult({
+      db,
+      nodeType,
+      invocationId,
+      output: structuredClone(output)
+    });
+  }
+}
+
 module.exports = {
   composeStoryboardPrompt,
   executeStoryboardNode,
+  validateStoryboardNodeResult,
   validateStoryboardOutput
 };
