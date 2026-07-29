@@ -27,8 +27,9 @@ function promptHash(request) {
 function executionLog({ invocationId, context, model, configSource, request, response, error, startedAt, durationMs }) {
   const usage = response?.usage;
   const totalTokens = totalTokenUsage(usage);
-  const derivedCost = Number.isFinite(totalTokens)
-    ? Number(((totalTokens / 1000) * Number(model.unitCost || 0)).toFixed(4))
+  const unitCost = Number.isFinite(model.unitCost) && model.unitCost >= 0 ? model.unitCost : null;
+  const derivedCost = Number.isFinite(totalTokens) && unitCost !== null
+    ? Number(((totalTokens / 1000) * unitCost).toFixed(4))
     : null;
 
   return {
@@ -109,5 +110,6 @@ module.exports = {
   executionLog,
   promptHash,
   sanitizeExecutionSnapshot,
+  sanitizeUsage,
   totalTokenUsage
 };

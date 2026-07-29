@@ -1,4 +1,4 @@
-const { buildModelResult, runModel } = require("./modelGateway");
+const { buildModelResult, providerResponseFromResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
 const { isInactiveStatus } = require("./lifecycle");
 const {
@@ -92,6 +92,7 @@ async function executeWorkflowNode({
   capability,
   input,
   invoke,
+  providerTransport,
   persistDatabase,
   loadDatabase
 }) {
@@ -116,15 +117,11 @@ async function executeWorkflowNode({
       taskType: request.taskType,
       input: request.input,
       systemContext: request.systemContext,
-      model
+      model,
+      providerTransport
     });
     return {
-      output: result.output,
-      usage: {
-        tokens: result.usage?.tokens || 0,
-        total_tokens: result.usage?.tokens || 0
-      },
-      cost: result.usage?.cost || 0,
+      ...providerResponseFromResult(result),
       source: result.source,
       route: result.route
     };

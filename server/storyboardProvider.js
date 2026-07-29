@@ -1,4 +1,4 @@
-const { buildModelResult } = require("./modelGateway");
+const { buildModelResult, providerResponseFromResult } = require("./modelGateway");
 
 function normalizeProviderResponse(response) {
   if (response && typeof response === "object" && Object.hasOwn(response, "output")) return response;
@@ -24,7 +24,14 @@ function safeAttemptResponse(response) {
   const usage = safeNumericUsage(response?.usage);
   return {
     ...(Object.keys(usage).length ? { usage } : {}),
-    ...(Number.isFinite(response?.cost) && response.cost >= 0 ? { cost: response.cost } : {})
+    ...(Number.isFinite(response?.cost) && response.cost >= 0 ? { cost: response.cost } : {}),
+    ...(response?.usageStatus === "unreported" ? { usageStatus: "unreported" } : {}),
+    ...(Number.isFinite(response?.estimatedTokens) && response.estimatedTokens >= 0
+      ? { estimatedTokens: response.estimatedTokens }
+      : {}),
+    ...(Number.isFinite(response?.estimatedCost) && response.estimatedCost >= 0
+      ? { estimatedCost: response.estimatedCost }
+      : {})
   };
 }
 
@@ -136,14 +143,7 @@ function createStoryboardProvider({ nodeType, customInvoker, structuredMockOutpu
       parseOutput: false,
       providerTransport
     });
-    return {
-      output: result.output,
-      usage: {
-        tokens: result.usage?.tokens || 0,
-        total_tokens: result.usage?.tokens || 0
-      },
-      cost: result.usage?.cost || 0
-    };
+    return providerResponseFromResult(result);
   };
 }
 

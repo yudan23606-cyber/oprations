@@ -28,6 +28,7 @@ async function runStoryboardRepair(options) {
   const basePrompt = composePrompt(live.promptContext);
   const repairSuffix = "Repair the supplied malformed JSON exactly once. Return only one valid JSON object matching the schema.";
   const malformedSuffix = `## Malformed JSON\n${safeMalformed}`;
+  const redactedMalformedSuffix = "## Malformed JSON\n[redacted malformed provider output]";
   const repairRequest = {
     nodeType: repairKey,
     systemPrompt: `${basePrompt.systemPrompt}\n\n## Repair Task\n${repairSuffix}`,
@@ -56,6 +57,11 @@ async function runStoryboardRepair(options) {
       db: executionDb,
       context: repairContext,
       request: repairRequest,
+      auditRequest: (mutableRequest) => ({
+        ...mutableRequest,
+        userPrompt: redactRepairSource(mutableRequest.userPrompt, malformedSuffix, redactedMalformedSuffix),
+        prompt: redactRepairSource(mutableRequest.prompt, malformedSuffix, redactedMalformedSuffix)
+      }),
       invoke: async (repairModel, mutableRequest, metadata) => {
       let current;
       let liveModel;
@@ -111,6 +117,12 @@ async function runStoryboardRepair(options) {
     throw error;
   }
   return { ...repaired, parentInvocationId };
+}
+
+function redactRepairSource(value, malformedSuffix, redactedMalformedSuffix) {
+  return typeof value === "string"
+    ? value.replace(malformedSuffix, redactedMalformedSuffix)
+    : value;
 }
 
 module.exports = { runStoryboardRepair };

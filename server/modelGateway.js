@@ -2,7 +2,7 @@ const { config } = require("./config");
 const { id, readDatabase, transaction, writeDatabase } = require("./db");
 const { goalHint } = require("./goals-catalog");
 const { executeModel } = require("./ai/modelExecutor");
-const { totalTokenUsage } = require("./ai/executionLog");
+const { sanitizeUsage, totalTokenUsage } = require("./ai/executionLog");
 
 // 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
 function goalOf(input) {
@@ -79,25 +79,43 @@ async function runModel(options) {
   return result;
 }
 
-async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt }) {
+async function runResolvedModel({
+  db, context, request, auditRequest, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt
+}) {
   db.aiCostLogs ||= [];
   return executeModel({
     db,
     context,
     request,
+    auditRequest,
     invoke,
     now,
     onSuccessfulAttempt,
-    persistAttempt: async (_attemptDb, log) => {
-      if (log.status === "success" || log.tokenUsage !== null || Number.isFinite(log.cost)) {
-        db.aiCostLogs.unshift(costLogFromExecutionLog(log));
+    persistAttempt: async (_attemptDb, log, attempt) => {
+      if (attempt?.providerResponseCompleted === true) {
+        db.aiCostLogs.unshift(costLogFromExecutionLog(log, attempt, request));
       }
       await persistDatabase(db);
     }
   });
 }
 
-function costLogFromExecutionLog(log) {
+function costLogFromExecutionLog(log, attempt = {}, request = {}) {
+  const reportedTokens = totalTokenUsage(log.tokenUsage);
+  const reportedCost = safeNonNegativeNumber(log.cost);
+  const hasReportedAccounting = reportedCost !== null || Boolean(
+    log.tokenUsage
+    && typeof log.tokenUsage === "object"
+    && Object.keys(log.tokenUsage).length
+  );
+  const usageStatus = hasReportedAccounting ? "reported" : "unreported";
+  const tokens = reportedTokens;
+  const estimatedTokens = tokens === null
+    ? attempt.estimatedTokens ?? estimateTokens(request?.prompt)
+    : null;
+  const estimatedCost = reportedCost === null
+    ? attempt.estimatedCost ?? costForTokens(tokens ?? estimatedTokens, attempt.unitCost)
+    : null;
   return {
     id: id("cost"),
     invocationId: log.invocationId || "",
@@ -107,9 +125,54 @@ function costLogFromExecutionLog(log) {
     taskType: log.taskType || "",
     modelName: log.modelName || "",
     provider: log.provider || "",
-    tokens: totalTokenUsage(log.tokenUsage) ?? 0,
-    cost: log.cost ?? 0,
+    tokens,
+    cost: reportedCost,
+    usageStatus,
+    estimatedTokens,
+    estimatedCost,
     createdAt: log.createdAt || new Date().toISOString()
+  };
+}
+
+function safeNonNegativeNumber(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function costForTokens(tokens, unitCost) {
+  if (!Number.isFinite(tokens) || tokens < 0 || !Number.isFinite(unitCost) || unitCost < 0) return null;
+  return Number(((tokens / 1000) * unitCost).toFixed(4));
+}
+
+function providerResponseFromResult(result) {
+  if (result.usage?.usageStatus === "unreported") {
+    return {
+      output: result.output,
+      usageStatus: "unreported",
+      estimatedTokens: result.usage.estimatedTokens,
+      estimatedCost: result.usage.estimatedCost
+    };
+  }
+  const reportedTokens = Object.hasOwn(result.usage || {}, "reportedTokens")
+    ? result.usage.reportedTokens
+    : result.usage?.tokens;
+  const reportedCost = Object.hasOwn(result.usage || {}, "reportedCost")
+    ? result.usage.reportedCost
+    : result.usage?.cost;
+  return {
+    output: result.output,
+    usage: {
+      ...(Number.isFinite(reportedTokens)
+        ? { tokens: reportedTokens, total_tokens: reportedTokens }
+        : {}),
+      ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {})
+    },
+    ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {}),
+    ...(Number.isFinite(result.usage?.estimatedTokens)
+      ? { estimatedTokens: result.usage.estimatedTokens }
+      : {}),
+    ...(Number.isFinite(result.usage?.estimatedCost)
+      ? { estimatedCost: result.usage.estimatedCost }
+      : {})
   };
 }
 
@@ -126,6 +189,7 @@ async function buildModelResult({
   let output;
   let runtime = providerStatus;
   let actualTokens = null;
+  let actualCost = null;
   let source = "mock";
 
   if (providerStatus.mode === "real-ready" || providerTransport?.fetchImpl) {
@@ -141,15 +205,22 @@ async function buildModelResult({
       ...(providerTransport || {})
     });
     output = real.output;
-    actualTokens = real.usage?.total_tokens ?? null;
+    actualTokens = totalTokenUsage(real.usage);
+    actualCost = safeNonNegativeNumber(real.cost) ?? safeNonNegativeNumber(real.usage?.cost);
     runtime = { ...providerStatus, message: "已调用真实模型" };
     source = "real";
   } else {
     output = mockOutput(taskType, input);
   }
 
+  const liveUnitCost = safeNonNegativeNumber(route.unitCost) ?? 0.01;
+  const estimatedCost = costForTokens(estimatedTokens, liveUnitCost);
+  const reportedCost = actualCost ?? costForTokens(actualTokens, liveUnitCost);
+  const usageStatus = source === "real" && actualTokens === null && reportedCost === null
+    ? "unreported"
+    : "reported";
   const tokens = actualTokens ?? estimatedTokens;
-  const cost = Number(((tokens / 1000) * Number(route.unitCost || 0.01)).toFixed(4));
+  const cost = reportedCost ?? estimatedCost;
 
   return {
     source,
@@ -160,7 +231,15 @@ async function buildModelResult({
       policy: route.policy,
       runtime
     },
-    usage: { tokens, cost },
+    usage: {
+      tokens,
+      cost,
+      usageStatus,
+      reportedTokens: usageStatus === "reported" ? (source === "real" ? actualTokens : tokens) : null,
+      reportedCost: usageStatus === "reported" ? reportedCost ?? cost : null,
+      estimatedTokens: source === "real" && actualTokens === null ? estimatedTokens : null,
+      estimatedCost: usageStatus === "unreported" ? estimatedCost : null
+    },
     output
   };
 }
@@ -215,14 +294,67 @@ async function callRealModel({
     clearTimeout(timeoutHandle);
   }
 
-  const payload = await response.json().catch(() => ({}));
+  const decodedPayload = await response.json().catch(() => ({}));
+  const payload = decodedPayload && typeof decodedPayload === "object" && !Array.isArray(decodedPayload)
+    ? decodedPayload
+    : {};
   if (!response.ok) {
     throw new Error(payload.error?.message || `${response.status} ${response.statusText}`);
   }
   const content = payload.choices?.[0]?.message?.content;
-  if (!content) throw new Error("模型没有返回内容");
+  if (!content) {
+    throw completedProviderResponseError(
+      new Error("模型没有返回内容"),
+      { route, input, usage: payload.usage, cost: payload.cost }
+    );
+  }
   const boundedContent = String(content).slice(0, 12000);
-  return { output: parseOutput ? parseJsonObject(boundedContent) : boundedContent, usage: payload.usage };
+  if (!parseOutput) {
+    return { output: boundedContent, usage: payload.usage, cost: safeNonNegativeNumber(payload.cost) };
+  }
+  try {
+    return {
+      output: parseJsonObject(boundedContent),
+      usage: payload.usage,
+      cost: safeNonNegativeNumber(payload.cost)
+    };
+  } catch (error) {
+    throw completedProviderResponseError(error, {
+      route,
+      input,
+      usage: payload.usage,
+      cost: payload.cost
+    });
+  }
+}
+
+function completedProviderResponseError(error, { route, input, usage, cost }) {
+  const safeUsage = sanitizeUsage(usage);
+  const reportedTokens = totalTokenUsage(safeUsage);
+  const unitCost = safeNonNegativeNumber(route?.unitCost);
+  const reportedCost = safeNonNegativeNumber(cost)
+    ?? safeNonNegativeNumber(safeUsage.cost)
+    ?? costForTokens(reportedTokens, unitCost);
+  const estimatedTokens = reportedTokens === null
+    ? estimateTokens(typeof input === "string" ? input : JSON.stringify(input))
+    : null;
+  const estimatedCost = reportedCost === null && reportedTokens === null
+    ? costForTokens(estimatedTokens, unitCost)
+    : null;
+  const hasReportedUsage = Object.keys(safeUsage).length > 0;
+  const attemptResponse = {
+    ...(hasReportedUsage ? { usage: safeUsage } : {}),
+    ...(reportedCost !== null ? { cost: reportedCost } : {}),
+    ...(!hasReportedUsage && reportedCost === null ? { usageStatus: "unreported" } : {}),
+    ...(estimatedTokens !== null ? { estimatedTokens } : {}),
+    ...(estimatedCost !== null ? { estimatedCost } : {})
+  };
+  Object.defineProperties(error, {
+    recordModelAttempt: { value: true, enumerable: false, writable: true, configurable: true },
+    attemptResponse: { value: attemptResponse, enumerable: false, writable: true, configurable: true },
+    executedModel: { value: route, enumerable: false, writable: true, configurable: true }
+  });
+  return error;
 }
 
 function gatewayParameters(taskType, parameters = {}) {
@@ -307,7 +439,11 @@ function parseJsonObject(text) {
     return JSON.parse(raw);
   } catch {
     const match = raw.match(/\{[\s\S]*\}/);
-    if (match) return JSON.parse(match[0]);
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
+    }
     throw new Error("模型返回不是有效 JSON");
   }
 }
@@ -365,14 +501,30 @@ function isProviderKeyConfigured(provider) {
 }
 
 function costLogFromResult(projectId, result) {
+  const usageStatus = result.usage?.usageStatus === "unreported" ? "unreported" : "reported";
+  const hasReportedTokens = Object.hasOwn(result.usage || {}, "reportedTokens");
+  const hasReportedCost = Object.hasOwn(result.usage || {}, "reportedCost");
   return {
     id: id("cost"),
     projectId,
     taskType: result.route.taskType,
     modelName: result.route.modelName,
     provider: result.route.provider,
-    tokens: result.usage.tokens,
-    cost: result.usage.cost,
+    tokens: usageStatus === "reported"
+      ? hasReportedTokens
+        ? safeNonNegativeNumber(result.usage?.reportedTokens)
+        : safeNonNegativeNumber(result.usage?.tokens)
+      : null,
+    cost: usageStatus === "reported"
+      ? hasReportedCost
+        ? safeNonNegativeNumber(result.usage?.reportedCost)
+        : safeNonNegativeNumber(result.usage?.cost)
+      : null,
+    usageStatus,
+    estimatedTokens: safeNonNegativeNumber(result.usage?.estimatedTokens)
+      ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.tokens) : null),
+    estimatedCost: safeNonNegativeNumber(result.usage?.estimatedCost)
+      ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.cost) : null),
     createdAt: new Date().toISOString()
   };
 }
@@ -517,6 +669,7 @@ module.exports = {
   buildModelResult,
   callRealModel,
   costLogFromResult,
+  providerResponseFromResult,
   providerRuntimeStatus,
   routeFor,
   runModel,

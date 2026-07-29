@@ -529,6 +529,209 @@ test("default real gateway sends only the consumer-safe character projection", a
   assert.match(serializedMessages, /CONSUMER BRAND/);
 });
 
+test("default M1 workflow keeps completed provider responses without usage explicitly unreported", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "unreported-gateway-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-unreported", title: "Safe topic" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok","body":"","script":"","coverPrompt":"","assetSuggestion":""}' } }]
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(providerCalls, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "success");
+  assert.equal(db.aiExecutionLogs[0].tokenUsage, null);
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "unreported",
+    tokens: null,
+    cost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+  assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost >= 0);
+  assert.equal(db.aiCostLogs.reduce((sum, item) => sum + Number(item.cost || 0), 0), 0);
+  assert.equal(db.characterUsageLogs.length, 1);
+});
+
+test("default M1 workflow preserves a top-level provider cost without fabricating token totals", async () => {
+  const db = fixtureDb();
+  db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
+
+  await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "top-level-cost-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-cost-only" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"title":"ok"}' } }],
+          cost: 0.75
+        })
+      })
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    tokens: null,
+    cost: 0.75,
+    estimatedCost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+});
+
+test("default M1 workflow records malformed completed responses with and without provider usage", async () => {
+  for (const { usage, usageStatus, tokens, cost } of [
+    { usage: { total_tokens: 100 }, usageStatus: "reported", tokens: 100, cost: 0.2 },
+    { usage: undefined, usageStatus: "unreported", tokens: null, cost: null }
+  ]) {
+    const db = fixtureDb();
+    db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
+    let providerCalls = 0;
+    let failure;
+
+    await assert.rejects(executeWorkflowNode({
+      db,
+      workflow: characterWorkflow(),
+      workflowRunId: "malformed-gateway-run",
+      accountId: "consumer-account",
+      nodeKey: "content",
+      taskType: "copy",
+      capability: "text_generation",
+      input: { topic: { id: "topic-malformed", title: "Safe topic" }, platform: "wechat" },
+      providerTransport: {
+        providerApiKey: "test-key",
+        providerBaseUrl: "https://model.test/v1",
+        fetchImpl: async () => {
+          providerCalls += 1;
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{ message: { content: '{"secret":MALFORMED_M1_RAW_SECRET}' } }],
+              ...(usage ? { usage } : {})
+            })
+          };
+        }
+      },
+      persistDatabase: () => {}
+    }), (error) => {
+      failure = error;
+      assert.match(error.message, /model attempts failed|valid json/i);
+      return true;
+    });
+
+    assert.equal(providerCalls, 1);
+    assert.equal(db.aiExecutionLogs.length, 1);
+    assert.equal(db.aiExecutionLogs[0].status, "failed");
+    assert.equal(db.aiExecutionLogs[0].outputSnapshot, null);
+    assert.equal(db.aiExecutionLogs[0].error.message, "模型返回不是有效 JSON");
+    assert.equal(db.aiCostLogs.length, 1);
+    assert.deepEqual({
+      invocationId: db.aiCostLogs[0].invocationId,
+      usageStatus: db.aiCostLogs[0].usageStatus,
+      tokens: db.aiCostLogs[0].tokens,
+      cost: db.aiCostLogs[0].cost
+    }, {
+      invocationId: db.aiExecutionLogs[0].invocationId,
+      usageStatus,
+      tokens,
+      cost
+    });
+    if (usageStatus === "unreported") {
+      assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+      assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost > 0);
+    }
+    assert.equal(db.characterUsageLogs.length, 0);
+    assert.doesNotMatch(JSON.stringify({ failure, logs: db.aiExecutionLogs, costs: db.aiCostLogs }), /MALFORMED_M1_RAW_SECRET/);
+  }
+});
+
+test("default M1 workflow treats a null HTTP 200 payload as a completed unreported response", async () => {
+  const db = fixtureDb();
+  db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "null-payload-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-null-payload" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => ({ ok: true, json: async () => null })
+    },
+    persistDatabase: () => {}
+  }));
+
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "failed");
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "unreported",
+    tokens: null,
+    cost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+  assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost > 0);
+  assert.equal(db.characterUsageLogs.length, 0);
+});
+
 test("creates usage before first persistence and replaying that invocation persistence does not duplicate it", async () => {
   const db = fixtureDb();
   let failPersistence = true;
