@@ -289,9 +289,15 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
         executionDb.characterUsageLogs = db.characterUsageLogs;
         return { ...response, output: validated, executedModel: liveModel };
       },
-      onSuccessfulAttempt: async ({ invocationId, response }) => {
+      onSuccessfulAttempt: async ({ invocationId, model, response }) => {
         await recordSuccessfulStoryboardAttempt(
-          db, successfulState, context, nodeType, invocationId, response?.output
+          db,
+          successfulState,
+          context,
+          nodeType,
+          invocationId,
+          response?.output,
+          producerRouteIdentity(initialResolution, model)
         );
         executionDb.jobs = db.jobs;
       },
@@ -316,6 +322,7 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
       invokeProvider,
       validateOutput: validateStoryboardOutput,
       recordUsage: recordCharacterUsage,
+      producerIdentity: producerRouteIdentity,
       persistDatabase
     });
   }
@@ -340,10 +347,39 @@ function validateStoryboardNodeResult(db, context = {}, nodeType, input = {}, re
   const invocationId = requiredText(result.invocationId, "invocationId");
   if (!/^[a-z0-9_-]{1,200}$/i.test(invocationId)) throw new Error("invocationId is invalid");
   const state = liveStoryboardState(db, context, nodeType, input);
+  validateProducerRoute(db, state, context, nodeType, result.producer);
   return {
     invocationId,
     output: validateStoryboardOutput(nodeType, result.output, state.validationContext)
   };
+}
+
+function producerRouteIdentity(resolution, model) {
+  const modelId = requiredText(model?.id, "producer modelId");
+  let routeSlot;
+  if (resolution.primaryModel?.id === modelId) routeSlot = "primary";
+  else if (resolution.fallbackModel?.id === modelId) routeSlot = "fallback";
+  else throw new Error("Producer model is outside the resolved storyboard route");
+  return {
+    modelId,
+    configSource: requiredText(resolution.source, "producer configSource"),
+    routeSlot
+  };
+}
+
+function validateProducerRoute(db, state, context, nodeType, producer) {
+  if (!producer || typeof producer !== "object" || Array.isArray(producer)) {
+    throw new Error("Storyboard recovery producer identity is required");
+  }
+  const capability = nodeType === "storyboard_review" ? "review" : "text_generation";
+  const liveResolution = resolveModelConfig(db, modelContext(state, context, nodeType, capability));
+  const routeSlot = producer.routeSlot === "primary" ? "primaryModel"
+    : producer.routeSlot === "fallback" ? "fallbackModel" : "";
+  if (!routeSlot || liveResolution.source !== producer.configSource
+    || liveResolution[routeSlot]?.id !== producer.modelId) {
+    throw new Error("Storyboard recovery producer route is no longer current");
+  }
+  validateModelSelection(db, producer.modelId, capability);
 }
 
 function requiredText(value, field) {
@@ -675,14 +711,17 @@ function recordCharacterUsage(db, state, context, nodeKey, invocationId, output)
   }
 }
 
-async function recordSuccessfulStoryboardAttempt(db, state, context, nodeType, invocationId, output) {
+async function recordSuccessfulStoryboardAttempt(
+  db, state, context, nodeType, invocationId, output, producer
+) {
   recordCharacterUsage(db, state, context, nodeType, invocationId, output);
   if (typeof context.onValidatedProviderResult === "function") {
     await context.onValidatedProviderResult({
       db,
       nodeType,
       invocationId,
-      output: structuredClone(output)
+      output: structuredClone(output),
+      producer: structuredClone(producer)
     });
   }
 }

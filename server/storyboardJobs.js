@@ -282,13 +282,34 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
   const snapshot = queueSnapshot(db, videoProject, type, sanitizedInput);
   const idempotencyKey = stableIdempotencyKey(type, snapshot);
   const jobs = collection(db, "jobs");
-  const duplicate = jobs.find((item) => item.type === type && item.idempotencyKey === idempotencyKey);
+  let duplicate = jobs.find((item) => item.type === type && item.idempotencyKey === idempotencyKey);
+  if (type === "video.assets.plan" && duplicate?.status === "FAILED") {
+    assertAssetPlanOwnedProgress(db, duplicate, videoProject);
+  }
+  if (type === "video.assets.plan" && !duplicate) {
+    const failedAttempts = jobs.filter((item) => item.type === type && item.status === "FAILED"
+      && item.projectId === videoProject.projectId && item.videoProjectId === videoProject.id
+      && item.payload?.context?.storyboardId === videoProject.storyboardId);
+    for (const failed of failedAttempts) {
+      try {
+        assertAssetPlanOwnedProgress(db, failed, videoProject);
+        duplicate = failed;
+        break;
+      } catch {}
+    }
+    if (!duplicate && failedAttempts.length) {
+      throw errorWithStatus("Asset planning production snapshot changed outside the failed job", 409);
+    }
+  }
   const targetStatus = QUEUE_TARGET_STATUS[type];
   if (duplicate) {
     if (duplicate.status !== "FAILED") return storyboardJobDto(duplicate);
     if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
+    const retrySnapshot = type === "video.assets.plan"
+      ? structuredClone(duplicate.payload.context)
+      : snapshot;
     Object.assign(duplicate, {
-      payload: { context: snapshot, input: sanitizedInput, actorId: actor.id || "" },
+      payload: { context: retrySnapshot, input: sanitizedInput, actorId: actor.id || "" },
       status: "QUEUED",
       retryCount: (Number.isSafeInteger(duplicate.retryCount) ? duplicate.retryCount : 0) + 1,
       result: null,
@@ -381,6 +402,13 @@ function saveProviderResultCheckpoint(db, job, expectedNodeType, currentShotId, 
   if (!completed.output || typeof completed.output !== "object" || Array.isArray(completed.output)) {
     throw errorWithStatus("Completed storyboard provider output is invalid", 409);
   }
+  const producer = completed.producer;
+  if (!producer || typeof producer !== "object" || Array.isArray(producer)
+    || !/^[a-z0-9_-]{1,200}$/i.test(producer.modelId || "")
+    || !["node", "account", "project", "system-route", "system-compatible"].includes(producer.configSource)
+    || !["primary", "fallback"].includes(producer.routeSlot)) {
+    throw errorWithStatus("Completed storyboard provider producer identity is invalid", 409);
+  }
   const existing = matchingProviderCheckpoint(stored, expectedNodeType, currentShotId);
   if (existing) {
     if (existing.invocationId === invocationId && existing.state === "READY") return;
@@ -391,6 +419,11 @@ function saveProviderResultCheckpoint(db, job, expectedNodeType, currentShotId, 
     currentShotId,
     invocationId,
     output: structuredClone(completed.output),
+    producer: {
+      modelId: producer.modelId,
+      configSource: producer.configSource,
+      routeSlot: producer.routeSlot
+    },
     state: "READY"
   });
   stored.updatedAt = new Date().toISOString();
@@ -405,6 +438,49 @@ function markProviderCheckpointApplied(state, nodeType, currentShotId, result, d
   checkpoint.state = "APPLIED";
   checkpoint.domainResult = structuredClone(domainResult);
   delete checkpoint.output;
+}
+
+function appliedAssetRouteCheckpoint(stored, shotId) {
+  return providerResultCheckpoints(stored).find((item) => item?.nodeType === "shot_route"
+    && item.currentShotId === shotId && item.state === "APPLIED") || null;
+}
+
+function expectedAssetShotVersion(stored, snapshot) {
+  const checkpoint = appliedAssetRouteCheckpoint(stored, snapshot.shotId);
+  return checkpoint?.domainResult?.shotVersionId || snapshot.shotVersionId;
+}
+
+function assertAssetPlanOwnedProgress(db, stored, videoProject) {
+  const snapshot = stored.payload?.context || {};
+  const drift = () => {
+    throw errorWithStatus("Asset planning production snapshot changed outside the failed job", 409);
+  };
+  if (snapshot.projectId !== videoProject.projectId
+    || snapshot.videoProjectId !== videoProject.id
+    || snapshot.storyboardId !== videoProject.storyboardId
+    || (snapshot.scriptVersionId || null) !== (videoProject.currentScriptVersionId || null)) drift();
+  const board = collection(db, "storyboards").find((item) => item.id === snapshot.storyboardId
+    && item.videoProjectId === videoProject.id);
+  if (!board) drift();
+  const queued = Array.isArray(snapshot.shotVersionIds) ? snapshot.shotVersionIds : [];
+  const liveShots = collection(db, "shots")
+    .filter((item) => item.videoProjectId === videoProject.id && item.status !== "INACTIVE")
+    .sort((left, right) => Number(left.sequence) - Number(right.sequence));
+  if (liveShots.length !== queued.length) drift();
+  let appliedRoutes = 0;
+  for (let index = 0; index < queued.length; index += 1) {
+    const shotSnapshot = queued[index];
+    const shot = liveShots[index];
+    if (!shot || shot.id !== shotSnapshot.shotId
+      || shot.currentVersionId !== expectedAssetShotVersion(stored, shotSnapshot)) drift();
+    const checkpoint = appliedAssetRouteCheckpoint(stored, shotSnapshot.shotId);
+    if (!checkpoint) continue;
+    appliedRoutes += 1;
+    const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+      && item.shotId === shot.id);
+    if (!version || version.metadata?.producerInvocationId !== checkpoint.invocationId) drift();
+  }
+  if (board.revision !== Number(snapshot.storyboardRevision) + appliedRoutes) drift();
 }
 
 function patchStoredJob(dependencies, job, patch) {
@@ -496,6 +572,9 @@ function liveJobState(job, dependencies) {
     }
   }
   validateSnapshotPointers(db, storedProject, snapshot, stored.type);
+  if (stored.type === "video.assets.plan") {
+    assertAssetPlanOwnedProgress(db, stored, storedProject);
+  }
   return { db, stored, snapshot, actor, videoProject: storedProject };
 }
 
@@ -787,10 +866,10 @@ function applyAssetRoute(job, dependencies, shotId, result) {
   });
 }
 
-function queuedShot(db, videoProjectId, snapshot) {
+function queuedShot(db, videoProjectId, snapshot, expectedVersionId = snapshot.shotVersionId) {
   const shot = collection(db, "shots").find((item) => item.id === snapshot.shotId
     && item.videoProjectId === videoProjectId && item.status !== "INACTIVE");
-  if (!shot || shot.currentVersionId !== snapshot.shotVersionId) {
+  if (!shot || shot.currentVersionId !== expectedVersionId) {
     throw errorWithStatus("A queued shot version changed before asset planning", 409);
   }
   return shot;
@@ -798,7 +877,12 @@ function queuedShot(db, videoProjectId, snapshot) {
 
 function assertQueuedShotVersions(state) {
   for (const snapshot of state.snapshot.shotVersionIds || []) {
-    queuedShot(state.db, state.videoProject.id, snapshot);
+    queuedShot(
+      state.db,
+      state.videoProject.id,
+      snapshot,
+      expectedAssetShotVersion(state.stored, snapshot)
+    );
   }
 }
 
@@ -843,7 +927,12 @@ async function processAssetPlan(job, dependencies) {
   const planned = [];
   for (const item of initial.snapshot.shotVersionIds || []) {
     const state = liveJobState(job, dependencies);
-    const liveShot = queuedShot(state.db, state.videoProject.id, item);
+    const liveShot = queuedShot(
+      state.db,
+      state.videoProject.id,
+      item,
+      expectedAssetShotVersion(state.stored, item)
+    );
     const invoked = await invokeStoryboardNode(
       job,
       dependencies,

@@ -520,6 +520,13 @@ test("explicitly retries a FAILED node/version once while passive redelivery sta
 
 test("reuses a durably completed provider result when only the domain transaction failed", async () => {
   const db = database();
+  db.aiModels = [{
+    id: "producer-model", provider: "test", modelName: "producer-model-name",
+    status: "active", capabilities: ["text_generation"]
+  }];
+  db.workflows[0].nodeAiConfig = {
+    video_script: { primaryModelId: "producer-model", retryCount: 0 }
+  };
   queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
   const originalId = db.jobs[0].id;
   const originalKey = db.jobs[0].idempotencyKey;
@@ -543,7 +550,8 @@ test("reuses a durably completed provider result when only the domain transactio
       db: executionDb,
       nodeType,
       invocationId,
-      output
+      output,
+      producer: { modelId: "producer-model", configSource: "node", routeSlot: "primary" }
     });
     executionDb.aiExecutionLogs.push({ id: `execution-${providerInvocations}`, invocationId, status: "success" });
     executionDb.aiCostLogs.push({ id: `cost-${providerInvocations}`, invocationId, cost: 0.04 });
@@ -572,12 +580,30 @@ test("reuses a durably completed provider result when only the domain transactio
   assert.equal(db.jobs[0].status, "FAILED");
   assert.doesNotMatch(
     JSON.stringify(storyboardJobDto(db.jobs[0])),
-    /providerResult|checkpoint|A safe launch/i
+    /providerResult|checkpoint|producer-model|A safe launch/i
   );
 
   const retry = queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
   assert.equal(retry.id, originalId);
   assert.equal(retry.idempotencyKey, originalKey);
+
+  db.aiModels[0].status = "disabled";
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  db.aiModels[0].status = "active";
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+
+  db.aiModels.push({
+    id: "substitute-model", provider: "test", modelName: "substitute-model-name",
+    status: "active", capabilities: ["text_generation"]
+  });
+  db.workflows[0].nodeAiConfig.video_script.primaryModelId = "substitute-model";
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(providerInvocations, 1);
+  assert.equal(db.scriptVersions.length, 0);
+  db.workflows[0].nodeAiConfig.video_script.primaryModelId = "producer-model";
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
 
   const validatedCheckpointOutput = structuredClone(db.jobs[0].providerResultCheckpoints[0].output);
   db.jobs[0].providerResultCheckpoints[0].output.title = "";
@@ -627,7 +653,11 @@ test("a manual policy drift blocks a cached AI pass before recovery commit", asy
     providerInvocations += 1;
     const invocationId = "billed-review-1";
     executionContext.onValidatedProviderResult?.({
-      db: executionDb, nodeType, invocationId, output
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: { modelId: "review-model", configSource: "node", routeSlot: "primary" }
     });
     executionDb.aiExecutionLogs.push({ id: "review-execution-1", invocationId, status: "success" });
     executionDb.aiCostLogs.push({ id: "review-cost-1", invocationId, cost: 0.03 });
@@ -679,14 +709,13 @@ test("asset planning revalidates queued shot versions, routes and ranks without 
     invocations += 1;
     const shotId = executionContext.currentShotId;
     executionDb.aiExecutionLogs.push({ id: `execution-${invocations}`, nodeKey: nodeType });
-    if (nodeType === "shot_route") return {
-      invocationId: `route-${shotId}`,
-      output: { shotId, visualType: "ai_video", durationSeconds: 15, transition: "cut" }
-    };
-    assert.equal(nodeType, "asset_rank");
-    return {
-      invocationId: `rank-${shotId}`,
-      output: {
+    const invocationId = `${nodeType === "shot_route" ? "route" : "rank"}-${shotId}`;
+    let output;
+    if (nodeType === "shot_route") {
+      output = { shotId, visualType: "ai_video", durationSeconds: 15, transition: "cut" };
+    } else {
+      assert.equal(nodeType, "asset_rank");
+      output = {
         shotId,
         rankings: [{
           candidateId: shotId === "shot-a" ? "candidate-a" : "candidate-b",
@@ -694,8 +723,16 @@ test("asset planning revalidates queued shot versions, routes and ranks without 
           score: 0.9,
           reason: "Matches the shot"
         }]
-      }
-    };
+      };
+    }
+    executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: { modelId: "asset-model", configSource: "node", routeSlot: "primary" }
+    });
+    return { invocationId, output };
   });
 
   const first = await processStoryboardJob(db.jobs[0], dependencies);
@@ -708,6 +745,71 @@ test("asset planning revalidates queued shot versions, routes and ranks without 
   assert.equal(db.assetCandidates.every((candidate) => candidate.rank === 1), true);
   assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
   assert.equal(db.aiExecutionLogs.length, 4);
+});
+
+test("asset planning retry keeps its production snapshot and skips its own applied revisions", async () => {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  const queued = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  const routeInvocations = [];
+  let shotBFailures = 0;
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    assert.equal(nodeType, "shot_route");
+    const shotId = executionContext.currentShotId;
+    routeInvocations.push(shotId);
+    if (shotId === "shot-b" && shotBFailures === 0) {
+      shotBFailures += 1;
+      throw new Error("shot-b provider unavailable");
+    }
+    const invocationId = `route-${shotId}`;
+    const output = { shotId, visualType: "ai_video", durationSeconds: 15, transition: "cut" };
+    executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: { modelId: "route-model", configSource: "node", routeSlot: "primary" }
+    });
+    executionDb.aiExecutionLogs.push({ id: `execution-${shotId}`, invocationId, status: "success" });
+    executionDb.aiCostLogs.push({ id: `cost-${shotId}`, invocationId, cost: 0.03 });
+    return { invocationId, output };
+  });
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.equal(db.storyboards[0].revision, 2);
+  assert.notEqual(db.shots[0].currentVersionId, "shot-a-v1");
+  assert.equal(db.shots[1].currentVersionId, "shot-b-v1");
+  assert.equal(db.jobs[0].status, "FAILED");
+
+  db.shotVersions.push({
+    ...structuredClone(db.shotVersions.find((item) => item.id === "shot-b-v1")),
+    id: "shot-b-external-v2",
+    version: 2
+  });
+  db.shots[1].currentVersionId = "shot-b-external-v2";
+  db.storyboards[0].revision = 3;
+  assert.throws(
+    () => queueStoryboardJob(db, context(), "video.assets.plan", {}, actor),
+    /changed|drift|outside/i
+  );
+  assert.equal(db.jobs.length, 1);
+
+  db.shotVersions = db.shotVersions.filter((item) => item.id !== "shot-b-external-v2");
+  db.shots[1].currentVersionId = "shot-b-v1";
+  db.storyboards[0].revision = 2;
+  const retry = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.deepEqual(routeInvocations, ["shot-a", "shot-b", "shot-b"]);
+  assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 1);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  assert.equal(db.aiCostLogs.length, 2);
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-a").length, 2);
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-b").length, 2);
+  assert.equal(db.storyboards[0].revision, 3);
+  assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
 });
 
 test("asset planning blocks every provider before partial writes when any queued shot version drifted", async () => {

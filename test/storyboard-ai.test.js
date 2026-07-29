@@ -935,7 +935,15 @@ test("persists the validated-result checkpoint with the successful execution and
   assert.deepEqual(persisted[0].jobs[0].providerCheckpointProbes[0].output, restaurantScriptOutput());
   assert.equal(persisted[0].aiExecutionLogs.length, 1);
   assert.equal(persisted[0].aiCostLogs.length, 1);
-  assert.deepEqual(Object.keys(callbackPayload).sort(), ["db", "invocationId", "nodeType", "output"]);
+  assert.deepEqual(
+    Object.keys(callbackPayload).sort(),
+    ["db", "invocationId", "nodeType", "output", "producer"]
+  );
+  assert.deepEqual(callbackPayload.producer, {
+    modelId: "node-model",
+    configSource: "node",
+    routeSlot: "primary"
+  });
   assert.doesNotMatch(
     JSON.stringify(persisted[0].jobs[0].providerCheckpointProbes),
     /must-not-enter-checkpoint/i

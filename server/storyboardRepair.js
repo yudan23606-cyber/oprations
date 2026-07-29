@@ -19,7 +19,7 @@ async function runStoryboardRepair(options) {
   const {
     db, context, nodeType, capability, selectedModel, malformedOutput, parentInvocationId,
     stateForAttempt, modelContext, initialResolution, composePrompt, boundParameters,
-    assertLiveAssignment, invokeProvider, validateOutput, recordUsage, persistDatabase
+    assertLiveAssignment, invokeProvider, validateOutput, recordUsage, producerIdentity, persistDatabase
   } = options;
   const safeMalformed = repairSource(malformedOutput);
   const repairKey = `${nodeType}_repair`;
@@ -108,14 +108,15 @@ async function runStoryboardRepair(options) {
       successfulState = current;
       return { ...response, output: validated, executedModel: liveModel };
       },
-      onSuccessfulAttempt: async ({ invocationId, response }) => {
+      onSuccessfulAttempt: async ({ invocationId, model, response }) => {
         recordUsage(db, successfulState, context, repairKey, invocationId, response?.output);
         if (typeof context.onValidatedProviderResult === "function") {
           await context.onValidatedProviderResult({
             db,
             nodeType,
             invocationId,
-            output: structuredClone(response?.output)
+            output: structuredClone(response?.output),
+            producer: producerIdentity(initialResolution, model)
           });
         }
         executionDb.jobs = db.jobs;
