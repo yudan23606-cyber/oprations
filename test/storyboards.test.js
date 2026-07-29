@@ -27,10 +27,10 @@ test("accepts each of the eight supported visual routes", () => {
     const input = {
       visualType,
       durationSeconds: 3,
-      transition: "cut",
-      camera: visualType === "ai_video" ? { shotSize: "medium", movement: "static" } : undefined,
-      consumerFactSourceId: visualType === "chart" ? "consumer-fact-1" : undefined
+      transition: "cut"
     };
+    if (visualType === "ai_video") input.camera = { shotSize: "medium", movement: "static" };
+    if (visualType === "chart") input.consumerFactSourceId = "consumer-fact-1";
     assert.equal(validateShotRoute(input, { consumerFactSourceIds: ["consumer-fact-1"] }).visualType, visualType);
   }
 });
@@ -45,6 +45,48 @@ test("rejects unknown routes, invalid camera enums, non-positive duration, and i
     { camera: { shotSize: "impossible" } },
     { camera: { movement: "orbit_forever" } }
   ]) expectStatus(() => validateShotRoute({ ...valid, ...patch }, {}), 400);
+});
+
+test("rejects explicit empty, null, and unknown transition values", () => {
+  const valid = { visualType: "image", durationSeconds: 2 };
+  for (const transition of ["", null, "teleport"]) {
+    expectStatus(() => validateShotRoute({ ...valid, transition }, {}), 400);
+  }
+});
+
+test("rejects explicit empty, null, and unknown camera shot sizes", () => {
+  const valid = { visualType: "ai_video", durationSeconds: 2 };
+  for (const shotSize of ["", null, "impossible"]) {
+    expectStatus(() => validateShotRoute({ ...valid, camera: { shotSize } }, {}), 400);
+  }
+});
+
+test("rejects explicit empty, null, and unknown camera angles", () => {
+  const valid = { visualType: "ai_video", durationSeconds: 2 };
+  for (const angle of ["", null, "upside_down"]) {
+    expectStatus(() => validateShotRoute({ ...valid, camera: { angle } }, {}), 400);
+  }
+});
+
+test("rejects explicit empty, null, and unknown camera movements", () => {
+  const valid = { visualType: "ai_video", durationSeconds: 2 };
+  for (const movement of ["", null, "orbit_forever"]) {
+    expectStatus(() => validateShotRoute({ ...valid, camera: { movement } }, {}), 400);
+  }
+});
+
+test("uses explicit server defaults only for omitted optional enums", () => {
+  const routed = validateShotRoute({
+    visualType: "ai_video", durationSeconds: 2, camera: {}
+  }, {});
+  assert.equal(routed.transition, "cut");
+  assert.deepEqual(routed.camera, {
+    shotSize: "medium",
+    angle: "eye_level",
+    movement: "static"
+  });
+  const withoutCamera = validateShotRoute({ visualType: "image", durationSeconds: 2 }, {});
+  assert.equal(Object.hasOwn(withoutCamera, "camera"), false);
 });
 
 test("rejects unsuitable generated routes for product UI and exact text", () => {
@@ -283,15 +325,14 @@ test("reorders every active shot exactly once and deactivates without deleting h
   reorderShots(db, context(), [ids[2], ids[0]], 3, actor);
 });
 
-test("revalidates project, account, platform, workflow, script, primary and shot roles before mutations", () => {
+test("rejects project, consumer-account, platform, workflow, script, and primary drift before mutation", () => {
   const corruptions = [
     (db) => { db.projects[0].status = "inactive"; },
     (db) => { db.platformAccounts[0].status = "inactive"; },
     (db) => { db.platformAccounts[0].platform = "xiaohongshu"; },
     (db) => { db.workflows[0].platformAccountIds = ["account-a-peer"]; },
     (db) => { db.scriptVersions.length = 0; },
-    (db) => { db.characters.find((item) => item.id === "primary-a").status = "inactive"; },
-    (db) => { db.platformAccounts.find((item) => item.id === "account-b").status = "inactive"; }
+    (db) => { db.characters.find((item) => item.id === "primary-a").status = "inactive"; }
   ];
   for (const corrupt of corruptions) {
     const db = database();
@@ -317,6 +358,73 @@ test("marks only shots related to a newly invalid supporting character as author
   assert.equal(db.shots.find((item) => item.id === board.shots[1].id).status, "ACTIVE");
   assert.equal(db.shots.find((item) => item.id === manual.id).status, "ACTIVE");
   assert.equal(db.shotVersions.length, 3);
+});
+
+function statusAfterStoredBindingPollution(characterBindings) {
+  const db = database();
+  const board = createStoryboard(db, context(), { shots: [shot("Stored")] }, actor);
+  db.shotVersions[0].characterBindings = characterBindings;
+  createShot(db, context(), { ...shot("Unrelated valid mutation"), expectedRevision: 1 }, actor);
+  return db.shots.find((item) => item.id === board.shots[0].id).status;
+}
+
+test("live sync marks an existing shot with no bindings as authorization required", () => {
+  assert.equal(statusAfterStoredBindingPollution([]), "AUTHORIZATION_REQUIRED");
+});
+
+test("live sync marks an existing shot with a renamed primary role as authorization required", () => {
+  assert.equal(statusAfterStoredBindingPollution([
+    { role: "speaker", characterId: "primary-a" }
+  ]), "AUTHORIZATION_REQUIRED");
+});
+
+test("live sync marks an existing shot with duplicate role names as authorization required", () => {
+  assert.equal(statusAfterStoredBindingPollution([
+    { role: "primary", characterId: "primary-a" },
+    { role: "primary", characterId: "peer-a" }
+  ]), "AUTHORIZATION_REQUIRED");
+});
+
+test("live sync marks an existing shot with a character bound twice as authorization required", () => {
+  assert.equal(statusAfterStoredBindingPollution([
+    { role: "primary", characterId: "primary-a" },
+    { role: "supporting", characterId: "primary-a" }
+  ]), "AUTHORIZATION_REQUIRED");
+});
+
+test("a live primary-character failure marks its project and every related shot", () => {
+  const db = database();
+  createStoryboard(db, context(), { shots: [shot("One"), shot("Two")] }, actor);
+  db.characters.find((item) => item.id === "primary-a").status = "inactive";
+
+  expectStatus(() => createShot(db, context(), shot("Blocked"), actor), 400);
+
+  assert.equal(db.videoProjects[0].status, "AUTHORIZATION_REQUIRED");
+  assert.deepEqual(db.shots.map((item) => item.status), [
+    "AUTHORIZATION_REQUIRED", "AUTHORIZATION_REQUIRED"
+  ]);
+  assert.equal(db.shotVersions.length, 2);
+});
+
+test("a valid new version repairs an authorization-required shot without changing its identity", () => {
+  const db = database();
+  const board = createStoryboard(db, context(), {
+    shots: [shot("With guest", ["primary-a", "cross-b"])]
+  }, actor);
+  const stable = board.shots[0];
+  const grant = db.characterGrants.find((item) => item.id === "grant-cross");
+  grant.status = "revoked";
+  grant.revokedAt = new Date().toISOString();
+
+  const repaired = createShotVersion(
+    db, context(), stable.id, shot("Primary only"), stable.currentVersionId, actor
+  );
+
+  assert.equal(repaired.version, 2);
+  assert.equal(db.shots[0].id, stable.id);
+  assert.equal(db.shots[0].status, "ACTIVE");
+  assert.equal(db.shots[0].currentVersionId, repaired.id);
+  assert.equal(db.shotVersions.length, 2);
 });
 
 test("rejects account-restricted grants and mutations against a superseded current script", () => {
@@ -371,5 +479,69 @@ test("sanitizes storyboard DTOs and stored versions without topic-specific defau
   assert.doesNotMatch(serialized, /secret|private\.mov|deadbeef|private-asset|private-knowledge|ownerProjectId|222|provider stack|sensitive stack/);
   assert.match(serialized, /glaze changes in the kiln/);
   assert.doesNotMatch(serialized, /bank|interview|resume/i);
-  assert.equal(JSON.stringify(db.shotVersions), JSON.stringify(result.shots.map((item) => item.currentVersion)));
+  assert.deepEqual(db.shotVersions, result.shots.map((item) => item.currentVersion));
+});
+
+test("storyboard DTO projection drops legacy top-level storyboard pollution", () => {
+  const db = database();
+  const created = createStoryboard(db, context(), { shots: [shot("Legacy")] }, actor);
+  db.storyboards[0].credentials = { token: "board-token" };
+  db.storyboards[0].ownerProjectKnowledge = [{ id: "owner-kb" }];
+
+  const output = reorderShots(db, context(), [created.shots[0].id], 1, actor);
+
+  assert.equal(Object.hasOwn(output, "credentials"), false);
+  assert.equal(Object.hasOwn(output, "ownerProjectKnowledge"), false);
+  assert.equal(output.videoProjectId, "video-a");
+});
+
+test("shot DTO projection drops legacy shot identity pollution", () => {
+  const db = database();
+  const created = createStoryboard(db, context(), { shots: [shot("Legacy")] }, actor);
+  db.shots[0].localPath = "C:/owner/private.mov";
+  db.shots[0].ownerAssets = [{ id: "owner-asset" }];
+  db.shots[0].payload = Buffer.from([10, 20, 30]);
+
+  const output = reorderShots(db, context(), [created.shots[0].id], 1, actor).shots[0];
+
+  assert.equal(Object.hasOwn(output, "localPath"), false);
+  assert.equal(Object.hasOwn(output, "ownerAssets"), false);
+  assert.equal(Object.hasOwn(output, "payload"), false);
+  assert.equal(output.id, created.shots[0].id);
+});
+
+test("shot-version DTO projection recursively drops legacy sensitive and binary pollution", () => {
+  const db = database();
+  const created = createStoryboard(db, context(), { shots: [shot("Safe dynamic text")] }, actor);
+  Object.assign(db.shotVersions[0], {
+    projectAssetId: "consumer-project-asset",
+    credentials: { token: "version-token" },
+    ownerProjectKnowledge: [{ id: "owner-knowledge" }],
+    localPath: "C:/owner/source.mov",
+    payload: Buffer.from([222, 173]),
+    waveform: new Uint16Array([4096, 8192]),
+    unknownLegacyField: "must-not-cross",
+    composition: {
+      subject: "Safe nested subject",
+      safeId: "consumer-safe-id",
+      credentials: { apiKey: "nested-key" },
+      sourcePath: "C:/owner/nested.mov",
+      ownerAssets: [{ id: "nested-owner-asset" }],
+      pixels: new Uint8Array([1, 2, 3])
+    }
+  });
+
+  const output = reorderShots(db, context(), [created.shots[0].id], 1, actor)
+    .shots[0].currentVersion;
+
+  assert.equal(output.description, "Safe dynamic text: glaze moving across ceramic");
+  assert.equal(output.projectAssetId, "consumer-project-asset");
+  assert.equal(output.composition.subject, "Safe nested subject");
+  assert.equal(output.composition.safeId, "consumer-safe-id");
+  for (const field of [
+    "credentials", "ownerProjectKnowledge", "localPath", "payload", "waveform", "unknownLegacyField"
+  ]) assert.equal(Object.hasOwn(output, field), false, field);
+  for (const field of ["credentials", "sourcePath", "ownerAssets", "pixels"]) {
+    assert.equal(Object.hasOwn(output.composition, field), false, `composition.${field}`);
+  }
 });

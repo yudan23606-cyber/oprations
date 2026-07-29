@@ -62,21 +62,37 @@ function safeClone(value) {
     .map(([key, nested]) => [key, safeClone(nested)]));
 }
 
-function optionalEnum(value, values, field) {
-  if (value === undefined || value === null || value === "") return;
+function enumValue(value, values, field) {
   if (typeof value !== "string" || !values.has(value)) {
     throw invalidUse(`${field} is invalid`);
   }
+  return value;
 }
 
 function validateCamera(input) {
-  const camera = input.camera === undefined ? {} : input.camera;
+  const hasCamera = Object.hasOwn(input, "camera");
+  const topLevelFields = ["shotSize", "cameraShot", "cameraAngle", "cameraMovement"];
+  const hasTopLevelCamera = topLevelFields.some((field) => Object.hasOwn(input, field));
+  if (!hasCamera && !hasTopLevelCamera) return undefined;
+  const camera = hasCamera ? input.camera : {};
   if (!camera || typeof camera !== "object" || Array.isArray(camera)) {
     throw invalidUse("camera is invalid");
   }
-  optionalEnum(camera.shotSize ?? input.shotSize ?? input.cameraShot, SHOT_SIZES, "camera shot size");
-  optionalEnum(camera.angle ?? input.cameraAngle, CAMERA_ANGLES, "camera angle");
-  optionalEnum(camera.movement ?? input.cameraMovement, CAMERA_MOVEMENTS, "camera movement");
+  const valueFor = (nestedField, aliases, fallback, values, label) => {
+    const supplied = [];
+    if (Object.hasOwn(camera, nestedField)) supplied.push(camera[nestedField]);
+    for (const alias of aliases) {
+      if (Object.hasOwn(input, alias)) supplied.push(input[alias]);
+    }
+    for (const value of supplied) enumValue(value, values, label);
+    if (new Set(supplied).size > 1) throw invalidUse(`${label} is contradictory`);
+    return supplied.length ? supplied[0] : fallback;
+  };
+  return {
+    shotSize: valueFor("shotSize", ["shotSize", "cameraShot"], "medium", SHOT_SIZES, "camera shot size"),
+    angle: valueFor("angle", ["cameraAngle"], "eye_level", CAMERA_ANGLES, "camera angle"),
+    movement: valueFor("movement", ["cameraMovement"], "static", CAMERA_MOVEMENTS, "camera movement")
+  };
 }
 
 function factSourceIds(context) {
@@ -97,8 +113,10 @@ function validateShotRoute(input = {}, context = {}) {
     || input.durationSeconds <= 0) {
     throw invalidUse("durationSeconds must be positive");
   }
-  optionalEnum(input.transition ?? "cut", TRANSITIONS, "transition");
-  validateCamera(input);
+  const transition = Object.hasOwn(input, "transition")
+    ? enumValue(input.transition, TRANSITIONS, "transition")
+    : "cut";
+  const camera = validateCamera(input);
 
   const productUi = input.contentKind === "product_ui"
     || input.requiresProductUi === true
@@ -118,7 +136,11 @@ function validateShotRoute(input = {}, context = {}) {
       throw invalidUse("Chart requires a live consumer fact source");
     }
   }
-  return safeClone({ ...input, transition: input.transition ?? "cut" });
+  const routed = safeClone({ ...input, transition });
+  for (const field of ["shotSize", "cameraShot", "cameraAngle", "cameraMovement"]) delete routed[field];
+  if (camera) routed.camera = camera;
+  else delete routed.camera;
+  return routed;
 }
 
 module.exports = {

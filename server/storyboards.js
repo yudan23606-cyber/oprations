@@ -4,6 +4,7 @@ const { resolveCharacterAccess } = require("./characterAccess");
 const { getVideoProject } = require("./videoProjects");
 const { validateShotRoute } = require("./shotRouter");
 const { isEnabledStatus } = require("./lifecycle");
+const { isSensitiveKey } = require("./sanitize");
 
 const SHOT_STATUSES = Object.freeze({
   ACTIVE: "ACTIVE",
@@ -15,6 +16,28 @@ const VERSION_IDENTITY_FIELDS = new Set([
   "id", "shotId", "storyboardId", "videoProjectId", "version", "sourceVersionId",
   "currentVersionId", "expectedCurrentVersionId", "expectedRevision", "sequence", "status",
   "origin", "createdAt", "createdBy", "updatedAt", "updatedBy"
+]);
+const STORYBOARD_DTO_FIELDS = new Set([
+  "id", "videoProjectId", "scriptVersionId", "revision",
+  "createdBy", "createdAt", "updatedBy", "updatedAt"
+]);
+const SHOT_DTO_FIELDS = new Set([
+  "id", "storyboardId", "videoProjectId", "sequence", "status", "origin",
+  "currentVersionId", "createdBy", "createdAt", "updatedBy", "updatedAt"
+]);
+const SHOT_VERSION_DTO_FIELDS = new Set([
+  "id", "shotId", "version", "sourceVersionId", "createdBy", "createdAt",
+  "visualType", "durationSeconds", "transition", "camera", "description",
+  "characterBindings", "contentKind", "requiresProductUi", "productUi", "exactText",
+  "consumerFactSourceId", "factSourceId", "projectAssetId", "sourceAssetId", "assetId",
+  "composition", "title", "narration", "dialogue", "voiceover", "onScreenText", "text",
+  "prompt", "negativePrompt", "action", "setting", "subject", "notes", "caption",
+  "overlay", "audio", "sound", "music", "style", "lighting", "chartSpec",
+  "screenRecording", "uiDemo", "metadata", "referenceIds"
+]);
+const CAMERA_DTO_FIELDS = new Set(["shotSize", "angle", "movement"]);
+const BINDING_DTO_FIELDS = new Set([
+  "role", "characterId", "promptVersionId", "accessSource", "grantId"
 ]);
 
 function invalidUse(message) {
@@ -54,8 +77,67 @@ function ensureCollection(db, name) {
   return db[name];
 }
 
-function dto(value) {
-  return structuredClone(value);
+function isBinary(value) {
+  return Buffer.isBuffer(value)
+    || value instanceof ArrayBuffer
+    || ArrayBuffer.isView(value);
+}
+
+function forbiddenDtoKey(key) {
+  const normalized = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return isSensitiveKey(key)
+    || normalized.includes("path")
+    || normalized.includes("bytes")
+    || normalized.includes("buffer")
+    || normalized.includes("credential")
+    || normalized.startsWith("owner")
+    || normalized === "knowledgerules"
+    || normalized === "error"
+    || normalized === "errors"
+    || normalized === "rawerror"
+    || normalized === "errordetails"
+    || normalized === "stack";
+}
+
+function safeDtoValue(value) {
+  if (isBinary(value) || value instanceof Error) return undefined;
+  if (Array.isArray(value)) {
+    return value.map(safeDtoValue).filter((item) => item !== undefined);
+  }
+  if (value instanceof Date) return value.toISOString();
+  if (!value || typeof value !== "object") return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const safe = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (forbiddenDtoKey(key)) continue;
+    const projected = safeDtoValue(nested);
+    if (projected !== undefined) safe[key] = projected;
+  }
+  return safe;
+}
+
+function projectFields(value, allowedFields) {
+  const projected = {};
+  for (const field of allowedFields) {
+    if (!Object.hasOwn(value, field)) continue;
+    const safe = safeDtoValue(value[field]);
+    if (safe !== undefined) projected[field] = safe;
+  }
+  return projected;
+}
+
+function shotVersionDto(version) {
+  const projected = projectFields(version, SHOT_VERSION_DTO_FIELDS);
+  if (projected.camera && typeof projected.camera === "object") {
+    projected.camera = projectFields(projected.camera, CAMERA_DTO_FIELDS);
+  }
+  if (Array.isArray(projected.characterBindings)) {
+    projected.characterBindings = projected.characterBindings
+      .filter((binding) => binding && typeof binding === "object" && !Array.isArray(binding))
+      .map((binding) => projectFields(binding, BINDING_DTO_FIELDS));
+  }
+  return structuredClone(projected);
 }
 
 function nextTimestamp(previous) {
@@ -76,11 +158,37 @@ function liveProject(db, context, actor) {
   if (!canAccessProject(actor, ids.projectId, db)) {
     throw forbidden("Actor project authority is required");
   }
+  const storedProject = ensureCollection(db, "videoProjects")
+    .find((item) => item.id === ids.videoProjectId && item.projectId === ids.projectId);
+  if (storedProject) {
+    try {
+      resolveCharacterAccess(db, {
+        consumerProjectId: storedProject.projectId,
+        consumerAccountId: storedProject.platformAccountId,
+        characterId: storedProject.primaryCharacterId
+      });
+    } catch {
+      markPrimaryAuthorizationRequired(db, storedProject, actor);
+      throw invalidUse("Video project primary character authorization is required");
+    }
+  }
   const project = getVideoProject(db, ids.projectId, ids.videoProjectId);
   const script = ensureCollection(db, "scriptVersions")
     .find((item) => item.id === project.currentScriptVersionId && item.videoProjectId === project.id);
   if (!script) throw invalidUse("Current script version is not available");
   return { project, script };
+}
+
+function markPrimaryAuthorizationRequired(db, project, actor) {
+  project.status = "AUTHORIZATION_REQUIRED";
+  project.updatedBy = actor.id;
+  project.updatedAt = nextTimestamp(project.updatedAt);
+  if (!project.storyboardId) return;
+  for (const shot of ensureCollection(db, "shots")) {
+    if (shot.storyboardId === project.storyboardId && shot.status !== SHOT_STATUSES.INACTIVE) {
+      shot.status = SHOT_STATUSES.AUTHORIZATION_REQUIRED;
+    }
+  }
 }
 
 function storyboardForProject(db, project) {
@@ -227,31 +335,37 @@ function boardShots(db, board) {
 }
 
 function shotDto(db, shot) {
-  return dto({ ...shot, currentVersion: currentVersion(db, shot) });
+  return structuredClone({
+    ...projectFields(shot, SHOT_DTO_FIELDS),
+    currentVersion: shotVersionDto(currentVersion(db, shot))
+  });
 }
 
 function boardDto(db, board) {
-  return dto({ ...board, shots: boardShots(db, board).map((shot) => shotDto(db, shot)) });
+  return structuredClone({
+    ...projectFields(board, STORYBOARD_DTO_FIELDS),
+    shots: boardShots(db, board).map((shot) => shotDto(db, shot))
+  });
 }
 
 function syncShotAuthorization(db, board, project) {
+  let authorizationRequired = false;
   for (const shot of ensureCollection(db, "shots")) {
     if (shot.storyboardId !== board.id || shot.status === SHOT_STATUSES.INACTIVE) continue;
     const version = currentVersion(db, shot);
-    let authorized = true;
-    for (const binding of version.characterBindings || []) {
-      try {
-        resolveCharacterAccess(db, {
-          consumerProjectId: project.projectId,
-          consumerAccountId: project.platformAccountId,
-          characterId: binding.characterId
-        });
-      } catch {
-        authorized = false;
-        break;
-      }
+    let authorized;
+    try {
+      validateBindings(db, project, version);
+      authorized = true;
+    } catch {
+      authorized = false;
+      authorizationRequired = true;
     }
     shot.status = authorized ? SHOT_STATUSES.ACTIVE : SHOT_STATUSES.AUTHORIZATION_REQUIRED;
+  }
+  const storedProject = ensureCollection(db, "videoProjects").find((item) => item.id === project.id);
+  if (!authorizationRequired && storedProject && storedProject.status === "AUTHORIZATION_REQUIRED") {
+    storedProject.status = "STORYBOARD_REVIEW";
   }
 }
 
@@ -375,9 +489,6 @@ function findShot(db, board, shotId) {
 
 function assertMutableShot(shot) {
   if (shot.status === SHOT_STATUSES.INACTIVE) throw invalidUse("Shot is inactive");
-  if (shot.status === SHOT_STATUSES.AUTHORIZATION_REQUIRED) {
-    throw invalidUse("Shot character authorization is required");
-  }
 }
 
 function invalidateAssetConfirmations(db, shotId, previousVersionId) {
@@ -396,11 +507,12 @@ function installShotVersion(db, board, shot, details, sourceVersionId, actor) {
   const version = createVersionRecord(db, shot.id, details, sourceVersionId, actor);
   ensureCollection(db, "shotVersions").push(version);
   shot.currentVersionId = version.id;
+  shot.status = SHOT_STATUSES.ACTIVE;
   shot.updatedBy = actor.id;
   shot.updatedAt = nextTimestamp(shot.updatedAt);
   invalidateAssetConfirmations(db, shot.id, previousVersionId);
   bumpRevision(board, actor);
-  return dto(version);
+  return shotVersionDto(version);
 }
 
 function createShotVersion(db, context = {}, shotId, input = {}, expectedCurrentVersionId, actor = {}) {
