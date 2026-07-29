@@ -1,0 +1,584 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  STORYBOARD_JOB_TYPES,
+  ALLOWED_STATUS_TRANSITIONS,
+  transitionVideoProjectStatus,
+  queueStoryboardJob,
+  processStoryboardJob,
+  registerStoryboardJobHandlers,
+  storyboardJobDto
+} = require("../server/storyboardJobs");
+const { checkSchedules, checkStoryboardJobs } = require("../server/scheduler");
+
+const actor = { id: "operator-a" };
+
+function database(patch = {}) {
+  return {
+    projects: [{ id: "project-a", ownerId: actor.id, status: "active" }],
+    projectMembers: [{ projectId: "project-a", userId: actor.id, role: "operator", permissions: [] }],
+    platformAccounts: [{
+      id: "account-a", projectId: "project-a", platform: "douyin", status: "active", accountName: "A"
+    }],
+    workflows: [{
+      id: "workflow-a", projectId: "project-a", status: "active",
+      platformAccountIds: ["account-a"], targetPlatforms: ["douyin"]
+    }],
+    characters: [{
+      id: "character-primary", projectId: "project-a", ownerAccountId: "account-a",
+      status: "active", name: "Primary", type: "creator", currentPromptVersionId: "prompt-primary-v1"
+    }, {
+      id: "character-supporting", projectId: "project-a", ownerAccountId: "account-a",
+      status: "active", name: "Supporting", type: "creator", currentPromptVersionId: "prompt-supporting-v1"
+    }],
+    characterPromptVersions: [{
+      id: "prompt-primary-v1", characterId: "character-primary", version: 1, prompt: "primary"
+    }, {
+      id: "prompt-supporting-v1", characterId: "character-supporting", version: 1, prompt: "supporting"
+    }],
+    characterGrants: [],
+    videoProjects: [{
+      id: "video-a", projectId: "project-a", platformAccountId: "account-a", platform: "douyin",
+      workflowId: "workflow-a", title: "Launch", topic: "A safe launch", aspectRatio: "9:16",
+      targetDurationSeconds: 30, primaryCharacterId: "character-primary", status: "DRAFT",
+      currentScriptVersionId: null, storyboardId: null, reviewPolicySnapshot: "manual",
+      createdBy: actor.id, createdAt: "2026-07-29T00:00:00.000Z", updatedAt: "2026-07-29T00:00:00.000Z"
+    }],
+    scriptVersions: [],
+    storyboards: [],
+    shots: [],
+    shotVersions: [],
+    assetCandidates: [],
+    assetConfirmations: [],
+    storyboardReviews: [],
+    storyboardReviewPolicies: [],
+    aiExecutionLogs: [],
+    aiCostLogs: [],
+    characterUsageLogs: [],
+    jobs: [],
+    ...patch
+  };
+}
+
+function context(patch = {}) {
+  return { projectId: "project-a", videoProjectId: "video-a", ...patch };
+}
+
+function storyboardDatabase({ policy = "manual", status = "STORYBOARD_REVIEW" } = {}) {
+  const db = database();
+  Object.assign(db.videoProjects[0], {
+    status,
+    currentScriptVersionId: "script-v1",
+    storyboardId: "storyboard-a",
+    reviewPolicySnapshot: policy
+  });
+  db.scriptVersions.push({
+    id: "script-v1", videoProjectId: "video-a", version: 1,
+    title: "Launch", totalDurationSeconds: 30, narration: "Launch safely"
+  });
+  db.storyboards.push({
+    id: "storyboard-a", videoProjectId: "video-a", scriptVersionId: "script-v1", revision: 1,
+    createdBy: actor.id, createdAt: "2026-07-29T00:00:00.000Z", updatedAt: "2026-07-29T00:00:00.000Z"
+  });
+  db.shots.push({
+    id: "shot-a", storyboardId: "storyboard-a", videoProjectId: "video-a", sequence: 1,
+    status: "ACTIVE", origin: "GENERATED", currentVersionId: "shot-a-v1"
+  }, {
+    id: "shot-b", storyboardId: "storyboard-a", videoProjectId: "video-a", sequence: 2,
+    status: "ACTIVE", origin: "GENERATED", currentVersionId: "shot-b-v1"
+  });
+  db.shotVersions.push({
+    id: "shot-a-v1", shotId: "shot-a", version: 1, visualType: "ai_video", durationSeconds: 15,
+    transition: "cut", description: "Opening", characterBindings: [{ role: "primary", characterId: "character-primary" }]
+  }, {
+    id: "shot-b-v1", shotId: "shot-b", version: 1, visualType: "ai_video", durationSeconds: 15,
+    transition: "cut", description: "Closing", characterBindings: [{ role: "primary", characterId: "character-primary" }]
+  });
+  if (policy !== "manual") db.storyboardReviewPolicies.push({
+    id: "review-policy-a", projectId: "project-a", platformAccountId: "account-a", policy
+  });
+  return db;
+}
+
+function dependenciesFor(db, executeStoryboardNode) {
+  return {
+    readDatabase: () => db,
+    writeDatabase: async () => {},
+    transaction: (mutator) => mutator(db),
+    executeStoryboardNode
+  };
+}
+
+test("exports exactly the five M3 storyboard job types", () => {
+  assert.deepEqual(STORYBOARD_JOB_TYPES, [
+    "video.script.generate",
+    "video.storyboard.generate",
+    "video.storyboard.review",
+    "video.assets.plan",
+    "video.shot.regenerate"
+  ]);
+});
+
+test("uses an explicit transition matrix and rejects unknown or illegal transitions without mutation", () => {
+  const expectedStates = [
+    "DRAFT", "SCRIPT_GENERATING", "SCRIPT_READY", "STORYBOARD_GENERATING",
+    "STORYBOARD_REVIEW", "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW",
+    "READY_FOR_VIDEO", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ];
+  assert.deepEqual(Object.keys(ALLOWED_STATUS_TRANSITIONS).sort(), expectedStates.sort());
+  for (const exits of Object.values(ALLOWED_STATUS_TRANSITIONS)) {
+    assert.equal(exits instanceof Set, true);
+  }
+
+  const project = { status: "DRAFT", updatedAt: "2026-07-29T00:00:00.000Z" };
+  assert.throws(
+    () => transitionVideoProjectStatus(project, "READY_FOR_VIDEO", actor),
+    (error) => error.statusCode === 409
+  );
+  assert.deepEqual(project, { status: "DRAFT", updatedAt: "2026-07-29T00:00:00.000Z" });
+  assert.throws(
+    () => transitionVideoProjectStatus(project, "invented", actor),
+    (error) => error.statusCode === 409
+  );
+  assert.equal(project.status, "DRAFT");
+
+  transitionVideoProjectStatus(project, "SCRIPT_GENERATING", actor);
+  assert.equal(project.status, "SCRIPT_GENERATING");
+  assert.equal(project.updatedBy, actor.id);
+});
+
+test("queues one sanitized job per stable node/version idempotency key", () => {
+  const db = database();
+  const first = queueStoryboardJob(db, context(), "video.script.generate", {
+    instructions: { tone: "warm" },
+    prompt: "must never be exposed",
+    credentials: { token: "secret" },
+    localPath: "C:/private/source.mov",
+    bytes: Buffer.from([1, 2, 3])
+  }, actor);
+  const repeated = queueStoryboardJob(db, context(), "video.script.generate", {
+    instructions: { tone: "warm" }
+  }, actor);
+
+  assert.equal(first.id, repeated.id);
+  assert.equal(db.jobs.length, 1);
+  assert.match(first.idempotencyKey, /^[a-f0-9]{64}$/);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_GENERATING");
+  const serialized = JSON.stringify(first);
+  for (const secret of ["must never be exposed", "secret", "C:/private", "AQID"]) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+  assert.equal(Object.hasOwn(first, "payload"), false);
+});
+
+test("rejects unsupported queue types and invalid starting status atomically", () => {
+  const db = database();
+  const before = structuredClone(db);
+  assert.throws(
+    () => queueStoryboardJob(db, context(), "video.publish", {}, actor),
+    (error) => error.statusCode === 400
+  );
+  assert.deepEqual(db, before);
+
+  db.videoProjects[0].status = "READY_FOR_VIDEO";
+  const invalidBefore = structuredClone(db);
+  assert.throws(
+    () => queueStoryboardJob(db, context(), "video.script.generate", {}, actor),
+    (error) => error.statusCode === 409
+  );
+  assert.deepEqual(db, invalidBefore);
+
+  const sparse = database();
+  sparse.videoProjects[0].status = "READY_FOR_VIDEO";
+  for (const key of ["jobs", "storyboards", "shots", "shotVersions", "assetCandidates"]) delete sparse[key];
+  const sparseBefore = structuredClone(sparse);
+  assert.throws(
+    () => queueStoryboardJob(sparse, context(), "video.script.generate", {}, actor),
+    (error) => error.statusCode === 409
+  );
+  assert.deepEqual(sparse, sparseBefore);
+});
+
+test("processes a script job once and redelivery cannot duplicate versions or logs", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  let invocations = 0;
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    invocations += 1;
+    assert.equal(nodeType, "video_script");
+    assert.equal(typeof executionContext.loadDatabase, "function");
+    executionDb.aiExecutionLogs.push({ id: "execution-once", invocationId: "invocation-once" });
+    executionDb.aiCostLogs.push({ id: "cost-once", invocationId: "invocation-once", cost: 0.02 });
+    executionDb.characterUsageLogs.push({ id: "usage-once", invocationId: "invocation-once" });
+    return {
+      invocationId: "invocation-once",
+      output: {
+        title: "Launch", totalDurationSeconds: 30, referenceIds: ["video-a"],
+        scenes: [{ sequence: 1, narration: "Launch safely", durationSeconds: 30, characterIds: ["character-primary"] }]
+      }
+    };
+  });
+
+  const first = await processStoryboardJob(db.jobs[0], dependencies);
+  const repeated = await processStoryboardJob(structuredClone(db.jobs[0]), dependencies);
+
+  assert.equal(first.status, "SUCCEEDED");
+  assert.deepEqual(repeated, first);
+  assert.equal(invocations, 1);
+  assert.equal(db.scriptVersions.length, 1);
+  assert.equal(db.videoProjects[0].currentScriptVersionId, db.scriptVersions[0].id);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.equal(db.characterUsageLogs.length, 1);
+});
+
+test("manual storyboard generation stops in review while ai_auto queues the validated review node", async () => {
+  for (const policy of ["manual", "ai_auto"]) {
+    const db = database();
+    Object.assign(db.videoProjects[0], {
+      status: "SCRIPT_READY", currentScriptVersionId: "script-v1", reviewPolicySnapshot: policy
+    });
+    db.scriptVersions.push({
+      id: "script-v1", videoProjectId: "video-a", version: 1,
+      title: "Launch", totalDurationSeconds: 30, narration: "Launch safely"
+    });
+    if (policy === "ai_auto") db.storyboardReviewPolicies.push({
+      id: "policy-a", projectId: "project-a", platformAccountId: "account-a", policy: "ai_auto"
+    });
+    queueStoryboardJob(db, context(), "video.storyboard.generate", {}, actor);
+    const dependencies = dependenciesFor(db, async (_executionDb, _executionContext, nodeType) => {
+      assert.equal(nodeType, "storyboard_generate");
+      return {
+        invocationId: `invocation-${policy}`,
+        output: {
+          totalDurationSeconds: 30,
+          referenceIds: ["script-v1"],
+          shots: [{
+            visualType: "ai_video", durationSeconds: 30, transition: "cut", description: "Launch",
+            characterBindings: [{ role: "primary", characterId: "character-primary" }]
+          }]
+        }
+      };
+    });
+
+    await processStoryboardJob(db.jobs[0], dependencies);
+
+    assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+    const reviewJobs = db.jobs.filter((job) => job.type === "video.storyboard.review");
+    assert.equal(reviewJobs.length, policy === "ai_auto" ? 1 : 0);
+  }
+});
+
+test("ai_auto advances only a validated pass and holds reject or uncertain output in visible review", async () => {
+  for (const [decision, expectedStatus, reason] of [
+    ["pass", "ASSET_PLANNING", "passed"],
+    ["reject", "STORYBOARD_REVIEW", "rejected"],
+    ["uncertain", "STORYBOARD_REVIEW", "uncertain"]
+  ]) {
+    const db = storyboardDatabase({ policy: "ai_auto" });
+    queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+    const dependencies = dependenciesFor(db, async () => ({
+      invocationId: `review-${decision}`,
+      output: { decision, summary: `review ${decision}`, referenceIds: ["script-v1"], issues: [] }
+    }));
+
+    await processStoryboardJob(db.jobs[0], dependencies);
+
+    assert.equal(db.videoProjects[0].status, expectedStatus, decision);
+    assert.match(db.videoProjects[0].storyboardReviewReason, new RegExp(reason, "i"), decision);
+    assert.equal(db.storyboardReviews.length, 1, decision);
+    assert.equal(
+      db.jobs.filter((job) => job.type === "video.assets.plan").length,
+      decision === "pass" ? 1 : 0,
+      decision
+    );
+  }
+
+  const malformed = storyboardDatabase({ policy: "ai_auto" });
+  queueStoryboardJob(malformed, context(), "video.storyboard.review", {}, actor);
+  await processStoryboardJob(malformed.jobs[0], dependenciesFor(malformed, async () => ({
+    invocationId: "malformed-pass",
+    output: { decision: "pass" }
+  })));
+  assert.equal(malformed.videoProjects[0].status, "STORYBOARD_REVIEW");
+  assert.match(malformed.videoProjects[0].storyboardReviewReason, /uncertain|manual/i);
+});
+
+test("manual or newly stricter current policy blocks AI review without silently weakening the saved snapshot", async () => {
+  for (const setup of [
+    { snapshot: "manual", current: "manual" },
+    { snapshot: "ai_auto", current: "manual" },
+    { snapshot: "manual", current: "ai_auto" }
+  ]) {
+    const db = storyboardDatabase({ policy: setup.snapshot });
+    db.storyboardReviewPolicies = [{
+      id: "policy-a", projectId: "project-a", platformAccountId: "account-a", policy: setup.current
+    }];
+    queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+    let invoked = false;
+
+    await processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+      invoked = true;
+      return { output: { decision: "approve", summary: "pass", referenceIds: [], issues: [] } };
+    }));
+
+    assert.equal(invoked, false);
+    assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+    assert.match(db.videoProjects[0].storyboardReviewReason, /manual/i);
+  }
+});
+
+test("review timeout, fallback exhaustion, or malformed output fails closed with a sanitized visible reason", async () => {
+  for (const rawMessage of [
+    "timeout at C:/private/model.json token=secret",
+    "All model attempts failed: bearer abc123",
+    "malformed provider output contained private prompt"
+  ]) {
+    const db = storyboardDatabase({ policy: "ai_auto" });
+    queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+    let invocations = 0;
+
+    await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+      invocations += 1;
+      throw new Error(rawMessage);
+    })));
+
+    assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+    assert.equal(db.videoProjects[0].storyboardReviewReason, "AI review could not be completed safely.");
+    assert.equal(db.jobs[0].status, "FAILED");
+    assert.equal(db.jobs[0].error, "Storyboard job failed safely.");
+    assert.equal(JSON.stringify(db.jobs[0]).includes(rawMessage), false);
+    const redelivered = await processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+      invocations += 1;
+      throw new Error("must not run");
+    }));
+    assert.equal(redelivered.status, "FAILED");
+    assert.equal(invocations, 1);
+  }
+});
+
+test("handler-time account revocation and retry-time revalidation block provider work and domain writes", async () => {
+  const revoked = database();
+  queueStoryboardJob(revoked, context(), "video.script.generate", {}, actor);
+  revoked.platformAccounts[0].status = "inactive";
+  let revokedCalls = 0;
+  await assert.rejects(processStoryboardJob(revoked.jobs[0], dependenciesFor(revoked, async () => {
+    revokedCalls += 1;
+  })));
+  assert.equal(revokedCalls, 0);
+  assert.equal(revoked.scriptVersions.length, 0);
+  assert.equal(revoked.videoProjects[0].status, "AUTHORIZATION_REQUIRED");
+
+  const retry = database();
+  queueStoryboardJob(retry, context(), "video.script.generate", {}, actor);
+  let attempts = 0;
+  await assert.rejects(processStoryboardJob(retry.jobs[0], dependenciesFor(retry,
+    async (_db, executionContext) => {
+      attempts += 1;
+      executionContext.loadDatabase();
+      retry.characterPromptVersions.length = 0;
+      executionContext.loadDatabase();
+      const error = new Error("Current prompt version is not available");
+      error.statusCode = 400;
+      throw error;
+    })));
+  assert.equal(attempts, 1);
+  assert.equal(retry.scriptVersions.length, 0);
+});
+
+test("failed shot regeneration mutates neither the target nor successful sibling shots", async () => {
+  const db = storyboardDatabase();
+  queueStoryboardJob(db, context(), "video.shot.regenerate", { shotId: "shot-b" }, actor);
+  const before = structuredClone({ shots: db.shots, shotVersions: db.shotVersions, board: db.storyboards[0] });
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+    throw new Error("provider returned corrupt bytes from C:/private/shot-b.mov");
+  })));
+
+  assert.deepEqual(db.shots, before.shots);
+  assert.deepEqual(db.shotVersions, before.shotVersions);
+  assert.deepEqual(db.storyboards[0], before.board);
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+});
+
+test("asset planning revalidates queued shot versions, routes and ranks without duplicate versions or candidates", async () => {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  db.assetCandidates.push({
+    id: "candidate-a", projectId: "project-a", videoProjectId: "video-a",
+    storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening asset"
+  }, {
+    id: "candidate-b", projectId: "project-a", videoProjectId: "video-a",
+    storyboardId: "storyboard-a", shotId: "shot-b", status: "active", title: "Closing asset"
+  });
+  queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  let invocations = 0;
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    invocations += 1;
+    const shotId = executionContext.currentShotId;
+    executionDb.aiExecutionLogs.push({ id: `execution-${invocations}`, nodeKey: nodeType });
+    if (nodeType === "shot_route") return {
+      invocationId: `route-${shotId}`,
+      output: { shotId, visualType: "ai_video", durationSeconds: 15, transition: "cut" }
+    };
+    assert.equal(nodeType, "asset_rank");
+    return {
+      invocationId: `rank-${shotId}`,
+      output: {
+        shotId,
+        rankings: [{
+          candidateId: shotId === "shot-a" ? "candidate-a" : "candidate-b",
+          rank: 1,
+          score: 0.9,
+          reason: "Matches the shot"
+        }]
+      }
+    };
+  });
+
+  const first = await processStoryboardJob(db.jobs[0], dependencies);
+  const repeated = await processStoryboardJob(structuredClone(db.jobs[0]), dependencies);
+
+  assert.deepEqual(repeated, first);
+  assert.equal(invocations, 4);
+  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.assetCandidates.length, 2);
+  assert.equal(db.assetCandidates.every((candidate) => candidate.rank === 1), true);
+  assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
+  assert.equal(db.aiExecutionLogs.length, 4);
+});
+
+test("asset planning blocks every provider before partial writes when any queued shot version drifted", async () => {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  db.shotVersions.push({
+    ...structuredClone(db.shotVersions[1]), id: "shot-b-external-v2", version: 2
+  });
+  db.shots[1].currentVersionId = "shot-b-external-v2";
+  const before = structuredClone({ shots: db.shots, shotVersions: db.shotVersions, board: db.storyboards[0] });
+  let invocations = 0;
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+    invocations += 1;
+  })));
+
+  assert.equal(invocations, 0);
+  assert.deepEqual(db.shots, before.shots);
+  assert.deepEqual(db.shotVersions, before.shotVersions);
+  assert.deepEqual(db.storyboards[0], before.board);
+});
+
+test("job DTO projection drops prompts, unrestricted knowledge, credentials, paths, bytes, and raw errors", () => {
+  const dto = storyboardJobDto({
+    id: "job-a",
+    type: "video.script.generate",
+    projectId: "project-a",
+    videoProjectId: "video-a",
+    idempotencyKey: "a".repeat(64),
+    status: "FAILED",
+    result: {
+      scriptVersionId: "script-v1",
+      prompt: "private prompt",
+      knowledge: [{ content: "owner-only" }],
+      credentials: { token: "secret" },
+      localPath: "C:/private/source.mov",
+      bytes: Buffer.from([1, 2, 3]),
+      rawError: "provider stack",
+      reason: "C:/private/provider stack token=secret"
+    },
+    error: "provider stack C:/private/source.mov",
+    createdAt: "2026-07-29T00:00:00.000Z",
+    updatedAt: "2026-07-29T00:00:00.000Z"
+  });
+
+  assert.deepEqual(dto.result, { scriptVersionId: "script-v1" });
+  assert.equal(dto.error, "Storyboard job failed safely.");
+  const serialized = JSON.stringify(dto);
+  for (const secret of ["private prompt", "owner-only", "secret", "C:/private", "provider stack", "AQID"]) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+});
+
+test("registers one isolated handler for every and only supported storyboard job type", async () => {
+  const registrations = new Map();
+  const processed = [];
+  registerStoryboardJobHandlers({
+    registerHandler(type, handler) {
+      registrations.set(type, handler);
+    }
+  }, {
+    processStoryboardJob: async (job) => processed.push(job.id)
+  });
+
+  assert.deepEqual([...registrations.keys()], STORYBOARD_JOB_TYPES);
+  await registrations.get("video.storyboard.review")({ id: "review-job" });
+  assert.deepEqual(processed, ["review-job"]);
+});
+
+test("scheduler isolates malformed M3 schedules and still queues every later due record", () => {
+  const now = new Date("2026-07-29T05:30:00.000Z");
+  const db = database({
+    storyboardSchedules: [{
+      id: "bad/schedule/private.mov",
+      type: "video.publish",
+      projectId: "project-a",
+      videoProjectId: "video-a",
+      actorId: actor.id,
+      trigger: "* * * * *"
+    }, {
+      id: "valid-storyboard-schedule",
+      type: "video.script.generate",
+      projectId: "project-a",
+      videoProjectId: "video-a",
+      actorId: actor.id,
+      trigger: "* * * * *"
+    }]
+  });
+  const failures = [];
+
+  const created = checkSchedules(now, {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    logFailure: (failure) => failures.push(failure),
+    queueStoryboardJob
+  });
+
+  assert.equal(created.length, 1);
+  assert.equal(created[0].type, "video.script.generate");
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].scheduleId, "unknown-schedule");
+  assert.equal(JSON.stringify(failures).includes("private.mov"), false);
+});
+
+test("scheduler isolates every malformed M3 job so later M1/M2/M3 work remains runnable", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  db.jobs.unshift({
+    id: "malformed-job",
+    type: "video.storyboard.generate",
+    projectId: "project-a",
+    status: "QUEUED",
+    error: "C:/private/raw-provider-error.log"
+  });
+  db.jobs.push({ id: "m1-job", type: "workflow.run", projectId: "project-a", status: "QUEUED" });
+  const processed = [];
+  const failures = [];
+
+  const results = await checkStoryboardJobs({
+    readDatabase: () => db,
+    processStoryboardJob: async (job) => {
+      if (job.id === "malformed-job") throw new Error("C:/private/raw-provider-error.log token=secret");
+      processed.push(job.id);
+      return { id: job.id, status: "SUCCEEDED" };
+    },
+    logFailure: (failure) => failures.push(failure)
+  });
+
+  assert.equal(results.length, 1);
+  assert.deepEqual(processed, [db.jobs[1].id]);
+  assert.equal(failures.length, 1);
+  assert.deepEqual(failures[0], { jobId: "malformed-job", error: "storyboard job failed" });
+  assert.equal(db.jobs.at(-1).type, "workflow.run");
+});

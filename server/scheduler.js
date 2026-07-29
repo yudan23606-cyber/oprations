@@ -2,6 +2,11 @@ const { readDatabase, transaction } = require("./db");
 const jobs = require("./jobs");
 const { validateWorkflowExecutionAccounts } = require("./workflowAi");
 const { validateWorkflowExecutionCharacter } = require("./characterPrompt");
+const {
+  STORYBOARD_JOB_TYPES,
+  processStoryboardJob,
+  queueStoryboardJob
+} = require("./storyboardJobs");
 
 const CHECK_INTERVAL_MS = 60 * 1000;
 
@@ -60,6 +65,7 @@ function checkSchedules(now = new Date(), dependencies = {}) {
   const load = dependencies.readDatabase || readDatabase;
   const transact = dependencies.transaction || transaction;
   const createJob = dependencies.createJob || jobs.createJob;
+  const queueM3Job = dependencies.queueStoryboardJob || queueStoryboardJob;
   const logFailure = dependencies.logFailure
     || ((failure) => console.error("Scheduled workflow failed", failure));
   const db = load();
@@ -89,7 +95,60 @@ function checkSchedules(now = new Date(), dependencies = {}) {
       } catch {}
     }
   }
+  for (const schedule of Array.isArray(db.storyboardSchedules) ? db.storyboardSchedules : []) {
+    try {
+      if (!shouldRunNow(schedule, now)) continue;
+      const queued = transact((nextDb) => {
+        const nextSchedule = (nextDb.storyboardSchedules || [])
+          .find((item) => item?.id === schedule.id);
+        if (!nextSchedule) throw new Error("Storyboard schedule is not available");
+        const job = queueM3Job(
+          nextDb,
+          { projectId: nextSchedule.projectId, videoProjectId: nextSchedule.videoProjectId },
+          nextSchedule.type,
+          nextSchedule.input || {},
+          { id: nextSchedule.actorId || nextSchedule.ownerId || "" }
+        );
+        nextSchedule.lastScheduledRunAt = now.toISOString();
+        return job;
+      });
+      created.push(queued);
+    } catch {
+      try {
+        logFailure({ scheduleId: safeScheduleId(schedule?.id), error: "scheduled storyboard failed" });
+      } catch {}
+    }
+  }
   return created;
+}
+
+async function checkStoryboardJobs(dependencies = {}) {
+  const load = dependencies.readDatabase || readDatabase;
+  const processor = dependencies.processStoryboardJob || processStoryboardJob;
+  const logFailure = dependencies.logFailure
+    || ((failure) => console.error("Storyboard job failed", failure));
+  const db = load();
+  const supported = new Set(STORYBOARD_JOB_TYPES);
+  const pending = (Array.isArray(db.jobs) ? db.jobs : [])
+    .filter((job) => job && supported.has(job.type) && job.status === "QUEUED")
+    .map((job) => ({
+      id: job.id,
+      type: job.type,
+      projectId: job.projectId,
+      videoProjectId: job.videoProjectId,
+      idempotencyKey: job.idempotencyKey
+    }));
+  const completed = [];
+  for (const job of pending) {
+    try {
+      completed.push(await processor(job, dependencies));
+    } catch {
+      try {
+        logFailure({ jobId: safeScheduleId(job.id), error: "storyboard job failed" });
+      } catch {}
+    }
+  }
+  return completed;
 }
 
 function validateScheduledWorkflow(db, workflow) {
@@ -99,9 +158,18 @@ function validateScheduledWorkflow(db, workflow) {
 
 let intervalHandle = null;
 
+async function runTick() {
+  try {
+    checkSchedules();
+  } catch {}
+  try {
+    await checkStoryboardJobs();
+  } catch {}
+}
+
 function start() {
   if (intervalHandle) return;
-  intervalHandle = setInterval(() => checkSchedules(), CHECK_INTERVAL_MS);
+  intervalHandle = setInterval(() => { void runTick(); }, CHECK_INTERVAL_MS);
 }
 
 function stop() {
@@ -109,4 +177,13 @@ function stop() {
   intervalHandle = null;
 }
 
-module.exports = { start, stop, checkSchedules, shouldRunNow, parseDailyTrigger, parseCronTrigger, validateScheduledWorkflow };
+module.exports = {
+  start,
+  stop,
+  checkSchedules,
+  checkStoryboardJobs,
+  shouldRunNow,
+  parseDailyTrigger,
+  parseCronTrigger,
+  validateScheduledWorkflow
+};

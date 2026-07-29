@@ -12,6 +12,11 @@ const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
 const scheduler = require("./scheduler");
+const {
+  STORYBOARD_JOB_TYPES,
+  registerStoryboardJobHandlers,
+  storyboardJobDto
+} = require("./storyboardJobs");
 const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
@@ -395,7 +400,9 @@ async function route(req, res, cors) {
       forbidden(res, cors, user, "job:view", "job", job.projectId, req.socket.remoteAddress);
       return;
     }
-    sendJson(res, 200, { job }, cors);
+    sendJson(res, 200, {
+      job: STORYBOARD_JOB_TYPES.includes(job.type) ? storyboardJobDto(job) : job
+    }, cors);
     return;
   }
 
@@ -1303,6 +1310,8 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
 
   return { generatedContentIds, failures, runId: run.id };
 });
+
+registerStoryboardJobHandlers(jobs);
 
 const REVIEW_RISK_WEIGHT = { 高风险: 0, 中风险: 1, 低风险: 2 };
 

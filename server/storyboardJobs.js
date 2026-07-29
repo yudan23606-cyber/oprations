@@ -1,0 +1,825 @@
+const crypto = require("node:crypto");
+
+const { id } = require("./id");
+const { listAvailableCharacters } = require("./characterAccess");
+const { isEnabledStatus } = require("./lifecycle");
+const { canAccessProject } = require("./permissions");
+const {
+  confirmScriptVersion,
+  createScriptVersion,
+  getVideoProject
+} = require("./videoProjects");
+const { getStoryboardReviewPolicy } = require("./storyboardPolicy");
+const { createStoryboard, createShotVersion, replaceGeneratedShots } = require("./storyboards");
+const { executeStoryboardNode: defaultExecuteStoryboardNode } = require("./storyboardAi");
+const {
+  readDatabase: defaultReadDatabase,
+  transaction: defaultTransaction,
+  writeDatabase: defaultWriteDatabase
+} = require("./db");
+
+const STORYBOARD_JOB_TYPES = Object.freeze([
+  "video.script.generate",
+  "video.storyboard.generate",
+  "video.storyboard.review",
+  "video.assets.plan",
+  "video.shot.regenerate"
+]);
+const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
+
+const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
+  DRAFT: new Set(["SCRIPT_GENERATING", "CANCELLED"]),
+  SCRIPT_GENERATING: new Set(["SCRIPT_READY", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"]),
+  SCRIPT_READY: new Set(["SCRIPT_GENERATING", "STORYBOARD_GENERATING", "CANCELLED", "AUTHORIZATION_REQUIRED"]),
+  STORYBOARD_GENERATING: new Set(["STORYBOARD_REVIEW", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"]),
+  STORYBOARD_REVIEW: new Set([
+    "STORYBOARD_GENERATING", "STORYBOARD_APPROVED", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ]),
+  STORYBOARD_APPROVED: new Set([
+    "STORYBOARD_REVIEW", "ASSET_PLANNING", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ]),
+  ASSET_PLANNING: new Set(["ASSET_REVIEW", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"]),
+  ASSET_REVIEW: new Set([
+    "STORYBOARD_REVIEW", "ASSET_PLANNING", "READY_FOR_VIDEO", "FAILED", "CANCELLED",
+    "AUTHORIZATION_REQUIRED"
+  ]),
+  READY_FOR_VIDEO: new Set([
+    "STORYBOARD_REVIEW", "ASSET_PLANNING", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ]),
+  FAILED: new Set([
+    "DRAFT", "SCRIPT_GENERATING", "SCRIPT_READY", "STORYBOARD_GENERATING", "STORYBOARD_REVIEW",
+    "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ]),
+  CANCELLED: new Set(["DRAFT", "SCRIPT_READY", "STORYBOARD_REVIEW", "STORYBOARD_APPROVED"]),
+  AUTHORIZATION_REQUIRED: new Set([
+    "DRAFT", "SCRIPT_GENERATING", "SCRIPT_READY", "STORYBOARD_GENERATING", "STORYBOARD_REVIEW",
+    "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "CANCELLED"
+  ])
+});
+
+const QUEUE_TARGET_STATUS = Object.freeze({
+  "video.script.generate": "SCRIPT_GENERATING",
+  "video.storyboard.generate": "STORYBOARD_GENERATING",
+  "video.storyboard.review": null,
+  "video.assets.plan": "ASSET_PLANNING",
+  "video.shot.regenerate": null
+});
+
+const INSTRUCTION_STRING_FIELDS = Object.freeze([
+  "note", "focus", "tone", "style", "language", "audience", "callToAction", "shotGuidance"
+]);
+const INSTRUCTION_LIST_FIELDS = Object.freeze(["constraints", "keywords"]);
+const SAFE_JOB_OUTCOMES = new Set(["pass", "reject", "uncertain", "manual"]);
+const SAFE_JOB_REASONS = new Set([
+  "Manual storyboard review is required by the effective policy.",
+  "AI storyboard review passed.",
+  "AI storyboard review rejected the storyboard.",
+  "AI storyboard review requested changes.",
+  "AI storyboard review was uncertain; manual review is required."
+]);
+
+function errorWithStatus(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function requiredText(value, field) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  if (!normalized) throw errorWithStatus(`${field} is required`, 400);
+  return normalized;
+}
+
+function transitionVideoProjectStatus(videoProject, nextStatus, actor = {}) {
+  const current = videoProject?.status;
+  const allowed = ALLOWED_STATUS_TRANSITIONS[current];
+  if (!allowed || !allowed.has(nextStatus)) {
+    throw errorWithStatus(`Illegal video project status transition: ${current || "unknown"} -> ${nextStatus}`, 409);
+  }
+  const previousUpdatedAt = new Date(videoProject.updatedAt || 0).valueOf();
+  const now = Date.now();
+  Object.assign(videoProject, {
+    status: nextStatus,
+    updatedBy: actor.id || "storyboard-job",
+    updatedAt: new Date(Number.isFinite(previousUpdatedAt) && previousUpdatedAt >= now
+      ? previousUpdatedAt + 1
+      : now).toISOString()
+  });
+  return videoProject;
+}
+
+function collection(db, name) {
+  db[name] ||= [];
+  if (!Array.isArray(db[name])) throw errorWithStatus(`${name} must be an array`, 400);
+  return db[name];
+}
+
+function safeInstructions(value) {
+  if (typeof value === "string") value = { note: value };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const safe = {};
+  for (const field of INSTRUCTION_STRING_FIELDS) {
+    if (typeof value[field] === "string") safe[field] = value[field].slice(0, 2000);
+  }
+  for (const field of INSTRUCTION_LIST_FIELDS) {
+    if (!Array.isArray(value[field])) continue;
+    safe[field] = value[field].filter((item) => typeof item === "string").slice(0, 20)
+      .map((item) => item.slice(0, 500));
+  }
+  return safe;
+}
+
+function safeJobInput(type, input = {}) {
+  const safe = {};
+  if (type === "video.shot.regenerate") safe.shotId = requiredText(input.shotId, "shotId");
+  const instructions = safeInstructions(input.instructions ?? input.note);
+  if (Object.keys(instructions).length) safe.instructions = instructions;
+  return safe;
+}
+
+function findShotSnapshot(db, videoProject, type, input) {
+  if (type !== "video.shot.regenerate") return { shotId: null, shotVersionId: null };
+  const shotId = requiredText(input.shotId, "shotId");
+  const shot = collection(db, "shots").find((item) => item.id === shotId
+    && item.videoProjectId === videoProject.id && item.status !== "INACTIVE");
+  if (!shot) throw errorWithStatus("Target shot is not available", 400);
+  const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+    && item.shotId === shot.id);
+  if (!version) throw errorWithStatus("Target shot version is not available", 400);
+  return { shotId: shot.id, shotVersionId: version.id };
+}
+
+function queueSnapshot(db, videoProject, type, input) {
+  const storyboard = videoProject.storyboardId
+    ? collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
+      && item.videoProjectId === videoProject.id)
+    : null;
+  const shot = findShotSnapshot(db, videoProject, type, input);
+  const availableCharacters = listAvailableCharacters(db, videoProject.projectId, videoProject.platformAccountId);
+  const allowedCharacterIds = availableCharacters.map((item) => item.character.id).sort();
+  if (!allowedCharacterIds.includes(videoProject.primaryCharacterId)) {
+    throw errorWithStatus("Primary character is not currently allowed", 400);
+  }
+  const shotVersionIds = collection(db, "shots")
+    .filter((item) => item.videoProjectId === videoProject.id && item.status !== "INACTIVE")
+    .sort((left, right) => Number(left.sequence) - Number(right.sequence))
+    .map((item) => ({ shotId: item.id, shotVersionId: item.currentVersionId }));
+  const allowedCandidateIds = collection(db, "assetCandidates")
+    .filter((item) => (!item.projectId || item.projectId === videoProject.projectId)
+      && (!item.videoProjectId || item.videoProjectId === videoProject.id)
+      && (!item.storyboardId || item.storyboardId === videoProject.storyboardId)
+      && item.status !== "inactive" && item.status !== "disabled")
+    .map((item) => item.id)
+    .sort();
+  return {
+    projectId: videoProject.projectId,
+    videoProjectId: videoProject.id,
+    platformAccountId: videoProject.platformAccountId,
+    platform: videoProject.platform,
+    workflowId: videoProject.workflowId || null,
+    scriptVersionId: videoProject.currentScriptVersionId || null,
+    storyboardId: videoProject.storyboardId || null,
+    storyboardRevision: storyboard?.revision ?? null,
+    shotId: shot.shotId,
+    shotVersionId: shot.shotVersionId,
+    shotVersionIds,
+    reviewPolicySnapshot: videoProject.reviewPolicySnapshot,
+    allowedCharacterIds,
+    allowedCandidateIds
+  };
+}
+
+function stableIdempotencyKey(type, snapshot) {
+  const identity = {
+    type,
+    projectId: snapshot.projectId,
+    videoProjectId: snapshot.videoProjectId,
+    scriptVersionId: snapshot.scriptVersionId,
+    storyboardId: snapshot.storyboardId,
+    storyboardRevision: snapshot.storyboardRevision,
+    shotId: snapshot.shotId,
+    shotVersionId: snapshot.shotVersionId
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+function storyboardJobDto(job) {
+  const safeResult = {};
+  const result = job.result && typeof job.result === "object" && !Array.isArray(job.result)
+    ? job.result
+    : {};
+  for (const field of ["scriptVersionId", "storyboardId", "shotId", "shotVersionId"]) {
+    if (typeof result[field] === "string" && /^[a-z0-9_-]{1,200}$/i.test(result[field])) {
+      safeResult[field] = result[field];
+    }
+  }
+  if (["manual", "ai_auto"].includes(result.reviewPolicy)) safeResult.reviewPolicy = result.reviewPolicy;
+  if (SAFE_JOB_OUTCOMES.has(result.outcome)) safeResult.outcome = result.outcome;
+  if (SAFE_JOB_REASONS.has(result.reason)) safeResult.reason = result.reason;
+  if (Array.isArray(result.shots)) {
+    safeResult.shots = result.shots.map((item) => ({
+      ...(typeof item?.shotId === "string" && /^[a-z0-9_-]{1,200}$/i.test(item.shotId)
+        ? { shotId: item.shotId }
+        : {}),
+      ...(typeof item?.shotVersionId === "string" && /^[a-z0-9_-]{1,200}$/i.test(item.shotVersionId)
+        ? { shotVersionId: item.shotVersionId }
+        : {})
+    }));
+  }
+  return structuredClone({
+    id: job.id,
+    type: job.type,
+    projectId: job.projectId,
+    videoProjectId: job.videoProjectId,
+    idempotencyKey: job.idempotencyKey,
+    status: job.status,
+    result: Object.keys(safeResult).length ? safeResult : null,
+    error: job.status === "FAILED" ? "Storyboard job failed safely." : "",
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt
+  });
+}
+
+function validateQueueContext(db, context, actor) {
+  if (!db || typeof db !== "object") throw errorWithStatus("database is required", 400);
+  const projectId = requiredText(context?.projectId, "projectId");
+  const videoProjectId = requiredText(context?.videoProjectId || context?.id, "videoProjectId");
+  if (!canAccessProject(actor, projectId, db)) {
+    throw errorWithStatus("Actor project authority is required", 403);
+  }
+  const videoProject = getVideoProject(db, projectId, videoProjectId);
+  const stored = collection(db, "videoProjects").find((item) => item.id === videoProject.id
+    && item.projectId === projectId);
+  const workflow = stored.workflowId
+    ? collection(db, "workflows").find((item) => item.id === stored.workflowId && item.projectId === projectId)
+    : null;
+  if (stored.workflowId && (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true }))) {
+    throw errorWithStatus("Video workflow is not active", 400);
+  }
+  return stored;
+}
+
+function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
+  if (!STORYBOARD_JOB_TYPE_SET.has(type)) throw errorWithStatus("Unsupported storyboard job type", 400);
+  const videoProject = validateQueueContext(db, context, actor);
+  const sanitizedInput = safeJobInput(type, input);
+  const snapshot = queueSnapshot(db, videoProject, type, sanitizedInput);
+  const idempotencyKey = stableIdempotencyKey(type, snapshot);
+  const jobs = collection(db, "jobs");
+  const duplicate = jobs.find((item) => item.type === type && item.idempotencyKey === idempotencyKey);
+  if (duplicate) return storyboardJobDto(duplicate);
+
+  const targetStatus = QUEUE_TARGET_STATUS[type];
+  if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
+  const now = new Date().toISOString();
+  const job = {
+    id: id("storyboard_job"),
+    type,
+    projectId: videoProject.projectId,
+    videoProjectId: videoProject.id,
+    idempotencyKey,
+    payload: { context: snapshot, input: sanitizedInput, actorId: actor.id || "" },
+    status: "QUEUED",
+    result: null,
+    error: "",
+    createdAt: now,
+    updatedAt: now
+  };
+  jobs.push(job);
+  return storyboardJobDto(job);
+}
+
+function queueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
+  if (!db || typeof db !== "object") throw errorWithStatus("database is required", 400);
+  const before = structuredClone(db);
+  try {
+    return enqueueStoryboardJob(db, context, type, input, actor);
+  } catch (error) {
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, before);
+    throw error;
+  }
+}
+
+function dependenciesForProcessing(dependencies = {}) {
+  return {
+    readDatabase: dependencies.readDatabase || defaultReadDatabase,
+    writeDatabase: dependencies.writeDatabase || defaultWriteDatabase,
+    transaction: dependencies.transaction || defaultTransaction,
+    executeStoryboardNode: dependencies.executeStoryboardNode || defaultExecuteStoryboardNode,
+    invoker: dependencies.invoker
+  };
+}
+
+function storedJob(db, job) {
+  const jobs = collection(db, "jobs");
+  return jobs.find((item) => item.id === job?.id)
+    || jobs.find((item) => item.type === job?.type && item.idempotencyKey === job?.idempotencyKey)
+    || null;
+}
+
+function patchStoredJob(dependencies, job, patch) {
+  return dependencies.transaction((db) => {
+    const stored = storedJob(db, job);
+    if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
+    Object.assign(stored, patch, { updatedAt: new Date().toISOString() });
+    return storyboardJobDto(stored);
+  });
+}
+
+function claimStoryboardJob(job, dependencies) {
+  return dependencies.transaction((db) => {
+    const stored = storedJob(db, job);
+    if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
+    if (!STORYBOARD_JOB_TYPE_SET.has(stored.type)) throw errorWithStatus("Unsupported storyboard job type", 400);
+    const completed = collection(db, "jobs").find((item) => item.type === stored.type
+      && item.idempotencyKey === stored.idempotencyKey && item.status === "SUCCEEDED");
+    if (completed) return { completed: storyboardJobDto(completed), job: completed };
+    if (["FAILED", "CANCELLED"].includes(stored.status)) {
+      return { completed: storyboardJobDto(stored), job: stored };
+    }
+    if (stored.status === "RUNNING") throw errorWithStatus("Storyboard job is already running", 409);
+    stored.status = "RUNNING";
+    stored.error = "";
+    stored.updatedAt = new Date().toISOString();
+    return { completed: null, job: structuredClone(stored) };
+  });
+}
+
+function validateSnapshotPointers(db, videoProject, snapshot, type) {
+  if (snapshot.projectId !== videoProject.projectId
+    || snapshot.videoProjectId !== videoProject.id
+    || snapshot.platformAccountId !== videoProject.platformAccountId
+    || snapshot.platform !== videoProject.platform
+    || (snapshot.workflowId || null) !== (videoProject.workflowId || null)) {
+    throw errorWithStatus("Queued storyboard bindings are no longer current", 409);
+  }
+  if ((snapshot.scriptVersionId || null) !== (videoProject.currentScriptVersionId || null)) {
+    throw errorWithStatus("Current script version changed after queue", 409);
+  }
+  if ((snapshot.storyboardId || null) !== (videoProject.storyboardId || null)) {
+    throw errorWithStatus("Current storyboard changed after queue", 409);
+  }
+  if (snapshot.storyboardId) {
+    const board = collection(db, "storyboards").find((item) => item.id === snapshot.storyboardId
+      && item.videoProjectId === videoProject.id);
+    if (!board) throw errorWithStatus("Current storyboard is not available", 409);
+    if (type !== "video.assets.plan" && board.revision !== snapshot.storyboardRevision) {
+      throw errorWithStatus("Storyboard revision changed after queue", 409);
+    }
+  }
+  if (type === "video.shot.regenerate") {
+    const shot = collection(db, "shots").find((item) => item.id === snapshot.shotId
+      && item.videoProjectId === videoProject.id && item.status !== "INACTIVE");
+    if (!shot || shot.currentVersionId !== snapshot.shotVersionId) {
+      throw errorWithStatus("Current shot version changed after queue", 409);
+    }
+  }
+}
+
+function liveJobState(job, dependencies) {
+  const db = dependencies.readDatabase();
+  if (!db || typeof db !== "object") throw errorWithStatus("Current database is required", 500);
+  const stored = storedJob(db, job);
+  if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
+  const snapshot = stored.payload?.context;
+  if (!snapshot || typeof snapshot !== "object") throw errorWithStatus("Storyboard job context is invalid", 400);
+  const actor = { id: stored.payload.actorId || "" };
+  if (!canAccessProject(actor, snapshot.projectId, db)) {
+    throw errorWithStatus("Actor project authority is no longer available", 403);
+  }
+  const videoProject = getVideoProject(db, snapshot.projectId, snapshot.videoProjectId);
+  const storedProject = collection(db, "videoProjects").find((item) => item.id === videoProject.id
+    && item.projectId === snapshot.projectId);
+  const workflow = storedProject.workflowId
+    ? collection(db, "workflows").find((item) => item.id === storedProject.workflowId
+      && item.projectId === storedProject.projectId)
+    : null;
+  if (storedProject.workflowId && (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true }))) {
+    throw errorWithStatus("Video workflow is not active", 400);
+  }
+  const liveCharacterIds = new Set(listAvailableCharacters(
+    db, storedProject.projectId, storedProject.platformAccountId
+  ).map((item) => item.character.id));
+  for (const characterId of snapshot.allowedCharacterIds || []) {
+    if (!liveCharacterIds.has(characterId)) {
+      throw errorWithStatus(`Character ${characterId} is no longer authorized`, 403);
+    }
+  }
+  validateSnapshotPointers(db, storedProject, snapshot, stored.type);
+  return { db, stored, snapshot, actor, videoProject: storedProject };
+}
+
+function effectiveReviewPolicy(db, videoProject, snapshot) {
+  const saved = snapshot.reviewPolicySnapshot;
+  const current = getStoryboardReviewPolicy(
+    db, videoProject.projectId, videoProject.platformAccountId
+  ).policy;
+  return saved === "ai_auto" && current === "ai_auto" ? "ai_auto" : "manual";
+}
+
+function executionContext(state, dependencies, patch = {}) {
+  return {
+    projectId: state.videoProject.projectId,
+    videoProjectId: state.videoProject.id,
+    workflowRunId: state.stored.id,
+    actor: state.actor,
+    allowedCharacterIds: structuredClone(state.snapshot.allowedCharacterIds || []),
+    allowedCandidateIds: structuredClone(state.snapshot.allowedCandidateIds || []),
+    loadDatabase: dependencies.readDatabase,
+    persistDatabase: dependencies.writeDatabase,
+    persistOutput: false,
+    ...patch
+  };
+}
+
+async function invokeStoryboardNode(job, dependencies, nodeType, input = {}, patch = {}) {
+  const state = liveJobState(job, dependencies);
+  const result = await dependencies.executeStoryboardNode(
+    state.db,
+    executionContext(state, dependencies, patch),
+    nodeType,
+    input,
+    dependencies.invoker
+  );
+  if (!result || typeof result !== "object" || !result.output || typeof result.output !== "object") {
+    throw errorWithStatus("Storyboard provider returned no validated output", 502);
+  }
+  return { state, result };
+}
+
+function withProducerMetadata(value, invocationId, inheritedMetadata) {
+  return {
+    ...structuredClone(value),
+    metadata: {
+      ...(inheritedMetadata && typeof inheritedMetadata === "object" && !Array.isArray(inheritedMetadata)
+        ? structuredClone(inheritedMetadata)
+        : {}),
+      ...(value?.metadata && typeof value.metadata === "object" && !Array.isArray(value.metadata)
+        ? structuredClone(value.metadata)
+        : {}),
+      producerInvocationId: invocationId
+    }
+  };
+}
+
+function mergedShotVersion(current, output, invocationId) {
+  const merged = {
+    ...structuredClone(current),
+    ...withProducerMetadata(output, invocationId, current.metadata)
+  };
+  for (const key of ["id", "shotId", "version", "sourceVersionId", "createdAt", "createdBy"]) {
+    delete merged[key];
+  }
+  return merged;
+}
+
+function applyScriptResult(job, dependencies, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const context = { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id };
+    const created = createScriptVersion(db, context, {
+      ...structuredClone(result.output),
+      producerInvocationId: result.invocationId,
+      expectedCurrentVersionId: state.videoProject.currentScriptVersionId
+    }, state.actor);
+    const confirmed = confirmScriptVersion(
+      db, context, created.id, state.videoProject.currentScriptVersionId, state.actor
+    );
+    return { scriptVersionId: confirmed.id };
+  });
+}
+
+function applyStoryboardResult(job, dependencies, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const context = { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id };
+    const shots = result.output.shots.map((shot) => withProducerMetadata(shot, result.invocationId));
+    let board;
+    if (state.videoProject.storyboardId) {
+      board = replaceGeneratedShots(db, context, {
+        expectedRevision: state.snapshot.storyboardRevision,
+        shots
+      }, state.actor);
+    } else {
+      board = createStoryboard(db, context, { shots }, state.actor);
+    }
+    const policy = effectiveReviewPolicy(db, state.videoProject, state.snapshot);
+    if (policy === "ai_auto") {
+      queueStoryboardJob(db, context, "video.storyboard.review", {}, state.actor);
+    } else {
+      state.videoProject.storyboardReviewReason = "Manual storyboard review is required.";
+    }
+    return { storyboardId: board.id, reviewPolicy: policy };
+  });
+}
+
+function reviewOutcome(output) {
+  const validated = output && typeof output === "object" && !Array.isArray(output)
+    && typeof output.decision === "string"
+    && typeof output.summary === "string" && Boolean(output.summary.trim())
+    && Array.isArray(output.referenceIds) && output.referenceIds.every((item) => typeof item === "string")
+    && Array.isArray(output.issues) && output.issues.every((issue) => issue
+      && typeof issue === "object" && !Array.isArray(issue)
+      && typeof issue.severity === "string" && typeof issue.message === "string");
+  if (!validated) {
+    return { outcome: "uncertain", reason: "AI storyboard review was uncertain; manual review is required." };
+  }
+  if (output?.outcome === "pass" || output?.reviewOutcome === "pass"
+    || output?.decision === "pass" || output?.decision === "approve" || output?.decision === "approved") {
+    return { outcome: "pass", reason: "AI storyboard review passed." };
+  }
+  if (output?.decision === "reject" || output?.decision === "rejected") {
+    return { outcome: "reject", reason: "AI storyboard review rejected the storyboard." };
+  }
+  if (output?.decision === "revise" || output?.decision === "changes_required") {
+    return { outcome: "reject", reason: "AI storyboard review requested changes." };
+  }
+  return { outcome: "uncertain", reason: "AI storyboard review was uncertain; manual review is required." };
+}
+
+function safeReviewRecord(output, state, invocationId) {
+  return {
+    id: id("storyboard_review"),
+    invocationId: invocationId || "",
+    projectId: state.videoProject.projectId,
+    videoProjectId: state.videoProject.id,
+    storyboardId: state.videoProject.storyboardId,
+    decision: typeof output.decision === "string" ? output.decision : "uncertain",
+    summary: typeof output.summary === "string" ? output.summary.slice(0, 2000) : "",
+    referenceIds: Array.isArray(output.referenceIds)
+      ? output.referenceIds.filter((item) => typeof item === "string").slice(0, 100)
+      : [],
+    issues: Array.isArray(output.issues) ? output.issues.slice(0, 100).map((issue) => ({
+      severity: typeof issue?.severity === "string" ? issue.severity : "info",
+      ...(typeof issue?.shotId === "string" ? { shotId: issue.shotId } : {}),
+      message: typeof issue?.message === "string" ? issue.message.slice(0, 2000) : ""
+    })) : [],
+    createdBy: state.actor.id,
+    createdAt: new Date().toISOString()
+  };
+}
+
+function holdForManualReview(job, dependencies, reason) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    state.videoProject.storyboardReviewReason = reason;
+    return { outcome: "manual", reason };
+  });
+}
+
+function applyReviewResult(job, dependencies, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const decision = reviewOutcome(result.output);
+    collection(db, "storyboardReviews").push(safeReviewRecord(
+      result.output, state, result.invocationId
+    ));
+    state.videoProject.storyboardReviewReason = decision.reason;
+    if (decision.outcome === "pass") {
+      transitionVideoProjectStatus(state.videoProject, "STORYBOARD_APPROVED", state.actor);
+      queueStoryboardJob(
+        db,
+        { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id },
+        "video.assets.plan",
+        {},
+        state.actor
+      );
+    }
+    return { outcome: decision.outcome, reason: decision.reason };
+  });
+}
+
+function applyShotResult(job, dependencies, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const shot = collection(db, "shots").find((item) => item.id === state.snapshot.shotId
+      && item.videoProjectId === state.videoProject.id);
+    const current = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+      && item.shotId === shot.id);
+    const version = createShotVersion(
+      db,
+      { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id },
+      shot.id,
+      mergedShotVersion(current, result.output, result.invocationId),
+      current.id,
+      state.actor
+    );
+    return { shotId: shot.id, shotVersionId: version.id };
+  });
+}
+
+function applyAssetRoute(job, dependencies, shotId, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const shot = collection(db, "shots").find((item) => item.id === shotId
+      && item.videoProjectId === state.videoProject.id && item.status !== "INACTIVE");
+    if (!shot) throw errorWithStatus("Planned shot is no longer available", 409);
+    const current = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+      && item.shotId === shot.id);
+    if (!current) throw errorWithStatus("Planned shot version is no longer available", 409);
+    const version = createShotVersion(
+      db,
+      { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id },
+      shot.id,
+      mergedShotVersion(current, result.output, result.invocationId),
+      current.id,
+      state.actor
+    );
+    return version.id;
+  });
+}
+
+function queuedShot(db, videoProjectId, snapshot) {
+  const shot = collection(db, "shots").find((item) => item.id === snapshot.shotId
+    && item.videoProjectId === videoProjectId && item.status !== "INACTIVE");
+  if (!shot || shot.currentVersionId !== snapshot.shotVersionId) {
+    throw errorWithStatus("A queued shot version changed before asset planning", 409);
+  }
+  return shot;
+}
+
+function assertQueuedShotVersions(state) {
+  for (const snapshot of state.snapshot.shotVersionIds || []) {
+    queuedShot(state.db, state.videoProject.id, snapshot);
+  }
+}
+
+function candidatesForShot(state, shotId) {
+  const allowed = new Set(state.snapshot.allowedCandidateIds || []);
+  return collection(state.db, "assetCandidates").filter((candidate) => allowed.has(candidate.id)
+    && (!candidate.projectId || candidate.projectId === state.videoProject.projectId)
+    && (!candidate.videoProjectId || candidate.videoProjectId === state.videoProject.id)
+    && (!candidate.storyboardId || candidate.storyboardId === state.videoProject.storyboardId)
+    && (!candidate.shotId || candidate.shotId === shotId)
+    && candidate.status !== "inactive" && candidate.status !== "disabled");
+}
+
+function applyAssetRank(job, dependencies, shotId, result) {
+  return dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    const offered = new Set(candidatesForShot(state, shotId).map((item) => item.id));
+    const rankedAt = new Date().toISOString();
+    const ranked = [];
+    for (const ranking of result.output.rankings || []) {
+      if (!offered.has(ranking.candidateId)) {
+        throw errorWithStatus("An asset candidate is no longer offered", 409);
+      }
+      const candidate = collection(db, "assetCandidates").find((item) => item.id === ranking.candidateId);
+      Object.assign(candidate, {
+        rank: ranking.rank,
+        score: ranking.score,
+        rankReason: ranking.reason,
+        rankedByInvocationId: result.invocationId || "",
+        rankedAt
+      });
+      ranked.push(candidate.id);
+    }
+    return ranked;
+  });
+}
+
+async function processAssetPlan(job, dependencies) {
+  const initial = liveJobState(job, dependencies);
+  assertQueuedShotVersions(initial);
+  const planned = [];
+  for (const item of initial.snapshot.shotVersionIds || []) {
+    const state = liveJobState(job, dependencies);
+    const liveShot = queuedShot(state.db, state.videoProject.id, item);
+    const invoked = await dependencies.executeStoryboardNode(
+      state.db,
+      executionContext(state, dependencies, { currentShotId: liveShot.id }),
+      "shot_route",
+      state.stored.payload?.input || {},
+      dependencies.invoker
+    );
+    if (!invoked?.output || typeof invoked.output !== "object") {
+      throw errorWithStatus("Storyboard provider returned no validated output", 502);
+    }
+    planned.push({ shotId: liveShot.id, shotVersionId: applyAssetRoute(
+      job, dependencies, liveShot.id, invoked
+    ) });
+    const rankState = liveJobState(job, dependencies);
+    if (candidatesForShot(rankState, liveShot.id).length) {
+      const ranked = await dependencies.executeStoryboardNode(
+        rankState.db,
+        executionContext(rankState, dependencies, { currentShotId: liveShot.id }),
+        "asset_rank",
+        rankState.stored.payload?.input || {},
+        dependencies.invoker
+      );
+      if (!ranked?.output || typeof ranked.output !== "object") {
+        throw errorWithStatus("Storyboard provider returned no validated output", 502);
+      }
+      applyAssetRank(job, dependencies, liveShot.id, ranked);
+    }
+  }
+  dependencies.transaction((db) => {
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    transitionVideoProjectStatus(state.videoProject, "ASSET_REVIEW", state.actor);
+  });
+  return { shots: planned };
+}
+
+function authorizationFailure(error) {
+  return error?.statusCode === 403 || /account|authority|authoriz|character|grant|workflow|project.*active/i
+    .test(String(error?.message || ""));
+}
+
+function recordProcessingFailure(job, dependencies, error) {
+  dependencies.transaction((db) => {
+    const stored = storedJob(db, job);
+    if (stored) {
+      stored.status = "FAILED";
+      stored.error = "Storyboard job failed safely.";
+      stored.result = null;
+      stored.updatedAt = new Date().toISOString();
+    }
+    const videoProjectId = stored?.payload?.context?.videoProjectId || job.videoProjectId;
+    const videoProject = collection(db, "videoProjects").find((item) => item.id === videoProjectId);
+    if (!videoProject || stored?.type === "video.shot.regenerate") return;
+    if (stored?.type === "video.storyboard.review") {
+      videoProject.storyboardReviewReason = "AI review could not be completed safely.";
+      if (videoProject.status !== "STORYBOARD_REVIEW"
+        && ALLOWED_STATUS_TRANSITIONS[videoProject.status]?.has("STORYBOARD_REVIEW")) {
+        transitionVideoProjectStatus(videoProject, "STORYBOARD_REVIEW", { id: "storyboard-job" });
+      }
+      return;
+    }
+    const target = authorizationFailure(error) ? "AUTHORIZATION_REQUIRED" : "FAILED";
+    if (videoProject.status !== target && ALLOWED_STATUS_TRANSITIONS[videoProject.status]?.has(target)) {
+      transitionVideoProjectStatus(videoProject, target, { id: "storyboard-job" });
+    }
+  });
+}
+
+async function processStoryboardJob(job, suppliedDependencies = {}) {
+  const dependencies = dependenciesForProcessing(suppliedDependencies);
+  const claim = claimStoryboardJob(job, dependencies);
+  if (claim.completed) return claim.completed;
+  const activeJob = claim.job;
+  let result;
+  try {
+    const initial = liveJobState(activeJob, dependencies);
+    if (activeJob.type === "video.storyboard.review"
+      && effectiveReviewPolicy(initial.db, initial.videoProject, initial.snapshot) !== "ai_auto") {
+      result = holdForManualReview(
+        activeJob, dependencies, "Manual storyboard review is required by the effective policy."
+      );
+    } else if (activeJob.type === "video.script.generate") {
+      const invoked = await invokeStoryboardNode(
+        activeJob, dependencies, "video_script", activeJob.payload?.input || {}
+      );
+      result = applyScriptResult(activeJob, dependencies, invoked.result);
+    } else if (activeJob.type === "video.storyboard.generate") {
+      const invoked = await invokeStoryboardNode(
+        activeJob, dependencies, "storyboard_generate", activeJob.payload?.input || {}
+      );
+      result = applyStoryboardResult(activeJob, dependencies, invoked.result);
+    } else if (activeJob.type === "video.storyboard.review") {
+      const invoked = await invokeStoryboardNode(
+        activeJob, dependencies, "storyboard_review", activeJob.payload?.input || {}
+      );
+      result = applyReviewResult(activeJob, dependencies, invoked.result);
+    } else if (activeJob.type === "video.assets.plan") {
+      result = await processAssetPlan(activeJob, dependencies);
+    } else if (activeJob.type === "video.shot.regenerate") {
+      const invoked = await invokeStoryboardNode(
+        activeJob,
+        dependencies,
+        "shot_prompt_generate",
+        activeJob.payload?.input || {},
+        { currentShotId: activeJob.payload?.context?.shotId }
+      );
+      result = applyShotResult(activeJob, dependencies, invoked.result);
+    }
+    return patchStoredJob(dependencies, activeJob, {
+      status: "SUCCEEDED",
+      result: structuredClone(result || {}),
+      error: ""
+    });
+  } catch (error) {
+    recordProcessingFailure(activeJob, dependencies, error);
+    throw errorWithStatus("Storyboard job failed safely.", Number(error?.statusCode) || 500);
+  }
+}
+
+function registerStoryboardJobHandlers(jobQueue, dependencies = {}) {
+  if (!jobQueue || typeof jobQueue.registerHandler !== "function") {
+    throw errorWithStatus("A storyboard job registry is required", 500);
+  }
+  const processor = dependencies.processStoryboardJob || processStoryboardJob;
+  for (const type of STORYBOARD_JOB_TYPES) {
+    jobQueue.registerHandler(type, (job) => processor(job, dependencies));
+  }
+}
+
+module.exports = {
+  STORYBOARD_JOB_TYPES,
+  ALLOWED_STATUS_TRANSITIONS,
+  transitionVideoProjectStatus,
+  queueStoryboardJob,
+  processStoryboardJob,
+  registerStoryboardJobHandlers,
+  storyboardJobDto
+};
