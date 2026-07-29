@@ -46,7 +46,13 @@ test("composes isolated system and user prompts from server-safe consumer contex
       systemPrompt: "ATTACKER SYSTEM PROMPT",
       user_prompt: "ATTACKER USER PROMPT",
       nodeTask: "ATTACKER NODE TASK",
-      MODEL_ID: "ATTACKER MODEL"
+      MODEL_ID: "ATTACKER MODEL",
+      project_override: "ATTACKER PROJECT OVERRIDE",
+      knowledgeOverride: "ATTACKER KNOWLEDGE OVERRIDE",
+      rolePromptOverride: "ATTACKER ROLE OVERRIDE",
+      brandContextOverride: "ATTACKER BRAND OVERRIDE",
+      unknownWrapper: { project: "ATTACKER NESTED PROJECT" },
+      constraints: ["Keep every claim sourced"]
     }
   });
 
@@ -57,8 +63,20 @@ test("composes isolated system and user prompts from server-safe consumer contex
   assert.match(prompt.userPrompt, /Start with the lotus root course/);
   assert.match(prompt.userPrompt, /Chef plates lotus root/);
   assert.match(prompt.userPrompt, /Use a close shot/);
+  assert.match(prompt.userPrompt, /Keep every claim sourced/);
   assert.doesNotMatch(prompt.userPrompt, /ATTACKER/);
   assert.doesNotMatch(prompt.systemPrompt, /ATTACKER/);
+});
+
+test("rejects malformed known instruction fields instead of serializing nested prompt channels", () => {
+  assert.throws(() => composeStoryboardPrompt({
+    nodeType: "shot_prompt_generate",
+    instructions: { note: { project_override: "ATTACKER" } }
+  }), /instruction.*note|string/i);
+  assert.throws(() => composeStoryboardPrompt({
+    nodeType: "shot_prompt_generate",
+    instructions: { constraints: ["grounded", { knowledgeOverride: "ATTACKER" }] }
+  }), /instruction.*constraints|string/i);
 });
 
 function validationContext(patch = {}) {
@@ -71,6 +89,8 @@ function validationContext(patch = {}) {
     allowedSourceIds: ["source-menu"],
     allowedShotIds: ["shot-menu"],
     currentShotId: "shot-menu",
+    primaryCharacterId: "chef",
+    currentCharacterBindings: [{ role: "primary", characterId: "chef" }],
     provenanceText: "restaurant seasonal menu chef lotus root candidate menu",
     sourceTextById: {
       "source-menu": "restaurant seasonal menu chef lotus root candidate menu"
@@ -144,6 +164,48 @@ test("rejects invalid visual enums and total-duration mismatches", () => {
     () => validateStoryboardOutput("video_script", outputs.video_script, validationContext()),
     /duration/i
   );
+});
+
+test("rejects duplicate characters and an allowed-but-wrong primary before storyboard persistence", () => {
+  const duplicateBindings = [
+    { role: "primary", characterId: "chef" },
+    { role: "guest", characterId: "chef" }
+  ];
+  const wrongPrimaryBindings = [
+    { role: "primary", characterId: "guest" },
+    { role: "supporting", characterId: "chef" }
+  ];
+  const context = validationContext({
+    allowedCharacterIds: ["chef", "guest"],
+    primaryCharacterId: "chef"
+  });
+  for (const [bindings, pattern] of [
+    [duplicateBindings, /duplicate|unique/i],
+    [wrongPrimaryBindings, /primary/i]
+  ]) {
+    assert.throws(() => validateStoryboardOutput("storyboard_generate", {
+      ...validOutputs().storyboard_generate,
+      shots: [{ ...validOutputs().storyboard_generate.shots[0], characterBindings: bindings }]
+    }, context), pattern);
+    assert.throws(() => validateStoryboardOutput("shot_route", {
+      ...validOutputs().shot_route,
+      characterBindings: bindings
+    }, context), pattern);
+  }
+});
+
+test("rejects a revoked inherited character when shot_route omits character bindings", () => {
+  assert.throws(() => validateStoryboardOutput(
+    "shot_route",
+    validOutputs().shot_route,
+    validationContext({
+      allowedCharacterIds: ["chef"],
+      currentCharacterBindings: [
+        { role: "primary", characterId: "chef" },
+        { role: "guest", characterId: "revoked-character" }
+      ]
+    })
+  ), /character.*allowed|allowed.*character/i);
 });
 
 test("rejects unoffered character, asset, candidate, fact-source, and shot IDs", () => {
@@ -594,7 +656,12 @@ for (const industry of Object.keys(INDUSTRIES)) {
           project: { description: "BANKING PROJECT OVERRIDE" },
           knowledge: "INTERVIEW KNOWLEDGE OVERRIDE",
           brandRules: "RESUME BRAND OVERRIDE",
-          roles: "BANKING ROLE OVERRIDE"
+          roles: "BANKING ROLE OVERRIDE",
+          project_override: "BANKING PREFIX OVERRIDE",
+          knowledgeOverride: "INTERVIEW SUFFIX OVERRIDE",
+          rolePromptOverride: "RESUME ROLE PROMPT OVERRIDE",
+          brandContextOverride: "BANKING BRAND CONTEXT OVERRIDE",
+          unknownWrapper: { project: "INTERVIEW NESTED OVERRIDE" }
         }
       },
       async (_model, providerRequest) => {
@@ -770,8 +837,10 @@ test("repairs malformed JSON exactly once and logs repair separately", async () 
   assert.equal(requests.length, 2);
   assert.match(requests[1].systemPrompt, /repair/i);
   assert.deepEqual(db.aiExecutionLogs.map((item) => item.nodeKey), [
-    "video_script_repair", "video_script"
+    "video_script", "video_script_repair"
   ]);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "success"]);
+  assert.equal(db.aiExecutionLogs[1].parentInvocationId, db.aiExecutionLogs[0].invocationId);
   assert.equal(db.aiCostLogs.length, 2);
   assert.deepEqual(db.scriptVersions, beforeScripts);
 });
@@ -799,8 +868,10 @@ test("repair logs and costs survive when every live-state reload returns a fresh
 
   assert.deepEqual(result.output, restaurantScriptOutput());
   assert.deepEqual(db.aiExecutionLogs.map((item) => item.nodeKey), [
-    "video_script_repair", "video_script"
+    "video_script", "video_script_repair"
   ]);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "success"]);
+  assert.equal(db.aiExecutionLogs[1].parentInvocationId, db.aiExecutionLogs[0].invocationId);
   assert.equal(db.aiCostLogs.length, 2);
 });
 
@@ -1004,6 +1075,28 @@ test("persists each validated node through its bounded domain mutation", async (
   }
 });
 
+test("shot-route persistence preserves current metadata when adding the invocation producer", async () => {
+  const db = executionDb();
+  const currentVersion = db.shotVersions.find((item) => item.id === db.shots[0].currentVersionId);
+  currentVersion.metadata = { editorialLabel: "hero-cut", nested: { approved: true } };
+  const context = executionContext(db);
+  delete context.persistOutput;
+
+  const result = await executeStoryboardNode(
+    db,
+    context,
+    "shot_route",
+    {},
+    async () => ({ output: industryOutput("shot_route") })
+  );
+
+  assert.deepEqual(db.shotVersions.at(-1).metadata, {
+    editorialLabel: "hero-cut",
+    nested: { approved: true },
+    producerInvocationId: result.invocationId
+  });
+});
+
 test("invalid provider output leaves every storyboard domain collection unchanged", async () => {
   const db = executionDb();
   const before = Object.fromEntries([
@@ -1027,6 +1120,33 @@ test("invalid provider output leaves every storyboard domain collection unchange
       })
     ),
     /allowed|model attempts/i
+  );
+  for (const [name, snapshot] of Object.entries(before)) assert.deepEqual(db[name], snapshot, name);
+});
+
+test("persistence adapter restores every domain collection when the final domain write fails", async () => {
+  const db = executionDb();
+  const before = Object.fromEntries([
+    "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions",
+    "assetCandidates", "assetConfirmations", "storyboardReviews"
+  ].map((name) => [name, structuredClone(db[name])]));
+  let persistenceCalls = 0;
+  const context = executionContext(db, "restaurant", {
+    persistOutput: true,
+    persistDatabase: async () => {
+      persistenceCalls += 1;
+      if (persistenceCalls === 3) throw new Error("domain persistence unavailable");
+    }
+  });
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      context,
+      "storyboard_review",
+      {},
+      async () => ({ output: industryOutput("storyboard_review") })
+    ),
+    /domain persistence unavailable/i
   );
   for (const [name, snapshot] of Object.entries(before)) assert.deepEqual(db[name], snapshot, name);
 });
@@ -1187,6 +1307,198 @@ test("aborts when the live resolver source changes even if the model ID stays th
     /configuration source changed|model attempts/i
   );
   assert.equal(invoked, 1);
+});
+
+test("retry invokes and costs the latest validated model definition for the same ID", async () => {
+  const db = executionDb();
+  db.workflows[0].nodeAiConfig.video_script = { primaryModelId: "node-model", retryCount: 1 };
+  const seen = [];
+  const result = await executeStoryboardNode(
+    db,
+    executionContext(db),
+    "video_script",
+    {},
+    async (model) => {
+      seen.push({ provider: model.provider, modelName: model.modelName, unitCost: model.unitCost });
+      if (seen.length === 1) {
+        Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+          provider: "live-provider",
+          modelName: "live-model-name",
+          unitCost: 2,
+          securityPolicyVersion: 2
+        });
+        throw new Error("retry with live definition");
+      }
+      return { output: restaurantScriptOutput(), usage: { total_tokens: 1000 } };
+    }
+  );
+  assert.deepEqual(seen, [
+    { provider: "test", modelName: "node-model-name", unitCost: 0.5 },
+    { provider: "live-provider", modelName: "live-model-name", unitCost: 2 }
+  ]);
+  assert.equal(result.model.modelName, "live-model-name");
+  assert.equal(db.aiExecutionLogs.at(-1).modelName, "live-model-name");
+  assert.equal(db.aiCostLogs[0].provider, "live-provider");
+  assert.equal(db.aiCostLogs[0].cost, 2);
+});
+
+test("fallback and repair invoke the latest validated model definitions for their IDs", async () => {
+  const fallbackDb = executionDb();
+  fallbackDb.workflows[0].nodeAiConfig.video_script = {
+    primaryModelId: "node-model",
+    fallbackModelId: "fallback-model",
+    retryCount: 0
+  };
+  const fallbackSeen = [];
+  await executeStoryboardNode(
+    fallbackDb,
+    executionContext(fallbackDb),
+    "video_script",
+    {},
+    async (model) => {
+      fallbackSeen.push(model.modelName);
+      if (model.id === "node-model") {
+        Object.assign(fallbackDb.aiModels.find((item) => item.id === "fallback-model"), {
+          provider: "live-fallback-provider",
+          modelName: "live-fallback-name",
+          unitCost: 3
+        });
+        throw new Error("use fallback");
+      }
+      return { output: restaurantScriptOutput(), usage: { total_tokens: 1000 } };
+    }
+  );
+  assert.deepEqual(fallbackSeen, ["node-model-name", "live-fallback-name"]);
+  assert.equal(fallbackDb.aiCostLogs[0].modelName, "live-fallback-name");
+  assert.equal(fallbackDb.aiCostLogs[0].cost, 3);
+
+  const repairDb = executionDb();
+  const repairSeen = [];
+  const repaired = await executeStoryboardNode(
+    repairDb,
+    executionContext(repairDb),
+    "video_script",
+    {},
+    async (model) => {
+      repairSeen.push(model.modelName);
+      if (repairSeen.length === 1) {
+        Object.assign(repairDb.aiModels.find((item) => item.id === "node-model"), {
+          provider: "live-repair-provider",
+          modelName: "live-repair-name",
+          unitCost: 4
+        });
+        return { output: '{"title":', usage: { total_tokens: 10 } };
+      }
+      return { output: restaurantScriptOutput(), usage: { total_tokens: 1000 } };
+    }
+  );
+  assert.deepEqual(repairSeen, ["node-model-name", "live-repair-name"]);
+  assert.equal(repaired.model.modelName, "live-repair-name");
+  assert.equal(repairDb.aiCostLogs[0].provider, "live-repair-provider");
+  assert.equal(repairDb.aiCostLogs[0].cost, 4);
+});
+
+function fakeProviderTransport(contents) {
+  const calls = [];
+  return {
+    calls,
+    options: {
+      providerApiKey: "fake-provider-key",
+      providerBaseUrl: "https://provider.invalid/v1",
+      fetchImpl: async (_url, request) => {
+        calls.push(JSON.parse(request.body));
+        const content = contents.shift();
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content } }],
+            usage: { total_tokens: calls.length === 1 ? 10 : 1000 }
+          })
+        };
+      }
+    }
+  };
+}
+
+test("default real-provider composition repairs malformed JSON once and persists the repair producer", async () => {
+  const db = executionDb();
+  Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+    provider: "openai",
+    modelName: "structured-live-model",
+    unitCost: 2
+  });
+  const transport = fakeProviderTransport([
+    '{"title":',
+    JSON.stringify(restaurantScriptOutput())
+  ]);
+  const context = executionContext(db, "restaurant", { providerTransport: transport.options });
+  delete context.persistOutput;
+
+  const result = await executeStoryboardNode(db, context, "video_script", {});
+
+  assert.equal(transport.calls.length, 2);
+  assert.match(transport.calls[1].messages[0].content, /repair/i);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "success"]);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.nodeKey), ["video_script", "video_script_repair"]);
+  const [malformedLog, repairLog] = db.aiExecutionLogs;
+  assert.equal(repairLog.parentInvocationId, malformedLog.invocationId);
+  assert.equal(repairLog.rootInvocationId, malformedLog.invocationId);
+  assert.equal(result.invocationId, repairLog.invocationId);
+  assert.equal(result.parentInvocationId, malformedLog.invocationId);
+  assert.equal(db.aiCostLogs.length, 2);
+  assert.deepEqual(
+    new Set(db.aiCostLogs.map((item) => item.invocationId)),
+    new Set(db.aiExecutionLogs.map((item) => item.invocationId))
+  );
+  assert.equal(db.characterUsageLogs.length, 1);
+  assert.equal(db.characterUsageLogs[0].invocationId, repairLog.invocationId);
+  assert.equal(db.scriptVersions.at(-1).producerInvocationId, repairLog.invocationId);
+});
+
+test("default provider failed repair records both attempts and leaves domain state unchanged", async () => {
+  const db = executionDb();
+  Object.assign(db.aiModels.find((item) => item.id === "node-model"), {
+    provider: "openai",
+    modelName: "structured-live-model"
+  });
+  const transport = fakeProviderTransport(['{"title":', '{"still":']);
+  const before = structuredClone(db.scriptVersions);
+  const context = executionContext(db, "restaurant", { providerTransport: transport.options });
+  delete context.persistOutput;
+
+  await assert.rejects(executeStoryboardNode(db, context, "video_script", {}), /malformed json/i);
+
+  assert.equal(transport.calls.length, 2);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "failed"]);
+  assert.equal(db.aiExecutionLogs[1].parentInvocationId, db.aiExecutionLogs[0].invocationId);
+  assert.equal(db.aiCostLogs.length, 2);
+  assert.deepEqual(db.scriptVersions, before);
+});
+
+test("repaired review persistence and usage point only to the repair invocation", async () => {
+  const db = executionDb();
+  const context = executionContext(db);
+  delete context.persistOutput;
+  let calls = 0;
+  const result = await executeStoryboardNode(
+    db,
+    context,
+    "storyboard_review",
+    {},
+    async () => {
+      calls += 1;
+      return calls === 1
+        ? { output: '{"decision":', usage: { total_tokens: 2 }, cost: 0.02 }
+        : { output: industryOutput("storyboard_review"), usage: { total_tokens: 4 }, cost: 0.04 };
+    }
+  );
+  const [malformedLog, repairLog] = db.aiExecutionLogs;
+  assert.equal(malformedLog.status, "failed");
+  assert.equal(repairLog.status, "success");
+  assert.equal(repairLog.parentInvocationId, malformedLog.invocationId);
+  assert.equal(result.invocationId, repairLog.invocationId);
+  assert.equal(db.storyboardReviews.at(-1).invocationId, repairLog.invocationId);
+  assert.deepEqual(new Set(db.characterUsageLogs.map((item) => item.invocationId)), new Set([repairLog.invocationId]));
 });
 
 test("gateway sends explicit structured prompts with bounded resolved parameters", async () => {

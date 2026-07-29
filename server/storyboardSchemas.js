@@ -502,15 +502,27 @@ function validateVideoScript(output, context) {
   assertDuration(total, context?.targetDurationSeconds, "video_script duration");
 }
 
-function validateBindings(bindings, field) {
+function validateBindings(bindings, field, context = {}) {
   if (!Array.isArray(bindings) || !bindings.length) throw invalidOutput(`${field} requires characterBindings`);
+  const characterIds = [];
   const roles = bindings.map((binding, index) => {
     assertOnlyFields(binding, BINDING_FIELDS, `${field}.characterBindings[${index}]`);
-    requiredText(binding.characterId, `${field}.characterBindings[${index}].characterId`);
+    characterIds.push(requiredText(binding.characterId, `${field}.characterBindings[${index}].characterId`));
     return requiredText(binding.role, `${field}.characterBindings[${index}].role`);
   });
+  if (new Set(characterIds).size !== characterIds.length) {
+    throw invalidOutput(`${field} character bindings cannot contain duplicate characters`);
+  }
+  const allowedCharacterIds = new Set(context.allowedCharacterIds || []);
+  if (allowedCharacterIds.size && characterIds.some((characterId) => !allowedCharacterIds.has(characterId))) {
+    throw invalidOutput(`${field} character binding is not currently allowed`);
+  }
   if (new Set(roles).size !== roles.length || roles.filter((role) => role === "primary").length !== 1) {
     throw invalidOutput(`${field} character roles are invalid`);
+  }
+  const primaryIndex = roles.indexOf("primary");
+  if (context.primaryCharacterId && characterIds[primaryIndex] !== context.primaryCharacterId) {
+    throw invalidOutput(`${field} primary character must match the live video project primary`);
   }
 }
 
@@ -528,7 +540,7 @@ function validateStoryboard(output, context) {
     validateShotRoute(shot, { consumerFactSourceIds: context?.allowedFactSourceIds || [] });
     total += shot.durationSeconds;
     requiredText(shot.description, `${field}.description`);
-    validateBindings(shot.characterBindings, field);
+    validateBindings(shot.characterBindings, field, context);
   });
   if (Math.abs(positiveNumber(output.totalDurationSeconds, "storyboard_generate.totalDurationSeconds") - total) > 0.01) {
     throw invalidOutput("storyboard_generate total duration does not match its shots");
@@ -553,6 +565,8 @@ function validateRoute(output, context) {
   assertCurrentShot(output, context);
   if (output.camera !== undefined) assertOnlyFields(output.camera, CAMERA_FIELDS, "shot_route.camera");
   validateShotRoute(output, { consumerFactSourceIds: context?.allowedFactSourceIds || [] });
+  const bindings = output.characterBindings ?? context?.currentCharacterBindings;
+  if (bindings !== undefined) validateBindings(bindings, "shot_route", context);
 }
 
 function validateRank(output, context) {

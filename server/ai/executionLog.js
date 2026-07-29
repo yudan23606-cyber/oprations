@@ -34,6 +34,8 @@ function executionLog({ invocationId, context, model, configSource, request, res
   return {
     id: id("ai_exec"),
     invocationId: invocationId || "",
+    parentInvocationId: context.parentInvocationId || "",
+    rootInvocationId: context.rootInvocationId || context.parentInvocationId || invocationId || "",
     projectId: context.projectId || "",
     accountId: context.accountId || "",
     workflowId: context.workflowId || "",

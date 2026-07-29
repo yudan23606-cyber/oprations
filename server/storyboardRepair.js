@@ -1,0 +1,103 @@
+const { resolveModelConfig } = require("./ai/modelResolver");
+const { validateModelSelection } = require("./ai/modelCatalog");
+const { runModel } = require("./modelGateway");
+const { invokeLiveProvider, parseProviderOutput, repairSource } = require("./storyboardProvider");
+
+function repairExecutionDb(db) {
+  return {
+    ...db,
+    accountAiConfigs: [],
+    projectAiConfigs: [],
+    modelRoutes: [],
+    aiExecutionLogs: db.aiExecutionLogs,
+    aiCostLogs: db.aiCostLogs,
+    characterUsageLogs: db.characterUsageLogs
+  };
+}
+
+async function runStoryboardRepair(options) {
+  const {
+    db, context, nodeType, capability, selectedModel, malformedOutput, parentInvocationId,
+    stateForAttempt, modelContext, initialResolution, composePrompt, boundParameters,
+    assertLiveAssignment, invokeProvider, validateOutput, recordUsage, persistDatabase
+  } = options;
+  const safeMalformed = repairSource(malformedOutput);
+  const repairKey = `${nodeType}_repair`;
+  const live = stateForAttempt();
+  const executionDb = repairExecutionDb(db);
+  const basePrompt = composePrompt(live.promptContext);
+  const repairSuffix = "Repair the supplied malformed JSON exactly once. Return only one valid JSON object matching the schema.";
+  const malformedSuffix = `## Malformed JSON\n${safeMalformed}`;
+  const repairRequest = {
+    nodeType: repairKey,
+    systemPrompt: `${basePrompt.systemPrompt}\n\n## Repair Task\n${repairSuffix}`,
+    userPrompt: `${basePrompt.userPrompt}\n\n${malformedSuffix}`,
+    prompt: `${basePrompt.userPrompt}\n\n${malformedSuffix}`
+  };
+  const repairContext = {
+    ...modelContext(live, context, nodeType, capability),
+    nodeKey: repairKey,
+    taskType: repairKey,
+    parentInvocationId,
+    rootInvocationId: parentInvocationId,
+    nodeConfig: {
+      primaryModelId: selectedModel.id,
+      ...boundParameters(resolveModelConfig(
+        db,
+        modelContext(live, context, nodeType, capability)
+      ).parameters),
+      retryCount: 0
+    }
+  };
+  let successfulState;
+  const repaired = await runModel({
+    db: executionDb,
+    context: repairContext,
+    request: repairRequest,
+    invoke: async (repairModel, mutableRequest, metadata) => {
+      let current;
+      let liveModel;
+      try {
+        current = stateForAttempt();
+        executionDb.aiExecutionLogs = db.aiExecutionLogs;
+        executionDb.aiCostLogs = db.aiCostLogs;
+        executionDb.characterUsageLogs = db.characterUsageLogs;
+        liveModel = validateModelSelection(db, repairModel.id, capability);
+        const liveResolution = resolveModelConfig(
+          db,
+          modelContext(current, context, nodeType, capability)
+        );
+        assertLiveAssignment(initialResolution, liveResolution, repairModel.id);
+        const prompt = composePrompt(current.promptContext);
+        Object.assign(mutableRequest, {
+          systemPrompt: `${prompt.systemPrompt}\n\n## Repair Task\n${repairSuffix}`,
+          userPrompt: `${prompt.userPrompt}\n\n${malformedSuffix}`,
+          prompt: `${prompt.userPrompt}\n\n${malformedSuffix}`,
+          parameters: { ...boundParameters(liveResolution.parameters), retryCount: 0 }
+        });
+      } catch (error) {
+        error.stopModelExecution = true;
+        throw error;
+      }
+      const response = await invokeLiveProvider(
+        invokeProvider, liveModel, mutableRequest, metadata, current
+      );
+      const parsed = parseProviderOutput(response, nodeType, liveModel);
+      const validated = validateOutput(nodeType, parsed, current.validationContext);
+      successfulState = current;
+      return { ...response, output: validated, executedModel: liveModel };
+    },
+    onSuccessfulAttempt: ({ invocationId, response }) => recordUsage(
+      db,
+      successfulState,
+      context,
+      repairKey,
+      invocationId,
+      response?.output
+    ),
+    persistDatabase: async () => persistDatabase(db)
+  });
+  return { ...repaired, parentInvocationId };
+}
+
+module.exports = { runStoryboardRepair };

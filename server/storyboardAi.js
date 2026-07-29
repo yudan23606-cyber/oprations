@@ -1,4 +1,4 @@
-const { buildModelResult, runModel } = require("./modelGateway");
+const { runModel } = require("./modelGateway");
 const { resolveModelConfig } = require("./ai/modelResolver");
 const { validateModelSelection } = require("./ai/modelCatalog");
 const { listAvailableCharacters } = require("./characterAccess");
@@ -7,29 +7,22 @@ const {
   executionCharacterSnapshot,
   sanitizeSnapshotValue
 } = require("./characterSnapshot");
-const { id } = require("./id");
 const { isEnabledStatus } = require("./lifecycle");
-const {
-  createScriptVersion,
-  getVideoProject
-} = require("./videoProjects");
-const {
-  createStoryboard,
-  createShotVersion,
-  replaceGeneratedShots
-} = require("./storyboards");
+const { getVideoProject } = require("./videoProjects");
 const { refreshExecutionDatabase } = require("./workflowAi");
 const { JSON_SCHEMAS, NODE_TYPES, validateStoryboardOutput } = require("./storyboardSchemas");
+const {
+  createStoryboardProvider,
+  invokeLiveProvider,
+  parseProviderOutput
+} = require("./storyboardProvider");
+const { persistValidatedOutput } = require("./storyboardPersistence");
+const { runStoryboardRepair } = require("./storyboardRepair");
 
-const CLIENT_OVERRIDE_KEYS = new Set([
-  "project", "projectid", "projectcontext", "consumerproject", "knowledge",
-  "knowledgebase", "knowledgecontext", "consumerknowledge", "brand", "brandrules",
-  "role", "roles", "rolesnapshots", "character", "characters", "characterid",
-  "characterids", "characterbindings", "platformrules", "account", "accountid",
-  "accountname", "platformaccount", "platformaccountid", "model", "modelid",
-  "nodeaiconfig", "systemprompt", "userprompt", "prompt", "task", "nodetask",
-  "outputformat", "jsonschema", "schema"
+const STRING_INSTRUCTION_FIELDS = Object.freeze([
+  "note", "focus", "tone", "style", "language", "audience", "callToAction", "shotGuidance"
 ]);
+const LIST_INSTRUCTION_FIELDS = Object.freeze(["constraints", "keywords"]);
 const SCRIPT_PROMPT_FIELDS = Object.freeze([
   "id", "version", "title", "totalDurationSeconds", "narration", "dialogue",
   "text", "body", "script", "scenes", "referenceIds"
@@ -47,17 +40,46 @@ const SHOT_PROMPT_FIELDS = Object.freeze([
   "metadata", "referenceIds"
 ]);
 
-function normalizedInstructionKey(key) {
-  return String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
+function allowedInstructions(value) {
+  if (typeof value === "string") value = { note: value };
+  if (value == null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Storyboard instructions must be an object");
+  }
+  const projected = {};
+  for (const field of STRING_INSTRUCTION_FIELDS) {
+    if (!Object.hasOwn(value, field)) continue;
+    if (typeof value[field] !== "string") throw new Error(`Instruction ${field} must be a string`);
+    const safe = sanitizeSnapshotValue(value[field]);
+    if (typeof safe === "string") projected[field] = safe;
+  }
+  for (const field of LIST_INSTRUCTION_FIELDS) {
+    if (!Object.hasOwn(value, field)) continue;
+    if (!Array.isArray(value[field]) || value[field].some((item) => typeof item !== "string")) {
+      throw new Error(`Instruction ${field} must contain only strings`);
+    }
+    projected[field] = value[field]
+      .map((item) => sanitizeSnapshotValue(item))
+      .filter((item) => typeof item === "string")
+      .slice(0, 20);
+  }
+  return projected;
 }
 
-function allowedInstructions(value) {
-  const sanitized = sanitizeSnapshotValue(value);
-  if (Array.isArray(sanitized)) return sanitized.map(allowedInstructions).filter((item) => item !== undefined);
-  if (!sanitized || typeof sanitized !== "object") return sanitized;
-  return Object.fromEntries(Object.entries(sanitized)
-    .filter(([key]) => !CLIENT_OVERRIDE_KEYS.has(normalizedInstructionKey(key)))
-    .map(([key, nested]) => [key, allowedInstructions(nested)]));
+function safeOptionList(value, fields) {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => allowlistedPromptRecord(item, fields)).filter(Boolean);
+}
+
+function promptInstructionSnapshot(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || !Object.hasOwn(value, "requested")) return allowedInstructions(value);
+  return {
+    requested: allowedInstructions(value.requested),
+    allowedCandidates: safeOptionList(value.allowedCandidates, ["id", "assetId", "title"]),
+    allowedAssets: safeOptionList(value.allowedAssets, ["id", "title"]),
+    allowedFactSources: safeOptionList(value.allowedFactSources, ["id", "title"])
+  };
 }
 
 function allowlistedPromptRecord(value, fields) {
@@ -118,7 +140,7 @@ function composeStoryboardPrompt(context = {}) {
       section("Topic", context.topic || ""),
       section("Confirmed Script", context.confirmedScript || null),
       section("Current Shot", context.currentShot || null),
-      section("Allowed Instructions", allowedInstructions(context.instructions || {}))
+      section("Allowed Instructions", promptInstructionSnapshot(context.instructions || {}))
     ].join("\n\n")
   };
 }
@@ -179,7 +201,6 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
       : require("./db").readDatabase;
   const capability = nodeType === "storyboard_review" ? "review" : "text_generation";
   let successfulState;
-  let repairUsed = false;
 
   const stateForAttempt = () => {
     refreshExecutionDatabase(db, loadDatabase);
@@ -209,165 +230,84 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
     prompt: initialPrompt.userPrompt,
     parameters: boundModelParameters(initialResolution.parameters)
   };
-  const invokeProvider = typeof invoker === "function"
-    ? invoker
-    : async (model, providerRequest, _metadata, liveState) => {
-        if (model.provider === "mock") {
-          return {
-            output: structuredMockOutput(liveState, nodeType),
-            usage: { tokens: 1, total_tokens: 1 },
-            cost: 0
-          };
-        }
-        const result = await buildModelResult({
-          taskType: nodeType,
-          input: providerRequest.userPrompt,
-          systemContext: providerRequest.systemPrompt,
-          userPrompt: providerRequest.userPrompt,
-          parameters: providerRequest.parameters,
-          model
-        });
-        return {
-          output: result.output,
-          usage: {
-            tokens: result.usage?.tokens || 0,
-            total_tokens: result.usage?.tokens || 0
-          },
-          cost: result.usage?.cost || 0
-        };
-      };
+  const invokeProvider = createStoryboardProvider({
+    nodeType,
+    customInvoker: invoker,
+    structuredMockOutput,
+    providerTransport: context.providerTransport
+  });
 
-  const repairMalformed = async (selectedModel, malformedOutput) => {
-    if (repairUsed) throw malformedJsonError(nodeType);
-    repairUsed = true;
-    const safeMalformed = repairSource(malformedOutput);
-    const repairKey = `${nodeType}_repair`;
-    const live = stateForAttempt();
-    const repairDb = singleModelExecutionDb(db);
-    const basePrompt = composeStoryboardPrompt(live.promptContext);
-    const repairRequest = {
-      nodeType: repairKey,
-      systemPrompt: `${basePrompt.systemPrompt}\n\n## Repair Task\nRepair the supplied malformed JSON exactly once. Return only one valid JSON object matching the schema.`,
-      userPrompt: `${basePrompt.userPrompt}\n\n## Malformed JSON\n${safeMalformed}`,
-      prompt: `${basePrompt.userPrompt}\n\n## Malformed JSON\n${safeMalformed}`
-    };
-    const repairContext = {
-      ...modelContext(live, context, nodeType, capability),
-      nodeKey: repairKey,
-      taskType: repairKey,
-      nodeConfig: {
-        primaryModelId: selectedModel.id,
-        ...boundModelParameters(resolveModelConfig(
-          db,
-          modelContext(live, context, nodeType, capability)
-        ).parameters),
-        retryCount: 0
-      }
-    };
-    const repaired = await runModel({
-      db: repairDb,
-      context: repairContext,
-      request: repairRequest,
-      invoke: async (repairModel, mutableRequest, metadata) => {
-        let current;
+  let result;
+  try {
+    result = await runModel({
+      db: executionDb,
+      context: executionModelContext,
+      request,
+      invoke: async (selectedModel, mutableRequest, metadata) => {
+        let live;
+        let liveModel;
         try {
-          current = stateForAttempt();
-          repairDb.aiExecutionLogs = db.aiExecutionLogs;
-          repairDb.aiCostLogs = db.aiCostLogs;
-          repairDb.characterUsageLogs = db.characterUsageLogs;
-          validateModelSelection(db, repairModel.id, capability);
-          const liveResolution = resolveModelConfig(
-            db,
-            modelContext(current, context, nodeType, capability)
-          );
-          assertLiveModelAssignment(initialResolution, liveResolution, repairModel.id);
-          const prompt = composeStoryboardPrompt(current.promptContext);
+          live = stateForAttempt();
+          executionDb.aiExecutionLogs = db.aiExecutionLogs;
+          executionDb.aiCostLogs = db.aiCostLogs;
+          executionDb.characterUsageLogs = db.characterUsageLogs;
+          liveModel = validateModelSelection(db, selectedModel.id, capability);
+          const resolved = resolveModelConfig(db, modelContext(live, context, nodeType, capability));
+          assertLiveModelAssignment(initialResolution, resolved, selectedModel.id);
+          const prompt = composeStoryboardPrompt(live.promptContext);
           Object.assign(mutableRequest, {
-            systemPrompt: `${prompt.systemPrompt}\n\n## Repair Task\nRepair the supplied malformed JSON exactly once. Return only one valid JSON object matching the schema.`,
-            userPrompt: `${prompt.userPrompt}\n\n## Malformed JSON\n${safeMalformed}`,
-            prompt: `${prompt.userPrompt}\n\n## Malformed JSON\n${safeMalformed}`,
-            parameters: {
-              ...boundModelParameters(liveResolution.parameters),
-              retryCount: 0
-            }
+            systemPrompt: prompt.systemPrompt,
+            userPrompt: prompt.userPrompt,
+            prompt: prompt.userPrompt,
+            parameters: boundModelParameters(resolved.parameters)
           });
         } catch (error) {
           error.stopModelExecution = true;
           throw error;
         }
-        const response = normalizeProviderResponse(await invokeProvider(
-          repairModel, mutableRequest, metadata, current
-        ));
-        const parsed = parseProviderOutput(response.output, nodeType);
-        const validated = validateStoryboardOutput(nodeType, parsed, current.validationContext);
-        successfulState = current;
-        return { ...response, output: validated };
+        const response = await invokeLiveProvider(
+          invokeProvider, liveModel, mutableRequest, metadata, live
+        );
+        const parsed = parseProviderOutput(response, nodeType, liveModel);
+        const validated = validateStoryboardOutput(nodeType, parsed, live.validationContext);
+        successfulState = live;
+        executionDb.aiExecutionLogs = db.aiExecutionLogs;
+        executionDb.aiCostLogs = db.aiCostLogs;
+        executionDb.characterUsageLogs = db.characterUsageLogs;
+        return { ...response, output: validated, executedModel: liveModel };
       },
       onSuccessfulAttempt: ({ invocationId, response }) => recordCharacterUsage(
         db,
         successfulState,
         context,
-        repairKey,
+        nodeType,
         invocationId,
         response?.output
       ),
-      persistDatabase: async () => persistDatabase(db)
+      persistDatabase
     });
-    return repaired.output;
-  };
-
-  const result = await runModel({
-    db: executionDb,
-    context: executionModelContext,
-    request,
-    invoke: async (selectedModel, mutableRequest, metadata) => {
-      let live;
-      try {
-        live = stateForAttempt();
-        executionDb.aiExecutionLogs = db.aiExecutionLogs;
-        executionDb.aiCostLogs = db.aiCostLogs;
-        executionDb.characterUsageLogs = db.characterUsageLogs;
-        validateModelSelection(db, selectedModel.id, capability);
-        const resolved = resolveModelConfig(db, modelContext(live, context, nodeType, capability));
-        assertLiveModelAssignment(initialResolution, resolved, selectedModel.id);
-        const prompt = composeStoryboardPrompt(live.promptContext);
-        Object.assign(mutableRequest, {
-          systemPrompt: prompt.systemPrompt,
-          userPrompt: prompt.userPrompt,
-          prompt: prompt.userPrompt,
-          parameters: boundModelParameters(resolved.parameters)
-        });
-      } catch (error) {
-        error.stopModelExecution = true;
-        throw error;
-      }
-      const response = normalizeProviderResponse(await invokeProvider(
-        selectedModel, mutableRequest, metadata, live
-      ));
-      let parsed;
-      try {
-        parsed = parseProviderOutput(response.output, nodeType);
-      } catch (error) {
-        if (error?.code !== "MALFORMED_STORYBOARD_JSON") throw error;
-        parsed = await repairMalformed(selectedModel, response.output);
-      }
-      const validated = validateStoryboardOutput(nodeType, parsed, live.validationContext);
-      successfulState = live;
-      executionDb.aiExecutionLogs = db.aiExecutionLogs;
-      executionDb.aiCostLogs = db.aiCostLogs;
-      executionDb.characterUsageLogs = db.characterUsageLogs;
-      return { ...response, output: validated };
-    },
-    onSuccessfulAttempt: ({ invocationId, response }) => recordCharacterUsage(
+  } catch (error) {
+    if (error?.code !== "MALFORMED_STORYBOARD_JSON") throw error;
+    result = await runStoryboardRepair({
       db,
-      successfulState,
       context,
       nodeType,
-      invocationId,
-      response?.output
-    ),
-    persistDatabase
-  });
+      capability,
+      selectedModel: error.executedModel,
+      malformedOutput: error.malformedOutput,
+      parentInvocationId: error.invocationId,
+      stateForAttempt,
+      modelContext,
+      initialResolution,
+      composePrompt: composeStoryboardPrompt,
+      boundParameters: boundModelParameters,
+      assertLiveAssignment: assertLiveModelAssignment,
+      invokeProvider,
+      validateOutput: validateStoryboardOutput,
+      recordUsage: recordCharacterUsage,
+      persistDatabase
+    });
+  }
 
   const current = stateForAttempt();
   result.output = validateStoryboardOutput(nodeType, result.output, current.validationContext);
@@ -560,6 +500,11 @@ function liveStoryboardState(db, context, nodeType, input) {
       ].filter(Boolean),
       allowedShotIds: shots.map((item) => item.id),
       currentShotId: current.shot?.id || "",
+      primaryCharacterId: videoProject.primaryCharacterId,
+      currentCharacterBindings: (current.version?.characterBindings || []).map((binding) => ({
+        role: binding.role,
+        characterId: binding.characterId
+      })),
       provenanceText,
       sourceTextById
     },
@@ -659,51 +604,6 @@ function structuredMockOutput(state, nodeType) {
   };
 }
 
-function normalizeProviderResponse(response) {
-  if (response && typeof response === "object" && Object.hasOwn(response, "output")) return response;
-  return { output: response };
-}
-
-function parseProviderOutput(output, nodeType) {
-  if (typeof output !== "string") return output;
-  try {
-    return JSON.parse(output);
-  } catch {
-    throw malformedJsonError(nodeType);
-  }
-}
-
-function malformedJsonError(nodeType) {
-  const error = new Error(`${nodeType} returned malformed JSON`);
-  error.code = "MALFORMED_STORYBOARD_JSON";
-  return error;
-}
-
-function repairSource(value) {
-  const text = String(value || "").slice(0, 12000);
-  if (/\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/i.test(text)
-    || /\bbearer\s+\S+/i.test(text)
-    || /\b[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/i.test(text)
-    || /\bgh[pousr]_[a-z0-9_]{20,}\b/i.test(text)
-    || /\bxox[baprs]-[a-z0-9-]{10,}\b/i.test(text)
-    || /\bAKIA[0-9A-Z]{16}\b/.test(text)
-    || /(?:^|[\s"'])(?:[a-z]:[\\/]|[/\\]{1,2}|\.\.[\\/])[^\s"'<>]*/i.test(text)) {
-    throw new Error("Malformed JSON contains a sensitive token or path and cannot be repaired");
-  }
-  return text;
-}
-
-function singleModelExecutionDb(db) {
-  return {
-    ...db,
-    accountAiConfigs: [],
-    projectAiConfigs: [],
-    modelRoutes: [],
-    aiExecutionLogs: db.aiExecutionLogs,
-    aiCostLogs: db.aiCostLogs
-  };
-}
-
 function referencedCharacterIds(value, ids = new Set()) {
   if (Array.isArray(value)) {
     value.forEach((item) => referencedCharacterIds(item, ids));
@@ -749,114 +649,6 @@ function recordCharacterUsage(db, state, context, nodeKey, invocationId, output)
     );
     db.characterUsageLogs ||= [];
     if (!db.characterUsageLogs.some((item) => item.id === usage.id)) db.characterUsageLogs.push(usage);
-  }
-}
-
-const DOMAIN_COLLECTIONS = [
-  "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions",
-  "assetCandidates", "assetConfirmations", "storyboardReviews"
-];
-
-function persistenceContext(state) {
-  return {
-    projectId: state.videoProject.projectId,
-    videoProjectId: state.videoProject.id,
-    consumerFactSourceIds: state.facts.map((item) => item.id)
-  };
-}
-
-function currentVersionInput(state, output) {
-  if (!state.currentShot?.shot || !state.currentShot?.version) {
-    throw new Error("Current shot is required for this storyboard node");
-  }
-  const merged = {
-    ...structuredClone(state.currentShot.version),
-    ...structuredClone(output)
-  };
-  for (const key of ["id", "shotId", "version", "sourceVersionId", "createdAt", "createdBy"]) {
-    delete merged[key];
-  }
-  return merged;
-}
-
-function applyValidatedOutput(db, state, context, nodeType, output, invocationId) {
-  const actor = context.actor || { id: context.actorId || "storyboard-ai" };
-  const domainContext = persistenceContext(state);
-  if (nodeType === "video_script") {
-    return createScriptVersion(db, domainContext, {
-      ...structuredClone(output),
-      expectedCurrentVersionId: state.videoProject.currentScriptVersionId
-    }, actor);
-  }
-  if (nodeType === "storyboard_generate") {
-    if (state.videoProject.storyboardId) {
-      const board = db.storyboards.find((item) => item.id === state.videoProject.storyboardId
-        && item.videoProjectId === state.videoProject.id);
-      if (!board) throw new Error("Current storyboard is not available");
-      return replaceGeneratedShots(db, domainContext, {
-        expectedRevision: board.revision,
-        shots: structuredClone(output.shots)
-      }, actor);
-    }
-    return createStoryboard(db, domainContext, { shots: structuredClone(output.shots) }, actor);
-  }
-  if (["shot_prompt_generate", "shot_route"].includes(nodeType)) {
-    return createShotVersion(
-      db,
-      domainContext,
-      state.currentShot.shot.id,
-      currentVersionInput(state, output),
-      state.currentShot.shot.currentVersionId,
-      actor
-    );
-  }
-  if (nodeType === "asset_rank") {
-    const rankedAt = new Date().toISOString();
-    const updated = output.rankings.map((ranking) => {
-      const candidate = db.assetCandidates.find((item) => item.id === ranking.candidateId
-        && state.candidates.some((offered) => offered.id === item.id));
-      if (!candidate) throw new Error(`Asset candidate ${ranking.candidateId} is no longer offered`);
-      Object.assign(candidate, {
-        rank: ranking.rank,
-        score: ranking.score,
-        rankReason: ranking.reason,
-        rankedByInvocationId: invocationId,
-        rankedAt
-      });
-      return structuredClone(candidate);
-    });
-    return updated;
-  }
-  if (nodeType === "storyboard_review") {
-    const review = {
-      ...structuredClone(output),
-      id: id("storyboard_review"),
-      invocationId,
-      projectId: state.videoProject.projectId,
-      videoProjectId: state.videoProject.id,
-      storyboardId: state.videoProject.storyboardId,
-      createdBy: actor.id,
-      createdAt: new Date().toISOString()
-    };
-    db.storyboardReviews ||= [];
-    db.storyboardReviews.push(review);
-    return structuredClone(review);
-  }
-  throw new Error(`Unsupported storyboard node type "${nodeType}"`);
-}
-
-async function persistValidatedOutput(db, state, context, nodeType, output, invocationId, persistDatabase) {
-  const before = Object.fromEntries(DOMAIN_COLLECTIONS.map((name) => [
-    name,
-    structuredClone(Array.isArray(db[name]) ? db[name] : [])
-  ]));
-  try {
-    const persisted = applyValidatedOutput(db, state, context, nodeType, output, invocationId);
-    await persistDatabase(db);
-    return structuredClone(persisted);
-  } catch (error) {
-    for (const [name, snapshot] of Object.entries(before)) db[name] = snapshot;
-    throw error;
   }
 }
 

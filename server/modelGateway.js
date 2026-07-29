@@ -79,32 +79,60 @@ async function runModel(options) {
 }
 
 async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt }) {
-  const result = await executeModel({
-    db,
-    context,
-    request,
-    invoke,
-    now,
-    onSuccessfulAttempt,
-    persistAttempt: () => persistDatabase(db)
-  });
   db.aiCostLogs ||= [];
-  db.aiCostLogs.unshift({
-    id: id("cost"),
-    invocationId: result.invocationId || "",
-    projectId: context.projectId || "",
-    taskType: context.taskType || "",
-    modelName: result.model.modelName,
-    provider: result.model.provider,
-    tokens: result.usage?.total_tokens ?? result.usage?.tokens ?? 0,
-    cost: result.cost ?? 0,
-    createdAt: new Date().toISOString()
-  });
+  let result;
+  try {
+    result = await executeModel({
+      db,
+      context,
+      request,
+      invoke,
+      now,
+      onSuccessfulAttempt,
+      persistAttempt: () => persistDatabase(db)
+    });
+  } catch (error) {
+    if (error?.recordModelAttempt === true && error?.invocationId && error?.executedModel) {
+      db.aiCostLogs.unshift(costLogFromAttempt(
+        context,
+        error.invocationId,
+        error.executedModel,
+        error.attemptResponse
+      ));
+      await persistDatabase(db);
+    }
+    throw error;
+  }
+  db.aiCostLogs.unshift(costLogFromAttempt(context, result.invocationId, result.model, {
+    usage: result.usage,
+    cost: result.cost
+  }));
   await persistDatabase(db);
   return result;
 }
 
-async function buildModelResult({ taskType, input, systemContext, userPrompt, parameters, model }) {
+function costLogFromAttempt(context, invocationId, model, response = {}) {
+  const tokens = response?.usage?.total_tokens ?? response?.usage?.tokens ?? 0;
+  const derivedCost = Number(((tokens / 1000) * Number(model.unitCost || 0)).toFixed(4));
+  return {
+    id: id("cost"),
+    invocationId: invocationId || "",
+    parentInvocationId: context.parentInvocationId || "",
+    rootInvocationId: context.rootInvocationId || context.parentInvocationId || invocationId || "",
+    projectId: context.projectId || "",
+    taskType: context.taskType || "",
+    modelName: model.modelName,
+    provider: model.provider,
+    tokens,
+    cost: response?.cost ?? response?.usage?.cost ?? derivedCost,
+    createdAt: new Date().toISOString()
+  };
+}
+
+async function buildModelResult({
+  taskType, input, systemContext, userPrompt, parameters, model,
+  parseOutput = true, providerTransport
+}) {
   const route = model
     ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
     : routeFor(taskType);
@@ -116,9 +144,18 @@ async function buildModelResult({ taskType, input, systemContext, userPrompt, pa
   let actualTokens = null;
   let source = "mock";
 
-  if (providerStatus.mode === "real-ready") {
+  if (providerStatus.mode === "real-ready" || providerTransport?.fetchImpl) {
     // 真实模式下调用失败不再静默回退 Mock：直接抛错，由调用方（job）标记失败。
-    const real = await callRealModel({ route, taskType, input, systemContext, userPrompt, parameters });
+    const real = await callRealModel({
+      route,
+      taskType,
+      input,
+      systemContext,
+      userPrompt,
+      parameters,
+      parseOutput,
+      ...(providerTransport || {})
+    });
     output = real.output;
     actualTokens = real.usage?.total_tokens ?? null;
     runtime = { ...providerStatus, message: "已调用真实模型" };
@@ -151,6 +188,7 @@ async function callRealModel({
   systemContext,
   userPrompt,
   parameters,
+  parseOutput = true,
   fetchImpl = fetch,
   providerApiKey,
   providerBaseUrl
@@ -199,7 +237,8 @@ async function callRealModel({
   }
   const content = payload.choices?.[0]?.message?.content;
   if (!content) throw new Error("模型没有返回内容");
-  return { output: parseJsonObject(content), usage: payload.usage };
+  const boundedContent = String(content).slice(0, 12000);
+  return { output: parseOutput ? parseJsonObject(boundedContent) : boundedContent, usage: payload.usage };
 }
 
 function gatewayParameters(taskType, parameters = {}) {
