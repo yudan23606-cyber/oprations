@@ -104,7 +104,7 @@ async function runResolvedModel({ db, context, request, invoke, now, persistData
   return result;
 }
 
-async function buildModelResult({ taskType, input, systemContext, model }) {
+async function buildModelResult({ taskType, input, systemContext, userPrompt, parameters, model }) {
   const route = model
     ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
     : routeFor(taskType);
@@ -118,7 +118,7 @@ async function buildModelResult({ taskType, input, systemContext, model }) {
 
   if (providerStatus.mode === "real-ready") {
     // 真实模式下调用失败不再静默回退 Mock：直接抛错，由调用方（job）标记失败。
-    const real = await callRealModel({ route, taskType, input, systemContext });
+    const real = await callRealModel({ route, taskType, input, systemContext, userPrompt, parameters });
     output = real.output;
     actualTokens = real.usage?.total_tokens ?? null;
     runtime = { ...providerStatus, message: "已调用真实模型" };
@@ -149,6 +149,8 @@ async function callRealModel({
   taskType,
   input,
   systemContext,
+  userPrompt,
+  parameters,
   fetchImpl = fetch,
   providerApiKey,
   providerBaseUrl
@@ -159,8 +161,9 @@ async function callRealModel({
   if (!apiKey) throw new Error(`${provider} API Key 未配置`);
   if (!baseUrl) throw new Error(`${provider} Base URL 未配置`);
 
+  const safeParameters = gatewayParameters(taskType, parameters);
   const controller = new AbortController();
-  const timeoutHandle = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutHandle = setTimeout(() => controller.abort(), safeParameters.timeoutMs);
   let response;
   try {
     response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -171,11 +174,11 @@ async function callRealModel({
       },
       body: JSON.stringify({
         model: route.modelName || defaultModelForProvider(provider),
-        temperature: taskType === "风险审核" ? 0.2 : 0.75,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        temperature: safeParameters.temperature,
+        max_tokens: safeParameters.maxTokens,
         messages: [
           { role: "system", content: systemContext || systemPromptForTask(taskType) },
-          { role: "user", content: userPromptForTask(taskType, input) }
+          { role: "user", content: typeof userPrompt === "string" ? userPrompt : userPromptForTask(taskType, input) }
         ],
         response_format: { type: "json_object" }
       }),
@@ -183,7 +186,7 @@ async function callRealModel({
     });
   } catch (error) {
     if (error.name === "AbortError") {
-      throw new Error(`${provider} 模型调用超时（超过 ${REQUEST_TIMEOUT_MS / 1000} 秒）`);
+      throw new Error(`${provider} 模型调用超时（超过 ${safeParameters.timeoutMs / 1000} 秒）`);
     }
     throw error;
   } finally {
@@ -197,6 +200,22 @@ async function callRealModel({
   const content = payload.choices?.[0]?.message?.content;
   if (!content) throw new Error("模型没有返回内容");
   return { output: parseJsonObject(content), usage: payload.usage };
+}
+
+function gatewayParameters(taskType, parameters = {}) {
+  const supplied = parameters && typeof parameters === "object" ? parameters : {};
+  const defaultTemperature = taskType === "风险审核" ? 0.2 : 0.75;
+  const temperature = Number.isFinite(supplied.temperature)
+    && supplied.temperature >= 0 && supplied.temperature <= 2
+    ? supplied.temperature
+    : defaultTemperature;
+  const maxTokens = Number.isInteger(supplied.maxTokens) && supplied.maxTokens > 0
+    ? Math.min(supplied.maxTokens, 16000)
+    : MAX_OUTPUT_TOKENS;
+  const timeoutMs = Number.isInteger(supplied.timeoutMs) && supplied.timeoutMs >= 1000
+    ? Math.min(supplied.timeoutMs, 120000)
+    : REQUEST_TIMEOUT_MS;
+  return { temperature, maxTokens, timeoutMs };
 }
 
 function systemPromptForTask(taskType) {

@@ -14,6 +14,30 @@ function invalidAccount(message) {
   return error;
 }
 
+function refreshExecutionDatabase(db, loadDatabase, mergeCollections = [
+  "aiExecutionLogs", "aiCostLogs", "characterUsageLogs"
+]) {
+  if (!db || typeof db !== "object") throw new Error("Current database is required");
+  const current = typeof loadDatabase === "function" ? loadDatabase() : db;
+  if (!current || typeof current !== "object" || typeof current.then === "function") {
+    throw new Error("Current database is required");
+  }
+  if (current === db) return db;
+  const refreshed = structuredClone(current);
+  for (const collection of mergeCollections) {
+    refreshed[collection] ||= [];
+    const knownIds = new Set(refreshed[collection].map((item) => item?.id).filter(Boolean));
+    for (const item of Array.isArray(db[collection]) ? db[collection] : []) {
+      if (!item?.id || knownIds.has(item.id)) continue;
+      refreshed[collection].push(structuredClone(item));
+      knownIds.add(item.id);
+    }
+  }
+  for (const key of Object.keys(db)) delete db[key];
+  Object.assign(db, refreshed);
+  return db;
+}
+
 function resolveWorkflowAccounts(db, projectId, platformAccountIds, legacySnapshots = []) {
   const accounts = Array.isArray(db?.platformAccounts) ? db.platformAccounts : [];
   const hasStableIds = Array.isArray(platformAccountIds);
@@ -81,23 +105,7 @@ async function executeWorkflowNode({
       ? () => db
       : readDatabase;
   const refreshCharacterState = () => {
-    const current = effectiveLoadDatabase();
-    if (!current || typeof current !== "object") throw new Error("Current database is required");
-    if (current !== db) {
-      const refreshed = structuredClone(current);
-      for (const collection of ["aiExecutionLogs", "aiCostLogs", "characterUsageLogs"]) {
-        refreshed[collection] ||= [];
-        const knownIds = new Set(refreshed[collection].map((item) => item?.id).filter(Boolean));
-        for (const item of Array.isArray(db[collection]) ? db[collection] : []) {
-          if (!item?.id || knownIds.has(item.id)) continue;
-          refreshed[collection].push(structuredClone(item));
-          knownIds.add(item.id);
-        }
-      }
-      for (const key of Object.keys(db)) delete db[key];
-      Object.assign(db, refreshed);
-    }
-    return db;
+    return refreshExecutionDatabase(db, effectiveLoadDatabase);
   };
   const persistExecutionDatabase = async () => {
     if (workflow.characterId) refreshCharacterState();
@@ -204,6 +212,7 @@ async function executeWorkflowNode({
 module.exports = {
   executeWorkflowNode,
   nodeConfigFor,
+  refreshExecutionDatabase,
   resolveWorkflowAccounts,
   validateWorkflowExecutionAccounts
 };
