@@ -21,7 +21,7 @@ const CAMERA_MOVEMENTS = Object.freeze([
   "tracking", "handheld", "crane", "orbit"
 ]);
 const REVIEW_DECISION_VALUES = Object.freeze([
-  "approve", "approved", "revise", "changes_required", "reject", "rejected"
+  "pass", "revise", "changes_required", "reject", "rejected", "uncertain"
 ]);
 const REVIEW_SEVERITY_VALUES = Object.freeze(["info", "warning", "error"]);
 

@@ -26,6 +26,7 @@ const STORYBOARD_JOB_TYPES = Object.freeze([
   "video.shot.regenerate"
 ]);
 const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
+const REVIEW_POLICY_MANUAL_CODE = "STORYBOARD_REVIEW_POLICY_MANUAL";
 
 const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
   DRAFT: new Set(["SCRIPT_GENERATING", "CANCELLED"]),
@@ -38,7 +39,9 @@ const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
   STORYBOARD_APPROVED: new Set([
     "STORYBOARD_REVIEW", "ASSET_PLANNING", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"
   ]),
-  ASSET_PLANNING: new Set(["ASSET_REVIEW", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"]),
+  ASSET_PLANNING: new Set([
+    "STORYBOARD_REVIEW", "ASSET_REVIEW", "FAILED", "CANCELLED", "AUTHORIZATION_REQUIRED"
+  ]),
   ASSET_REVIEW: new Set([
     "STORYBOARD_REVIEW", "ASSET_PLANNING", "READY_FOR_VIDEO", "FAILED", "CANCELLED",
     "AUTHORIZATION_REQUIRED"
@@ -64,6 +67,9 @@ const QUEUE_TARGET_STATUS = Object.freeze({
   "video.assets.plan": "ASSET_PLANNING",
   "video.shot.regenerate": null
 });
+const SHOT_REGEN_REVIEW_INVALIDATION_STATUSES = new Set([
+  "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "READY_FOR_VIDEO"
+]);
 
 const INSTRUCTION_STRING_FIELDS = Object.freeze([
   "note", "focus", "tone", "style", "language", "audience", "callToAction", "shotGuidance"
@@ -81,6 +87,12 @@ const SAFE_JOB_REASONS = new Set([
 function errorWithStatus(message, statusCode) {
   const error = new Error(message);
   error.statusCode = statusCode;
+  return error;
+}
+
+function manualReviewPolicyError() {
+  const error = errorWithStatus("Manual storyboard review is required by the effective policy.", 409);
+  error.code = REVIEW_POLICY_MANUAL_CODE;
   return error;
 }
 
@@ -233,6 +245,7 @@ function storyboardJobDto(job) {
     videoProjectId: job.videoProjectId,
     idempotencyKey: job.idempotencyKey,
     status: job.status,
+    retryCount: Number.isSafeInteger(job.retryCount) && job.retryCount >= 0 ? job.retryCount : 0,
     result: Object.keys(safeResult).length ? safeResult : null,
     error: job.status === "FAILED" ? "Storyboard job failed safely." : "",
     createdAt: job.createdAt,
@@ -267,9 +280,21 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
   const idempotencyKey = stableIdempotencyKey(type, snapshot);
   const jobs = collection(db, "jobs");
   const duplicate = jobs.find((item) => item.type === type && item.idempotencyKey === idempotencyKey);
-  if (duplicate) return storyboardJobDto(duplicate);
-
   const targetStatus = QUEUE_TARGET_STATUS[type];
+  if (duplicate) {
+    if (duplicate.status !== "FAILED") return storyboardJobDto(duplicate);
+    if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
+    Object.assign(duplicate, {
+      payload: { context: snapshot, input: sanitizedInput, actorId: actor.id || "" },
+      status: "QUEUED",
+      retryCount: (Number.isSafeInteger(duplicate.retryCount) ? duplicate.retryCount : 0) + 1,
+      result: null,
+      error: "",
+      updatedAt: new Date().toISOString()
+    });
+    return storyboardJobDto(duplicate);
+  }
+
   if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
   const now = new Date().toISOString();
   const job = {
@@ -280,6 +305,7 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
     idempotencyKey,
     payload: { context: snapshot, input: sanitizedInput, actorId: actor.id || "" },
     status: "QUEUED",
+    retryCount: 0,
     result: null,
     error: "",
     createdAt: now,
@@ -418,6 +444,16 @@ function effectiveReviewPolicy(db, videoProject, snapshot) {
   return saved === "ai_auto" && current === "ai_auto" ? "ai_auto" : "manual";
 }
 
+function assertAutoReviewPolicy(job, dependencies, currentDb) {
+  const state = liveJobState(job, {
+    ...dependencies,
+    readDatabase: () => currentDb || dependencies.readDatabase()
+  });
+  if (effectiveReviewPolicy(state.db, state.videoProject, state.snapshot) !== "ai_auto") {
+    throw manualReviewPolicyError();
+  }
+}
+
 function executionContext(state, dependencies, patch = {}) {
   return {
     projectId: state.videoProject.projectId,
@@ -525,8 +561,7 @@ function reviewOutcome(output) {
   if (!validated) {
     return { outcome: "uncertain", reason: "AI storyboard review was uncertain; manual review is required." };
   }
-  if (output?.outcome === "pass" || output?.reviewOutcome === "pass"
-    || output?.decision === "pass" || output?.decision === "approve" || output?.decision === "approved") {
+  if (output.decision === "pass") {
     return { outcome: "pass", reason: "AI storyboard review passed." };
   }
   if (output?.decision === "reject" || output?.decision === "rejected") {
@@ -571,6 +606,11 @@ function holdForManualReview(job, dependencies, reason) {
 function applyReviewResult(job, dependencies, result) {
   return dependencies.transaction((db) => {
     const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    if (effectiveReviewPolicy(db, state.videoProject, state.snapshot) !== "ai_auto") {
+      const reason = "Manual storyboard review is required by the effective policy.";
+      state.videoProject.storyboardReviewReason = reason;
+      return { outcome: "manual", reason };
+    }
     const decision = reviewOutcome(result.output);
     collection(db, "storyboardReviews").push(safeReviewRecord(
       result.output, state, result.invocationId
@@ -605,6 +645,9 @@ function applyShotResult(job, dependencies, result) {
       current.id,
       state.actor
     );
+    if (SHOT_REGEN_REVIEW_INVALIDATION_STATUSES.has(state.videoProject.status)) {
+      transitionVideoProjectStatus(state.videoProject, "STORYBOARD_REVIEW", state.actor);
+    }
     return { shotId: shot.id, shotVersionId: version.id };
   });
 }
@@ -778,7 +821,15 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
       result = applyStoryboardResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.storyboard.review") {
       const invoked = await invokeStoryboardNode(
-        activeJob, dependencies, "storyboard_review", activeJob.payload?.input || {}
+        activeJob,
+        dependencies,
+        "storyboard_review",
+        activeJob.payload?.input || {},
+        {
+          beforeProviderInvocation: ({ db } = {}) => assertAutoReviewPolicy(
+            activeJob, dependencies, db
+          )
+        }
       );
       result = applyReviewResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.assets.plan") {
@@ -799,6 +850,16 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
       error: ""
     });
   } catch (error) {
+    if (error?.code === REVIEW_POLICY_MANUAL_CODE) {
+      result = holdForManualReview(
+        activeJob, dependencies, "Manual storyboard review is required by the effective policy."
+      );
+      return patchStoredJob(dependencies, activeJob, {
+        status: "SUCCEEDED",
+        result: structuredClone(result),
+        error: ""
+      });
+    }
     recordProcessingFailure(activeJob, dependencies, error);
     throw errorWithStatus("Storyboard job failed safely.", Number(error?.statusCode) || 500);
   }

@@ -274,6 +274,7 @@ test("manual storyboard generation stops in review while ai_auto queues the vali
 test("ai_auto advances only a validated pass and holds reject or uncertain output in visible review", async () => {
   for (const [decision, expectedStatus, reason] of [
     ["pass", "ASSET_PLANNING", "passed"],
+    ["approve", "STORYBOARD_REVIEW", "uncertain"],
     ["reject", "STORYBOARD_REVIEW", "rejected"],
     ["uncertain", "STORYBOARD_REVIEW", "uncertain"]
   ]) {
@@ -328,6 +329,31 @@ test("manual or newly stricter current policy blocks AI review without silently 
     assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
     assert.match(db.videoProjects[0].storyboardReviewReason, /manual/i);
   }
+});
+
+test("re-resolves live review policy immediately before provider invocation", async () => {
+  const db = storyboardDatabase({ policy: "ai_auto" });
+  queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+  let providerInvocations = 0;
+
+  const result = await processStoryboardJob(db.jobs[0], dependenciesFor(db,
+    async (_executionDb, executionContext) => {
+      db.storyboardReviewPolicies[0].policy = "manual";
+      executionContext.beforeProviderInvocation({ db });
+      providerInvocations += 1;
+      return {
+        invocationId: "must-not-run",
+        output: { decision: "pass", summary: "pass", referenceIds: ["script-v1"], issues: [] }
+      };
+    }));
+
+  assert.equal(result.status, "SUCCEEDED");
+  assert.equal(result.result.outcome, "manual");
+  assert.equal(providerInvocations, 0);
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+  assert.match(db.videoProjects[0].storyboardReviewReason, /manual|policy/i);
+  assert.equal(db.storyboardReviews.length, 0);
+  assert.equal(db.jobs.filter((job) => job.type === "video.assets.plan").length, 0);
 });
 
 test("review timeout, fallback exhaustion, or malformed output fails closed with a sanitized visible reason", async () => {
@@ -402,6 +428,94 @@ test("failed shot regeneration mutates neither the target nor successful sibling
   assert.deepEqual(db.storyboards[0], before.board);
   assert.equal(db.jobs[0].status, "FAILED");
   assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+});
+
+test("successful shot regeneration invalidates downstream readiness and old asset confirmations", async () => {
+  const db = storyboardDatabase({ status: "READY_FOR_VIDEO" });
+  db.assetCandidates.push({
+    id: "candidate-shot-b", projectId: "project-a", videoProjectId: "video-a",
+    storyboardId: "storyboard-a", shotId: "shot-b", shotVersionId: "shot-b-v1",
+    status: "active", confirmationStatus: "confirmed"
+  });
+  db.assetConfirmations.push({
+    id: "confirmation-shot-b", shotId: "shot-b", shotVersionId: "shot-b-v1", status: "confirmed"
+  });
+  queueStoryboardJob(db, context(), "video.shot.regenerate", { shotId: "shot-b" }, actor);
+  const siblingBefore = structuredClone(db.shots[0]);
+
+  await processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => ({
+    invocationId: "shot-b-regeneration",
+    output: {
+      shotId: "shot-b",
+      prompt: "A safer regenerated closing shot",
+      negativePrompt: "unsafe claims",
+      referenceIds: ["script-v1"]
+    }
+  })));
+
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+  assert.equal(db.storyboards[0].revision, 2);
+  assert.notEqual(db.shots[1].currentVersionId, "shot-b-v1");
+  assert.deepEqual(db.shots[0], siblingBefore);
+  assert.equal(db.assetCandidates[0].confirmationStatus, "needs_reconfirmation");
+  assert.equal(db.assetConfirmations[0].status, "needs_reconfirmation");
+});
+
+test("explicitly retries a FAILED node/version once while passive redelivery stays idempotent", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  const originalId = db.jobs[0].id;
+  const originalKey = db.jobs[0].idempotencyKey;
+  let providerInvocations = 0;
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async (executionDb) => {
+    providerInvocations += 1;
+    executionDb.aiExecutionLogs.push({ id: "failed-delivery", status: "failed" });
+    throw new Error("temporary provider failure");
+  })));
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(db.videoProjects[0].status, "FAILED");
+
+  const passive = await processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+    providerInvocations += 1;
+  }));
+  assert.equal(passive.status, "FAILED");
+  assert.equal(providerInvocations, 1);
+
+  const retry = queueStoryboardJob(
+    db, context(), "video.script.generate", { instructions: { tone: "safer retry" } }, actor
+  );
+  assert.equal(retry.id, originalId);
+  assert.equal(retry.idempotencyKey, originalKey);
+  assert.equal(retry.status, "QUEUED");
+  assert.equal(db.jobs[0].retryCount, 1);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_GENERATING");
+
+  const duplicateRetry = queueStoryboardJob(
+    db, context(), "video.script.generate", { instructions: { tone: "safer retry" } }, actor
+  );
+  assert.equal(duplicateRetry.id, originalId);
+  assert.equal(db.jobs[0].retryCount, 1);
+
+  const completed = await processStoryboardJob(db.jobs[0], dependenciesFor(db, async (executionDb) => {
+    providerInvocations += 1;
+    executionDb.aiExecutionLogs.push({ id: "successful-retry", status: "success" });
+    return {
+      invocationId: "successful-retry",
+      output: {
+        title: "Launch", totalDurationSeconds: 30, referenceIds: ["video-a"],
+        scenes: [{
+          sequence: 1, narration: "Launch safely", durationSeconds: 30,
+          characterIds: ["character-primary"]
+        }]
+      }
+    };
+  }));
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(providerInvocations, 2);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  assert.equal(db.scriptVersions.length, 1);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
 });
 
 test("asset planning revalidates queued shot versions, routes and ranks without duplicate versions or candidates", async () => {

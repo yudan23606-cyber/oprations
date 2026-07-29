@@ -83,6 +83,14 @@ async function runStoryboardRepair(options) {
           prompt: `${prompt.userPrompt}\n\n${malformedSuffix}`,
           parameters: { ...boundParameters(liveResolution.parameters), retryCount: 0 }
         });
+        if (typeof context.beforeProviderInvocation === "function") {
+          await context.beforeProviderInvocation({
+            db,
+            state: current,
+            nodeType,
+            selectedModel: liveModel
+          });
+        }
       } catch (error) {
         error.stopModelExecution = true;
         throw error;

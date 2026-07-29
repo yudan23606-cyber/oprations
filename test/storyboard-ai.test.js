@@ -136,7 +136,7 @@ function validOutputs() {
       rankings: [{ candidateId: "candidate-menu", rank: 1, score: 0.9, reason: "Matches the menu shot" }]
     },
     storyboard_review: {
-      decision: "approve",
+      decision: "pass",
       summary: "The menu storyboard is grounded.",
       referenceIds: ["source-menu"],
       issues: [{ severity: "info", shotId: "shot-menu", message: "Menu detail is clear." }]
@@ -148,6 +148,22 @@ test("validates consumer-grounded JSON for all six nodes", () => {
   for (const [nodeType, output] of Object.entries(validOutputs())) {
     assert.deepEqual(validateStoryboardOutput(nodeType, output, validationContext()), output);
   }
+});
+
+test("accepts exact review pass and rejects legacy approve aliases", () => {
+  const valid = validOutputs().storyboard_review;
+  assert.equal(validateStoryboardOutput("storyboard_review", valid, validationContext()).decision, "pass");
+  for (const decision of ["approve", "approved"]) {
+    assert.throws(
+      () => validateStoryboardOutput(
+        "storyboard_review", { ...valid, decision }, validationContext()
+      ),
+      /decision/i
+    );
+  }
+  assert.equal(validateStoryboardOutput(
+    "storyboard_review", { ...valid, decision: "uncertain" }, validationContext()
+  ).decision, "uncertain");
 });
 
 test("rejects invalid visual enums and total-duration mismatches", () => {
@@ -813,6 +829,70 @@ test("retries the primary then falls back with a separate sanitized log per invo
   assert.deepEqual(db.aiExecutionLogs.map((item) => item.status), ["failed", "failed", "success"]);
   assert.deepEqual(db.aiExecutionLogs.map((item) => item.modelId), attempts);
   assert.doesNotMatch(JSON.stringify(db.aiExecutionLogs), /provider-secret/);
+});
+
+test("runs the live pre-provider guard immediately before every retry invocation", async () => {
+  const db = executionDb();
+  db.workflows[0].nodeAiConfig.storyboard_review = {
+    primaryModelId: "review-model",
+    retryCount: 1
+  };
+  let guards = 0;
+  let providerInvocations = 0;
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      executionContext(db, "restaurant", {
+        beforeProviderInvocation: () => {
+          guards += 1;
+          if (guards === 2) {
+            const error = new Error("review policy now requires manual review");
+            error.code = "STORYBOARD_REVIEW_POLICY_MANUAL";
+            throw error;
+          }
+        }
+      }),
+      "storyboard_review",
+      {},
+      async () => {
+        providerInvocations += 1;
+        throw new Error("temporary provider failure");
+      }
+    ),
+    (error) => error.code === "STORYBOARD_REVIEW_POLICY_MANUAL"
+  );
+  assert.equal(guards, 2);
+  assert.equal(providerInvocations, 1);
+});
+
+test("runs the live pre-provider guard before a malformed-output repair invocation", async () => {
+  const db = executionDb();
+  let guards = 0;
+  let providerInvocations = 0;
+  await assert.rejects(
+    executeStoryboardNode(
+      db,
+      executionContext(db, "restaurant", {
+        beforeProviderInvocation: () => {
+          guards += 1;
+          if (guards === 2) {
+            const error = new Error("review policy now requires manual review");
+            error.code = "STORYBOARD_REVIEW_POLICY_MANUAL";
+            throw error;
+          }
+        }
+      }),
+      "storyboard_review",
+      {},
+      async () => {
+        providerInvocations += 1;
+        return { output: '{"decision":' };
+      }
+    ),
+    (error) => error.code === "STORYBOARD_REVIEW_POLICY_MANUAL"
+  );
+  assert.equal(guards, 2);
+  assert.equal(providerInvocations, 1);
 });
 
 test("repairs malformed JSON exactly once and logs repair separately", async () => {

@@ -261,6 +261,14 @@ async function executeStoryboardNode(db, context = {}, nodeType, input = {}, inv
             prompt: prompt.userPrompt,
             parameters: boundModelParameters(resolved.parameters)
           });
+          if (typeof context.beforeProviderInvocation === "function") {
+            await context.beforeProviderInvocation({
+              db,
+              state: live,
+              nodeType,
+              selectedModel: liveModel
+            });
+          }
         } catch (error) {
           error.stopModelExecution = true;
           throw error;
@@ -602,7 +610,7 @@ function structuredMockOutput(state, nodeType) {
     };
   }
   return {
-    decision: "approve",
+    decision: "pass",
     summary: `Storyboard review for ${topic}`,
     referenceIds,
     issues: []
