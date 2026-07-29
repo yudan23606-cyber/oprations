@@ -110,6 +110,63 @@ function dependenciesFor(db, executeStoryboardNode) {
   };
 }
 
+function configureRecoveryModel(db, nodeTypes) {
+  db.aiModels = [];
+  db.workflows[0].nodeAiConfig = {};
+  for (const nodeType of nodeTypes) {
+    const modelId = `${nodeType}-recovery-model`;
+    db.aiModels.push({
+      id: modelId,
+      provider: "test",
+      modelName: modelId,
+      status: "active",
+      capabilities: nodeType === "storyboard_review" ? ["review"] : ["text_generation"]
+    });
+    db.workflows[0].nodeAiConfig[nodeType] = { primaryModelId: modelId, retryCount: 0 };
+  }
+}
+
+function failFirstSucceededJobCommit(db, executeStoryboardNode) {
+  const dependencies = dependenciesFor(db, executeStoryboardNode);
+  let failed = false;
+  dependencies.transaction = (mutator) => {
+    const draft = structuredClone(db);
+    const result = mutator(draft);
+    const newlySucceeded = draft.jobs.some((job) => job.status === "SUCCEEDED"
+      && db.jobs.find((stored) => stored.id === job.id)?.status !== "SUCCEEDED");
+    if (!failed && newlySucceeded) {
+      failed = true;
+      throw new Error("final job persistence unavailable");
+    }
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, draft);
+    return result;
+  };
+  return dependencies;
+}
+
+function recoverableExecutor(counter, outputFor) {
+  return async (executionDb, executionContext, nodeType) => {
+    counter.count += 1;
+    const invocationId = `${nodeType}-${executionContext.currentShotId || "project"}-${counter.count}`;
+    const output = outputFor(nodeType, executionContext);
+    await executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: {
+        modelId: `${nodeType}-recovery-model`,
+        configSource: "node",
+        routeSlot: "primary"
+      }
+    });
+    executionDb.aiExecutionLogs.push({ id: `execution-${invocationId}`, invocationId, status: "success" });
+    executionDb.aiCostLogs.push({ id: `cost-${invocationId}`, invocationId, cost: 0.03 });
+    return { invocationId, output };
+  };
+}
+
 test("exports exactly the five M3 storyboard job types", () => {
   assert.deepEqual(STORYBOARD_JOB_TYPES, [
     "video.script.generate",
@@ -636,6 +693,198 @@ test("reuses a durably completed provider result when only the domain transactio
   assert.equal(db.scriptVersions.length, 1);
   assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
   assert.doesNotMatch(JSON.stringify(completed), /providerResult|checkpoint|A safe launch/i);
+});
+
+test("script completion rolls back its version when the atomic SUCCEEDED commit fails", async () => {
+  const db = database();
+  configureRecoveryModel(db, ["video_script"]);
+  const queued = queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  const counter = { count: 0 };
+  const dependencies = failFirstSucceededJobCommit(db, recoverableExecutor(counter, () => ({
+    title: "Launch",
+    totalDurationSeconds: 30,
+    referenceIds: ["video-a"],
+    scenes: [{
+      sequence: 1,
+      narration: "A safe launch",
+      durationSeconds: 30,
+      characterIds: ["character-primary"]
+    }]
+  })));
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(db.scriptVersions.length, 0);
+  assert.equal(db.videoProjects[0].currentScriptVersionId, null);
+  assert.equal(counter.count, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+
+  const retry = queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(counter.count, 1);
+  assert.equal(db.scriptVersions.length, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+});
+
+test("storyboard completion rolls back generated shots when the atomic SUCCEEDED commit fails", async () => {
+  const db = database();
+  Object.assign(db.videoProjects[0], {
+    status: "SCRIPT_READY",
+    currentScriptVersionId: "script-v1",
+    reviewPolicySnapshot: "manual"
+  });
+  db.scriptVersions.push({
+    id: "script-v1",
+    videoProjectId: "video-a",
+    version: 1,
+    title: "Launch",
+    totalDurationSeconds: 30,
+    narration: "Launch safely"
+  });
+  configureRecoveryModel(db, ["storyboard_generate"]);
+  const queued = queueStoryboardJob(db, context(), "video.storyboard.generate", {}, actor);
+  const counter = { count: 0 };
+  const dependencies = failFirstSucceededJobCommit(db, recoverableExecutor(counter, () => ({
+    totalDurationSeconds: 30,
+    referenceIds: ["script-v1"],
+    shots: [{
+      visualType: "ai_video",
+      durationSeconds: 30,
+      transition: "cut",
+      description: "Launch",
+      characterBindings: [{ role: "primary", characterId: "character-primary" }]
+    }]
+  })));
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.equal(db.videoProjects[0].storyboardId, null);
+  assert.equal(db.storyboards.length, 0);
+  assert.equal(db.shots.length, 0);
+  assert.equal(db.shotVersions.length, 0);
+  assert.equal(counter.count, 1);
+
+  const retry = queueStoryboardJob(db, context(), "video.storyboard.generate", {}, actor);
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(counter.count, 1);
+  assert.equal(db.storyboards.length, 1);
+  assert.equal(db.shotVersions.length, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+});
+
+test("shot regeneration completion rolls back its version when the atomic SUCCEEDED commit fails", async () => {
+  const db = storyboardDatabase({ status: "READY_FOR_VIDEO" });
+  configureRecoveryModel(db, ["shot_prompt_generate"]);
+  const queued = queueStoryboardJob(
+    db, context(), "video.shot.regenerate", { shotId: "shot-b" }, actor
+  );
+  const counter = { count: 0 };
+  const dependencies = failFirstSucceededJobCommit(db, recoverableExecutor(counter, () => ({
+    shotId: "shot-b",
+    prompt: "A safer regenerated closing shot",
+    negativePrompt: "unsafe claims",
+    referenceIds: ["script-v1"]
+  })));
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.equal(db.shots[1].currentVersionId, "shot-b-v1");
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-b").length, 1);
+  assert.equal(db.storyboards[0].revision, 1);
+  assert.equal(counter.count, 1);
+
+  const retry = queueStoryboardJob(
+    db, context(), "video.shot.regenerate", { shotId: "shot-b" }, actor
+  );
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(counter.count, 1);
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-b").length, 2);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+});
+
+test("review completion rolls back its decision and queued asset job when the atomic commit fails", async () => {
+  const db = storyboardDatabase({ policy: "ai_auto" });
+  configureRecoveryModel(db, ["storyboard_review"]);
+  const queued = queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+  const counter = { count: 0 };
+  const dependencies = failFirstSucceededJobCommit(db, recoverableExecutor(counter, () => ({
+    decision: "pass",
+    summary: "The storyboard passes review.",
+    referenceIds: ["script-v1"],
+    issues: []
+  })));
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.equal(db.storyboardReviews.length, 0);
+  assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 0);
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
+  assert.equal(counter.count, 1);
+
+  const retry = queueStoryboardJob(db, context(), "video.storyboard.review", {}, actor);
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(counter.count, 1);
+  assert.equal(db.storyboardReviews.length, 1);
+  assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+});
+
+test("asset-plan completion resumes applied stages when its atomic final commit fails", async () => {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  configureRecoveryModel(db, ["shot_route"]);
+  const queued = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  const counter = { count: 0 };
+  const dependencies = failFirstSucceededJobCommit(db, recoverableExecutor(
+    counter,
+    (_nodeType, executionContext) => ({
+      shotId: executionContext.currentShotId,
+      visualType: "ai_video",
+      durationSeconds: 15,
+      transition: "cut"
+    })
+  ));
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(counter.count, 2);
+  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  assert.equal(db.aiCostLogs.length, 2);
+
+  const retry = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  assert.equal(retry.id, queued.id);
+  assert.equal(retry.idempotencyKey, queued.idempotencyKey);
+  const completed = await processStoryboardJob(db.jobs[0], dependencies);
+
+  assert.equal(completed.status, "SUCCEEDED");
+  assert.equal(counter.count, 2);
+  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  assert.equal(db.aiCostLogs.length, 2);
+  assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
 });
 
 test("a manual policy drift blocks a cached AI pass before recovery commit", async () => {

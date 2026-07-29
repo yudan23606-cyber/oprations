@@ -483,12 +483,21 @@ function assertAssetPlanOwnedProgress(db, stored, videoProject) {
   if (board.revision !== Number(snapshot.storyboardRevision) + appliedRoutes) drift();
 }
 
-function patchStoredJob(dependencies, job, patch) {
+function completeStoredJob(state, result) {
+  Object.assign(state.stored, {
+    status: "SUCCEEDED",
+    result: structuredClone(result || {}),
+    providerResultCheckpoints: [],
+    error: "",
+    updatedAt: new Date().toISOString()
+  });
+  return storyboardJobDto(state.stored);
+}
+
+function completeAppliedJob(job, dependencies, result) {
   return dependencies.transaction((db) => {
-    const stored = storedJob(db, job);
-    if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
-    Object.assign(stored, patch, { updatedAt: new Date().toISOString() });
-    return storyboardJobDto(stored);
+    const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
+    return completeStoredJob(state, result);
   });
 }
 
@@ -700,7 +709,7 @@ function applyScriptResult(job, dependencies, result) {
     );
     const domainResult = { scriptVersionId: confirmed.id };
     markProviderCheckpointApplied(state, "video_script", "", result, domainResult);
-    return domainResult;
+    return completeStoredJob(state, domainResult);
   });
 }
 
@@ -726,7 +735,7 @@ function applyStoryboardResult(job, dependencies, result) {
     }
     const domainResult = { storyboardId: board.id, reviewPolicy: policy };
     markProviderCheckpointApplied(state, "storyboard_generate", "", result, domainResult);
-    return domainResult;
+    return completeStoredJob(state, domainResult);
   });
 }
 
@@ -779,7 +788,7 @@ function holdForManualReview(job, dependencies, reason) {
   return dependencies.transaction((db) => {
     const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
     state.videoProject.storyboardReviewReason = reason;
-    return { outcome: "manual", reason };
+    return completeStoredJob(state, { outcome: "manual", reason });
   });
 }
 
@@ -791,7 +800,7 @@ function applyReviewResult(job, dependencies, result) {
       state.videoProject.storyboardReviewReason = reason;
       const domainResult = { outcome: "manual", reason };
       markProviderCheckpointApplied(state, "storyboard_review", "", result, domainResult);
-      return domainResult;
+      return completeStoredJob(state, domainResult);
     }
     const decision = reviewOutcome(result.output);
     collection(db, "storyboardReviews").push(safeReviewRecord(
@@ -810,7 +819,7 @@ function applyReviewResult(job, dependencies, result) {
     }
     const domainResult = { outcome: decision.outcome, reason: decision.reason };
     markProviderCheckpointApplied(state, "storyboard_review", "", result, domainResult);
-    return domainResult;
+    return completeStoredJob(state, domainResult);
   });
 }
 
@@ -834,7 +843,7 @@ function applyShotResult(job, dependencies, result) {
     }
     const domainResult = { shotId: shot.id, shotVersionId: version.id };
     markProviderCheckpointApplied(state, "shot_prompt_generate", shot.id, result, domainResult);
-    return domainResult;
+    return completeStoredJob(state, domainResult);
   });
 }
 
@@ -964,11 +973,11 @@ async function processAssetPlan(job, dependencies) {
       if (!ranked.appliedResult) applyAssetRank(job, dependencies, liveShot.id, ranked.result);
     }
   }
-  dependencies.transaction((db) => {
+  return dependencies.transaction((db) => {
     const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
     transitionVideoProjectStatus(state.videoProject, "ASSET_REVIEW", state.actor);
+    return completeStoredJob(state, { shots: planned });
   });
-  return { shots: planned };
 }
 
 function authorizationFailure(error) {
@@ -1008,24 +1017,28 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
   const claim = claimStoryboardJob(job, dependencies);
   if (claim.completed) return claim.completed;
   const activeJob = claim.job;
-  let result;
+  let completed;
   try {
     const initial = liveJobState(activeJob, dependencies);
     if (activeJob.type === "video.storyboard.review"
       && effectiveReviewPolicy(initial.db, initial.videoProject, initial.snapshot) !== "ai_auto") {
-      result = holdForManualReview(
+      completed = holdForManualReview(
         activeJob, dependencies, "Manual storyboard review is required by the effective policy."
       );
     } else if (activeJob.type === "video.script.generate") {
       const invoked = await invokeStoryboardNode(
         activeJob, dependencies, "video_script", activeJob.payload?.input || {}
       );
-      result = invoked.appliedResult ?? applyScriptResult(activeJob, dependencies, invoked.result);
+      completed = invoked.appliedResult
+        ? completeAppliedJob(activeJob, dependencies, invoked.appliedResult)
+        : applyScriptResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.storyboard.generate") {
       const invoked = await invokeStoryboardNode(
         activeJob, dependencies, "storyboard_generate", activeJob.payload?.input || {}
       );
-      result = invoked.appliedResult ?? applyStoryboardResult(activeJob, dependencies, invoked.result);
+      completed = invoked.appliedResult
+        ? completeAppliedJob(activeJob, dependencies, invoked.appliedResult)
+        : applyStoryboardResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.storyboard.review") {
       const invoked = await invokeStoryboardNode(
         activeJob,
@@ -1038,9 +1051,11 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
           )
         }
       );
-      result = invoked.appliedResult ?? applyReviewResult(activeJob, dependencies, invoked.result);
+      completed = invoked.appliedResult
+        ? completeAppliedJob(activeJob, dependencies, invoked.appliedResult)
+        : applyReviewResult(activeJob, dependencies, invoked.result);
     } else if (activeJob.type === "video.assets.plan") {
-      result = await processAssetPlan(activeJob, dependencies);
+      completed = await processAssetPlan(activeJob, dependencies);
     } else if (activeJob.type === "video.shot.regenerate") {
       const invoked = await invokeStoryboardNode(
         activeJob,
@@ -1049,25 +1064,16 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
         activeJob.payload?.input || {},
         { currentShotId: activeJob.payload?.context?.shotId }
       );
-      result = invoked.appliedResult ?? applyShotResult(activeJob, dependencies, invoked.result);
+      completed = invoked.appliedResult
+        ? completeAppliedJob(activeJob, dependencies, invoked.appliedResult)
+        : applyShotResult(activeJob, dependencies, invoked.result);
     }
-    return patchStoredJob(dependencies, activeJob, {
-      status: "SUCCEEDED",
-      result: structuredClone(result || {}),
-      providerResultCheckpoints: [],
-      error: ""
-    });
+    return completed;
   } catch (error) {
     if (error?.code === REVIEW_POLICY_MANUAL_CODE) {
-      result = holdForManualReview(
+      return holdForManualReview(
         activeJob, dependencies, "Manual storyboard review is required by the effective policy."
       );
-      return patchStoredJob(dependencies, activeJob, {
-        status: "SUCCEEDED",
-        result: structuredClone(result),
-        providerResultCheckpoints: [],
-        error: ""
-      });
     }
     recordProcessingFailure(activeJob, dependencies, error);
     throw errorWithStatus("Storyboard job failed safely.", Number(error?.statusCode) || 500);
