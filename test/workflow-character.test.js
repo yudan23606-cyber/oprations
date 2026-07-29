@@ -567,11 +567,13 @@ test("default M1 workflow keeps completed provider responses without usage expli
   assert.deepEqual({
     invocationId: db.aiCostLogs[0].invocationId,
     usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
     tokens: db.aiCostLogs[0].tokens,
     cost: db.aiCostLogs[0].cost
   }, {
     invocationId: db.aiExecutionLogs[0].invocationId,
     usageStatus: "unreported",
+    pricingStatus: "estimated",
     tokens: null,
     cost: null
   });
@@ -581,9 +583,64 @@ test("default M1 workflow keeps completed provider responses without usage expli
   assert.equal(db.characterUsageLogs.length, 1);
 });
 
+test("default M1 workflow records usage-only missing pricing as estimate-only", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  const result = await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "missing-pricing-gateway-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-missing-pricing", title: "Safe topic" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok"}' } }],
+            usage: { total_tokens: 100 }
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(providerCalls, 1);
+  assert.equal(result.cost, null);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedTokens: db.aiCostLogs[0].estimatedTokens,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    tokens: 100,
+    cost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
+  });
+  assert.equal(db.aiCostLogs.reduce((sum, item) => sum + Number(item.cost || 0), 0), 0);
+  assert.equal(db.characterUsageLogs.length, 1);
+});
+
 test("default M1 workflow preserves a top-level provider cost without fabricating token totals", async () => {
   const db = fixtureDb();
-  db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
 
   await executeWorkflowNode({
     db,
@@ -613,17 +670,68 @@ test("default M1 workflow preserves a top-level provider cost without fabricatin
   assert.deepEqual({
     invocationId: db.aiCostLogs[0].invocationId,
     usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
     tokens: db.aiCostLogs[0].tokens,
     cost: db.aiCostLogs[0].cost,
     estimatedCost: db.aiCostLogs[0].estimatedCost
   }, {
     invocationId: db.aiExecutionLogs[0].invocationId,
     usageStatus: "reported",
+    pricingStatus: "reported",
     tokens: null,
     cost: 0.75,
     estimatedCost: null
   });
   assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+});
+
+test("default M1 workflow honors zero and positive live unit-cost boundaries", async () => {
+  for (const { unitCost, expectedCost } of [
+    { unitCost: 0, expectedCost: 0 },
+    { unitCost: 2, expectedCost: 0.2 }
+  ]) {
+    const db = fixtureDb();
+    db.aiModels.find((item) => item.id === "consumer-model").unitCost = unitCost;
+
+    await executeWorkflowNode({
+      db,
+      workflow: characterWorkflow(),
+      workflowRunId: `unit-cost-${unitCost}-run`,
+      accountId: "consumer-account",
+      nodeKey: "content",
+      taskType: "copy",
+      capability: "text_generation",
+      input: { topic: { id: `topic-unit-cost-${unitCost}` }, platform: "wechat" },
+      providerTransport: {
+        providerApiKey: "test-key",
+        providerBaseUrl: "https://model.test/v1",
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok"}' } }],
+            usage: { total_tokens: 100 }
+          })
+        })
+      },
+      persistDatabase: () => {}
+    });
+
+    assert.equal(db.aiExecutionLogs.length, 1);
+    assert.equal(db.aiCostLogs.length, 1);
+    assert.deepEqual({
+      usageStatus: db.aiCostLogs[0].usageStatus,
+      pricingStatus: db.aiCostLogs[0].pricingStatus,
+      tokens: db.aiCostLogs[0].tokens,
+      cost: db.aiCostLogs[0].cost,
+      estimatedCost: db.aiCostLogs[0].estimatedCost
+    }, {
+      usageStatus: "reported",
+      pricingStatus: "reported",
+      tokens: 100,
+      cost: expectedCost,
+      estimatedCost: null
+    });
+  }
 });
 
 test("default M1 workflow records malformed completed responses with and without provider usage", async () => {
@@ -690,6 +798,65 @@ test("default M1 workflow records malformed completed responses with and without
     assert.equal(db.characterUsageLogs.length, 0);
     assert.doesNotMatch(JSON.stringify({ failure, logs: db.aiExecutionLogs, costs: db.aiCostLogs }), /MALFORMED_M1_RAW_SECRET/);
   }
+});
+
+test("default M1 malformed usage-only response keeps missing pricing estimate-only", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "malformed-missing-pricing-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-malformed-missing-pricing" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"secret":MALFORMED_MISSING_PRICING_RAW_SECRET}' } }],
+            usage: { total_tokens: 100 }
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  }), /model attempts failed|valid json/i);
+
+  assert.equal(providerCalls, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "failed");
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedTokens: db.aiCostLogs[0].estimatedTokens,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    tokens: 100,
+    cost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
+  });
+  assert.equal(db.characterUsageLogs.length, 0);
+  assert.doesNotMatch(
+    JSON.stringify({ logs: db.aiExecutionLogs, costs: db.aiCostLogs }),
+    /MALFORMED_MISSING_PRICING_RAW_SECRET/
+  );
 });
 
 test("default M1 workflow treats a null HTTP 200 payload as a completed unreported response", async () => {

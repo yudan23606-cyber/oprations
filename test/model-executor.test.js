@@ -649,6 +649,7 @@ test("legacy M1 real result preserves estimates while its audit marks actual usa
     tokens: 120,
     cost: 0.24,
     usageStatus: "unreported",
+    pricingStatus: "estimated",
     reportedTokens: null,
     reportedCost: null,
     estimatedTokens: 120,
@@ -666,6 +667,62 @@ test("legacy M1 real result preserves estimates while its audit marks actual usa
     cost: null,
     estimatedTokens: 120,
     estimatedCost: 0.24
+  });
+});
+
+test("default real-provider usage with missing pricing keeps the fallback projection estimate-only", async () => {
+  const result = await buildModelResult({
+    taskType: "legacy-copy",
+    input: "usage-only missing-pricing input",
+    systemContext: "system",
+    userPrompt: "usage-only missing-pricing input",
+    parseOutput: false,
+    model: model("missing-pricing-live", { provider: "test", unitCost: undefined }),
+    providerTransport: {
+      providerApiKey: "fake-key",
+      providerBaseUrl: "https://provider.invalid/v1",
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: "legacy output" } }],
+          usage: { total_tokens: 100 }
+        })
+      })
+    }
+  });
+  const response = providerResponseFromResult(result);
+  const costLog = costLogFromResult("project-legacy", result);
+
+  assert.deepEqual(result.usage, {
+    tokens: 100,
+    cost: null,
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    reportedTokens: 100,
+    reportedCost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
+  });
+  assert.deepEqual(response, {
+    output: "legacy output",
+    usage: { tokens: 100, total_tokens: 100 },
+    pricingStatus: "estimated",
+    estimatedCost: 0.001
+  });
+  assert.deepEqual({
+    usageStatus: costLog.usageStatus,
+    pricingStatus: costLog.pricingStatus,
+    tokens: costLog.tokens,
+    cost: costLog.cost,
+    estimatedTokens: costLog.estimatedTokens,
+    estimatedCost: costLog.estimatedCost
+  }, {
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    tokens: 100,
+    cost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
   });
 });
 
@@ -701,7 +758,7 @@ test("legacy M1 real result keeps cost-only provider usage separate from token e
     systemContext: "system",
     userPrompt: "cost-only live input",
     parseOutput: false,
-    model: model("cost-only-live", { provider: "test", unitCost: 2 }),
+    model: model("cost-only-live", { provider: "test", unitCost: undefined }),
     providerTransport: {
       providerApiKey: "fake-key",
       providerBaseUrl: "https://provider.invalid/v1",
@@ -721,6 +778,7 @@ test("legacy M1 real result keeps cost-only provider usage separate from token e
     tokens: 120,
     cost: 0.75,
     usageStatus: "reported",
+    pricingStatus: "reported",
     reportedTokens: null,
     reportedCost: 0.75,
     estimatedTokens: 120,
@@ -730,6 +788,7 @@ test("legacy M1 real result keeps cost-only provider usage separate from token e
     output: "legacy output",
     usage: { cost: 0.75 },
     cost: 0.75,
+    pricingStatus: "reported",
     estimatedTokens: 120
   });
   assert.deepEqual({

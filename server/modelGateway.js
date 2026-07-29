@@ -44,6 +44,7 @@ function retroDirective(input) {
 
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const MAX_OUTPUT_TOKENS = 2000;
+const DEFAULT_ESTIMATED_UNIT_COST = 0.01;
 
 function routeFor(taskType) {
   const db = readDatabase();
@@ -116,6 +117,11 @@ function costLogFromExecutionLog(log, attempt = {}, request = {}) {
   const estimatedCost = reportedCost === null
     ? attempt.estimatedCost ?? costForTokens(tokens ?? estimatedTokens, attempt.unitCost)
     : null;
+  const pricingStatus = reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   return {
     id: id("cost"),
     invocationId: log.invocationId || "",
@@ -128,6 +134,7 @@ function costLogFromExecutionLog(log, attempt = {}, request = {}) {
     tokens,
     cost: reportedCost,
     usageStatus,
+    pricingStatus,
     estimatedTokens,
     estimatedCost,
     createdAt: log.createdAt || new Date().toISOString()
@@ -148,6 +155,7 @@ function providerResponseFromResult(result) {
     return {
       output: result.output,
       usageStatus: "unreported",
+      pricingStatus: result.usage.pricingStatus,
       estimatedTokens: result.usage.estimatedTokens,
       estimatedCost: result.usage.estimatedCost
     };
@@ -167,6 +175,7 @@ function providerResponseFromResult(result) {
       ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {})
     },
     ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {}),
+    ...(result.usage?.pricingStatus ? { pricingStatus: result.usage.pricingStatus } : {}),
     ...(Number.isFinite(result.usage?.estimatedTokens)
       ? { estimatedTokens: result.usage.estimatedTokens }
       : {}),
@@ -181,7 +190,14 @@ async function buildModelResult({
   parseOutput = true, providerTransport
 }) {
   const route = model
-    ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
+    ? {
+        ...routeFor(taskType),
+        ...model,
+        taskType,
+        modelName: model.modelName,
+        provider: model.provider,
+        unitCost: model.unitCost
+      }
     : routeFor(taskType);
   const providerStatus = providerRuntimeStatus(route.provider);
   const prompt = typeof input === "string" ? input : JSON.stringify(input);
@@ -213,14 +229,22 @@ async function buildModelResult({
     output = mockOutput(taskType, input);
   }
 
-  const liveUnitCost = safeNonNegativeNumber(route.unitCost) ?? 0.01;
-  const estimatedCost = costForTokens(estimatedTokens, liveUnitCost);
+  const liveUnitCost = safeNonNegativeNumber(route.unitCost);
+  const estimatedUnitCost = liveUnitCost ?? DEFAULT_ESTIMATED_UNIT_COST;
   const reportedCost = actualCost ?? costForTokens(actualTokens, liveUnitCost);
   const usageStatus = source === "real" && actualTokens === null && reportedCost === null
     ? "unreported"
     : "reported";
+  const estimatedCost = reportedCost === null
+    ? costForTokens(actualTokens ?? estimatedTokens, estimatedUnitCost)
+    : null;
+  const pricingStatus = source !== "real" || reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   const tokens = actualTokens ?? estimatedTokens;
-  const cost = reportedCost ?? estimatedCost;
+  const cost = reportedCost ?? (source === "real" && liveUnitCost === null ? null : estimatedCost);
 
   return {
     source,
@@ -235,10 +259,11 @@ async function buildModelResult({
       tokens,
       cost,
       usageStatus,
+      pricingStatus,
       reportedTokens: usageStatus === "reported" ? (source === "real" ? actualTokens : tokens) : null,
-      reportedCost: usageStatus === "reported" ? reportedCost ?? cost : null,
+      reportedCost: usageStatus === "reported" ? (source === "real" ? reportedCost : reportedCost ?? cost) : null,
       estimatedTokens: source === "real" && actualTokens === null ? estimatedTokens : null,
-      estimatedCost: usageStatus === "unreported" ? estimatedCost : null
+      estimatedCost: source === "real" && reportedCost === null ? estimatedCost : null
     },
     output
   };
@@ -338,14 +363,20 @@ function completedProviderResponseError(error, { route, input, usage, cost }) {
   const estimatedTokens = reportedTokens === null
     ? estimateTokens(typeof input === "string" ? input : JSON.stringify(input))
     : null;
-  const estimatedCost = reportedCost === null && reportedTokens === null
-    ? costForTokens(estimatedTokens, unitCost)
+  const estimatedCost = reportedCost === null
+    ? costForTokens(reportedTokens ?? estimatedTokens, unitCost ?? DEFAULT_ESTIMATED_UNIT_COST)
     : null;
   const hasReportedUsage = Object.keys(safeUsage).length > 0;
+  const pricingStatus = reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   const attemptResponse = {
     ...(hasReportedUsage ? { usage: safeUsage } : {}),
     ...(reportedCost !== null ? { cost: reportedCost } : {}),
     ...(!hasReportedUsage && reportedCost === null ? { usageStatus: "unreported" } : {}),
+    pricingStatus,
     ...(estimatedTokens !== null ? { estimatedTokens } : {}),
     ...(estimatedCost !== null ? { estimatedCost } : {})
   };
@@ -504,27 +535,37 @@ function costLogFromResult(projectId, result) {
   const usageStatus = result.usage?.usageStatus === "unreported" ? "unreported" : "reported";
   const hasReportedTokens = Object.hasOwn(result.usage || {}, "reportedTokens");
   const hasReportedCost = Object.hasOwn(result.usage || {}, "reportedCost");
+  const tokens = usageStatus === "reported"
+    ? hasReportedTokens
+      ? safeNonNegativeNumber(result.usage?.reportedTokens)
+      : safeNonNegativeNumber(result.usage?.tokens)
+    : null;
+  const cost = usageStatus === "reported"
+    ? hasReportedCost
+      ? safeNonNegativeNumber(result.usage?.reportedCost)
+      : safeNonNegativeNumber(result.usage?.cost)
+    : null;
+  const estimatedTokens = safeNonNegativeNumber(result.usage?.estimatedTokens)
+    ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.tokens) : null);
+  const estimatedCost = safeNonNegativeNumber(result.usage?.estimatedCost)
+    ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.cost) : null);
+  const pricingStatus = cost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   return {
     id: id("cost"),
     projectId,
     taskType: result.route.taskType,
     modelName: result.route.modelName,
     provider: result.route.provider,
-    tokens: usageStatus === "reported"
-      ? hasReportedTokens
-        ? safeNonNegativeNumber(result.usage?.reportedTokens)
-        : safeNonNegativeNumber(result.usage?.tokens)
-      : null,
-    cost: usageStatus === "reported"
-      ? hasReportedCost
-        ? safeNonNegativeNumber(result.usage?.reportedCost)
-        : safeNonNegativeNumber(result.usage?.cost)
-      : null,
+    tokens,
+    cost,
     usageStatus,
-    estimatedTokens: safeNonNegativeNumber(result.usage?.estimatedTokens)
-      ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.tokens) : null),
-    estimatedCost: safeNonNegativeNumber(result.usage?.estimatedCost)
-      ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.cost) : null),
+    pricingStatus,
+    estimatedTokens,
+    estimatedCost,
     createdAt: new Date().toISOString()
   };
 }
