@@ -47,6 +47,10 @@ function ensureCollection(db, name) {
   return db[name];
 }
 
+function dto(value) {
+  return structuredClone(value);
+}
+
 function duration(value) {
   if (!Number.isInteger(value) || value < 15 || value > 180) {
     throw invalidUse("targetDurationSeconds must be an integer from 15 through 180");
@@ -77,7 +81,7 @@ function nextTimestamp(previous) {
   return new Date(Number.isFinite(prior) && prior >= now ? prior + 1 : now).toISOString();
 }
 
-function workflowForAccount(db, projectId, workflowId, accountId) {
+function workflowForAccount(db, projectId, workflowId, accountId, platform) {
   if (workflowId === undefined || workflowId === null || workflowId === "") return null;
   const targetId = requiredText(workflowId, "workflowId");
   const workflow = ensureCollection(db, "workflows")
@@ -92,6 +96,24 @@ function workflowForAccount(db, projectId, workflowId, accountId) {
   const accountIds = stableAccountIds.length ? stableAccountIds : legacyAccountIds;
   if (accountIds.length && !accountIds.includes(accountId)) {
     throw invalidUse("Workflow is not bound to the platform account");
+  }
+  if (workflow.targetPlatforms !== undefined && !Array.isArray(workflow.targetPlatforms)) {
+    throw invalidUse("Workflow target platforms are invalid");
+  }
+  const targetPlatforms = Array.isArray(workflow.targetPlatforms)
+    ? workflow.targetPlatforms.map((item) => requiredText(item, "workflow target platform"))
+    : [];
+  if (targetPlatforms.length && (targetPlatforms.length !== 1 || targetPlatforms[0] !== platform)) {
+    throw invalidUse("Workflow target platform does not match the platform account");
+  }
+  const selectedLegacySnapshots = Array.isArray(workflow.platformAccounts)
+    ? workflow.platformAccounts.filter((item) => item && item.accountId === accountId)
+    : [];
+  for (const snapshot of selectedLegacySnapshots) {
+    if (snapshot.platform !== undefined
+      && requiredText(snapshot.platform, "workflow account platform") !== platform) {
+      throw invalidUse("Workflow account platform does not match the live platform account");
+    }
   }
   return workflow;
 }
@@ -118,10 +140,26 @@ function liveCharacterAccess(db, videoProject) {
   });
 }
 
+function liveVideoProjectBinding(db, videoProject) {
+  const access = liveCharacterAccess(db, videoProject);
+  const livePlatform = requiredText(access.consumerAccount.platform, "platform account platform");
+  const storedPlatform = requiredText(videoProject.platform, "video project platform");
+  if (storedPlatform !== livePlatform) {
+    throw invalidUse("Video project platform does not match the live platform account");
+  }
+  workflowForAccount(
+    db,
+    videoProject.projectId,
+    videoProject.workflowId,
+    videoProject.platformAccountId,
+    livePlatform
+  );
+  return access;
+}
+
 function revalidateMutation(db, videoProject, actor) {
   assertProjectAccess(db, videoProject.projectId, actor);
-  workflowForAccount(db, videoProject.projectId, videoProject.workflowId, videoProject.platformAccountId);
-  return liveCharacterAccess(db, videoProject);
+  return liveVideoProjectBinding(db, videoProject);
 }
 
 function effectiveReviewPolicy(db, projectId, accountId, requestedPolicy) {
@@ -149,10 +187,11 @@ function createVideoProject(db, input = {}, actor = {}) {
     consumerAccountId: platformAccountId,
     characterId: primaryCharacterId
   });
-  if (input.platform !== undefined && requiredText(input.platform, "platform") !== access.consumerAccount.platform) {
+  const platform = requiredText(access.consumerAccount.platform, "platform account platform");
+  if (input.platform !== undefined && requiredText(input.platform, "platform") !== platform) {
     throw invalidUse("Platform account does not match the requested platform");
   }
-  const workflow = workflowForAccount(db, projectId, input.workflowId, platformAccountId);
+  const workflow = workflowForAccount(db, projectId, input.workflowId, platformAccountId, platform);
   const reviewPolicySnapshot = effectiveReviewPolicy(
     db,
     projectId,
@@ -164,6 +203,7 @@ function createVideoProject(db, input = {}, actor = {}) {
     id: id("video_project"),
     projectId,
     platformAccountId,
+    platform,
     workflowId: workflow ? workflow.id : null,
     title: requiredText(input.title, "title"),
     topic: requiredText(input.topic, "topic"),
@@ -179,10 +219,10 @@ function createVideoProject(db, input = {}, actor = {}) {
     updatedAt: now
   };
   projects.push(item);
-  return item;
+  return dto(item);
 }
 
-function getVideoProject(db, projectId, videoProjectId) {
+function findVideoProject(db, projectId, videoProjectId) {
   const ownerId = requiredText(projectId, "projectId");
   const targetId = requiredText(videoProjectId, "videoProjectId");
   usableProject(db, ownerId);
@@ -192,19 +232,27 @@ function getVideoProject(db, projectId, videoProjectId) {
   return item;
 }
 
+function getVideoProject(db, projectId, videoProjectId) {
+  const item = findVideoProject(db, projectId, videoProjectId);
+  liveVideoProjectBinding(db, item);
+  return dto(item);
+}
+
 function listVideoProjects(db, projectId, filters = {}) {
   const ownerId = requiredText(projectId, "projectId");
   usableProject(db, ownerId);
   if (filters.status !== undefined) videoStatus(filters.status);
-  return ensureCollection(db, "videoProjects").filter((item) => item.projectId === ownerId
+  const items = ensureCollection(db, "videoProjects").filter((item) => item.projectId === ownerId
     && (filters.status === undefined || item.status === filters.status)
     && (filters.platformAccountId === undefined || item.platformAccountId === filters.platformAccountId)
     && (filters.primaryCharacterId === undefined || item.primaryCharacterId === filters.primaryCharacterId)
     && (filters.workflowId === undefined || item.workflowId === filters.workflowId));
+  for (const item of items) liveVideoProjectBinding(db, item);
+  return dto(items);
 }
 
 function updateVideoProject(db, projectId, videoProjectId, patch = {}, expectedUpdatedAt, actor = {}) {
-  const item = getVideoProject(db, projectId, videoProjectId);
+  const item = findVideoProject(db, projectId, videoProjectId);
   revalidateMutation(db, item, actor);
   const expected = requiredText(expectedUpdatedAt, "expectedUpdatedAt");
   if (expected !== item.updatedAt) throw conflict("Video project update conflict");
@@ -221,11 +269,11 @@ function updateVideoProject(db, projectId, videoProjectId, patch = {}, expectedU
     updatedBy: actor.id,
     updatedAt: nextTimestamp(item.updatedAt)
   });
-  return item;
+  return dto(item);
 }
 
 function projectFromContext(db, context = {}) {
-  return getVideoProject(db, context.projectId, context.videoProjectId || context.id);
+  return findVideoProject(db, context.projectId, context.videoProjectId || context.id);
 }
 
 function scriptDetails(input) {
@@ -263,7 +311,7 @@ function createScriptVersion(db, context = {}, input = {}, actor = {}) {
     createdAt: now
   };
   versions.push(version);
-  return version;
+  return dto(version);
 }
 
 function confirmScriptVersion(db, context = {}, versionId, expectedCurrentVersionId, actor = {}) {
@@ -296,7 +344,7 @@ function confirmScriptVersion(db, context = {}, versionId, expectedCurrentVersio
   item.status = "SCRIPT_READY";
   item.updatedBy = actor.id;
   item.updatedAt = nextTimestamp(item.updatedAt);
-  return confirmed;
+  return dto(confirmed);
 }
 
 module.exports = {

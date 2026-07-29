@@ -23,6 +23,10 @@ function ensureCollection(db, name) {
   return db[name];
 }
 
+function dto(value) {
+  return structuredClone(value);
+}
+
 function activeProjectAccount(db, projectId, accountId) {
   const ownerId = requiredText(projectId, "projectId");
   const targetAccountId = requiredText(accountId, "accountId");
@@ -48,7 +52,7 @@ function getStoryboardReviewPolicy(db, projectId, accountId) {
     .find((item) => item.projectId === project.id && item.platformAccountId === account.id);
   if (existing) {
     normalizePolicy(existing.policy);
-    return existing;
+    return dto(existing);
   }
   return {
     projectId: project.id,
@@ -68,7 +72,7 @@ function updateStoryboardReviewPolicy(db, projectId, accountId, input = {}, acto
     .find((item) => item.projectId === ownerId && item.platformAccountId === account.id);
   if (existing) {
     Object.assign(existing, { policy, updatedBy: actor.id, updatedAt: now });
-    return existing;
+    return dto(existing);
   }
   const created = {
     id: id("storyboard_review_policy"),
@@ -80,7 +84,7 @@ function updateStoryboardReviewPolicy(db, projectId, accountId, input = {}, acto
     updatedAt: now
   };
   policies.push(created);
-  return created;
+  return dto(created);
 }
 
 module.exports = {

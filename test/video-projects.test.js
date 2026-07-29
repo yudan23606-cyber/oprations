@@ -39,6 +39,7 @@ function database() {
         id: "workflow-a",
         projectId: "project-a",
         platformAccountIds: ["account-a"],
+        targetPlatforms: ["douyin"],
         platformAccounts: [{ accountId: "account-a", platform: "douyin" }]
       },
       {
@@ -46,6 +47,25 @@ function database() {
         projectId: "project-a",
         platformAccountIds: ["account-a-inactive"],
         platformAccounts: []
+      },
+      {
+        id: "workflow-target-mismatch",
+        projectId: "project-a",
+        platformAccountIds: ["account-a"],
+        targetPlatforms: ["xiaohongshu"],
+        platformAccounts: [{ accountId: "account-a", platform: "douyin" }]
+      },
+      {
+        id: "workflow-legacy-platform-mismatch",
+        projectId: "project-a",
+        platformAccounts: [{ accountId: "account-a", platform: "xiaohongshu" }]
+      },
+      {
+        id: "workflow-multiple-targets",
+        projectId: "project-a",
+        platformAccountIds: ["account-a"],
+        targetPlatforms: ["douyin", "xiaohongshu"],
+        platformAccounts: [{ accountId: "account-a", platform: "douyin" }]
       },
       { id: "workflow-b", projectId: "project-b", platformAccounts: [{ accountId: "account-b", platform: "douyin" }] }
     ],
@@ -140,12 +160,76 @@ test("accepts duration boundaries and stores free title and topic without exampl
     assert.equal(item.aspectRatio, "9:16");
     assert.equal(item.targetDurationSeconds, targetDurationSeconds);
     assert.equal(item.platformAccountId, "account-a");
+    assert.equal(item.platform, "douyin");
     assert.equal(item.primaryCharacterId, "character-owned");
     assert.equal(item.status, "DRAFT");
     assert.equal(item.reviewPolicySnapshot, "manual");
     assert.equal(item.currentScriptVersionId, null);
     assert.deepEqual(db.videoProjects, [item]);
   }
+});
+
+test("derives one canonical platform and rejects missing or contradictory account and workflow platform metadata", () => {
+  const derivedDb = database();
+  const derived = createVideoProject(derivedDb, validInput({ platform: undefined }), admin);
+  assert.equal(derived.platform, "douyin");
+  assert.equal(derivedDb.videoProjects[0].platform, "douyin");
+
+  for (const workflowId of [
+    "workflow-target-mismatch",
+    "workflow-legacy-platform-mismatch",
+    "workflow-multiple-targets"
+  ]) {
+    const db = database();
+    expectStatus(() => createVideoProject(db, validInput({ workflowId }), admin), 400);
+    assert.equal(db.videoProjects.length, 0);
+  }
+
+  const missingPlatformDb = database();
+  missingPlatformDb.platformAccounts.find((account) => account.id === "account-a").platform = "";
+  expectStatus(() => createVideoProject(
+    missingPlatformDb,
+    validInput({ platform: undefined }),
+    admin
+  ), 400);
+  assert.equal(missingPlatformDb.videoProjects.length, 0);
+});
+
+test("fails every read, write, and script operation after live account platform drift", () => {
+  const db = database();
+  const item = createVideoProject(db, validInput(), admin);
+  db.platformAccounts.find((account) => account.id === "account-a").platform = "xiaohongshu";
+  const before = structuredClone({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions });
+
+  for (const run of [
+    () => getVideoProject(db, "project-a", item.id),
+    () => listVideoProjects(db, "project-a"),
+    () => updateVideoProject(db, "project-a", item.id, { title: "Blocked" }, item.updatedAt, admin),
+    () => createScriptVersion(db, context(item), { expectedCurrentVersionId: null, narration: "Blocked" }, admin)
+  ]) expectStatus(run, 400);
+
+  assert.deepEqual({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions }, before);
+});
+
+test("fails every read, write, and script operation after workflow target-platform drift", () => {
+  const db = database();
+  const item = createVideoProject(db, validInput(), admin);
+  const version = createScriptVersion(db, context(item), {
+    expectedCurrentVersionId: null,
+    narration: "Before drift"
+  }, admin);
+  db.workflows.find((workflow) => workflow.id === "workflow-a").targetPlatforms = ["xiaohongshu"];
+  const before = structuredClone({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions });
+
+  for (const run of [
+    () => getVideoProject(db, "project-a", item.id),
+    () => listVideoProjects(db, "project-a"),
+    () => updateVideoProject(db, "project-a", item.id, { title: "Blocked" }, item.updatedAt, admin),
+    () => createScriptVersion(db, context(item), { expectedCurrentVersionId: null, narration: "Blocked" }, admin),
+    () => confirmScriptVersion(db, context(item), version.id, null, admin)
+  ]) expectStatus(run, 400);
+
+  assert.deepEqual({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions }, before);
 });
 
 test("rejects durations outside 15 through 180, fractions, non-9:16 projects, and multiple account bindings", () => {
@@ -190,8 +274,10 @@ test("allows a consumer-project member to manage drafts while rejecting cross-pr
     expectedCurrentVersionId: null,
     narration: "Member draft"
   }, member);
-  assert.strictEqual(confirmScriptVersion(db, context(item), version.id, null, member), version);
-  assert.equal(item.currentScriptVersionId, version.id);
+  const confirmed = confirmScriptVersion(db, context(item), version.id, null, member);
+  assert.deepEqual(confirmed, version);
+  assert.notStrictEqual(confirmed, version);
+  assert.equal(db.videoProjects[0].currentScriptVersionId, version.id);
 
   assert.throws(() => updateVideoProject(
     db,
@@ -220,7 +306,9 @@ test("defaults account review policy to manual and allows only project admins to
     policy: "ai_auto"
   }, admin);
   assert.equal(policy.policy, "ai_auto");
-  assert.equal(getStoryboardReviewPolicy(db, "project-a", "account-a"), policy);
+  const readPolicy = getStoryboardReviewPolicy(db, "project-a", "account-a");
+  assert.deepEqual(readPolicy, policy);
+  assert.notStrictEqual(readPolicy, db.storyboardReviewPolicies[0]);
 
   const before = structuredClone(db.storyboardReviewPolicies);
   expectStatus(() => updateStoryboardReviewPolicy(db, "project-a", "account-a", {
@@ -264,11 +352,45 @@ test("lists and gets video projects only inside their owning project with useful
   const first = createVideoProject(db, validInput({ title: "First" }), admin);
   const second = createVideoProject(db, validInput({ title: "Second", status: "FAILED" }), admin);
 
-  assert.strictEqual(getVideoProject(db, "project-a", first.id), first);
+  assert.deepEqual(getVideoProject(db, "project-a", first.id), first);
+  assert.notStrictEqual(getVideoProject(db, "project-a", first.id), db.videoProjects[0]);
   assert.throws(() => getVideoProject(db, "project-b", first.id), /not found/i);
   assert.deepEqual(listVideoProjects(db, "project-a", { status: "FAILED" }), [second]);
   assert.deepEqual(listVideoProjects(db, "project-a", { platformAccountId: "account-a" }), [first, second]);
   assert.deepEqual(listVideoProjects(db, "project-b"), []);
+});
+
+test("returns defensive project, list, and policy DTOs that cannot mutate persisted records", () => {
+  const db = database();
+  const created = createVideoProject(db, validInput(), admin);
+  created.title = "Caller changed create result";
+  assert.equal(db.videoProjects[0].title, "A calm walk at dawn");
+
+  const read = getVideoProject(db, "project-a", created.id);
+  read.topic = "Caller changed read result";
+  assert.equal(db.videoProjects[0].topic, "How changing light alters a familiar street");
+
+  const listed = listVideoProjects(db, "project-a");
+  listed[0].status = "CANCELLED";
+  assert.equal(db.videoProjects[0].status, "DRAFT");
+
+  const updated = updateVideoProject(
+    db,
+    "project-a",
+    created.id,
+    { title: "Saved update" },
+    db.videoProjects[0].updatedAt,
+    admin
+  );
+  updated.title = "Caller changed update result";
+  assert.equal(db.videoProjects[0].title, "Saved update");
+
+  const policy = updateStoryboardReviewPolicy(db, "project-a", "account-a", { policy: "ai_auto" }, admin);
+  policy.policy = "manual";
+  assert.equal(db.storyboardReviewPolicies[0].policy, "ai_auto");
+  const readPolicy = getStoryboardReviewPolicy(db, "project-a", "account-a");
+  readPolicy.policy = "manual";
+  assert.equal(db.storyboardReviewPolicies[0].policy, "ai_auto");
 });
 
 test("fails closed when listing or reading video projects for a deleted consumer project", () => {
@@ -314,11 +436,11 @@ test("patch validates status and optimistic concurrency while protecting identit
   assert.equal(updated.scriptVersions, undefined);
   assert.notEqual(updated.updatedAt, firstUpdatedAt);
 
-  const beforeConflict = structuredClone(item);
+  const beforeConflict = structuredClone(db.videoProjects[0]);
   expectStatus(() => updateVideoProject(db, "project-a", item.id, { title: "Stale" }, firstUpdatedAt, admin), 409);
-  assert.deepEqual(item, beforeConflict);
-  expectStatus(() => updateVideoProject(db, "project-a", item.id, { status: "UNKNOWN" }, item.updatedAt, admin), 400);
-  assert.deepEqual(item, beforeConflict);
+  assert.deepEqual(db.videoProjects[0], beforeConflict);
+  expectStatus(() => updateVideoProject(db, "project-a", item.id, { status: "UNKNOWN" }, updated.updatedAt, admin), 400);
+  assert.deepEqual(db.videoProjects[0], beforeConflict);
 });
 
 test("script versions stay immutable and rollback of V1 after V2 creates increasing V3", () => {
@@ -341,9 +463,11 @@ test("script versions stay immutable and rollback of V1 after V2 creates increas
   assert.equal(v1.sourceVersionId, null);
   assert.equal(videoProject.currentScriptVersionId, null);
 
-  assert.strictEqual(confirmScriptVersion(db, ctx, v1.id, null, admin), v1);
-  assert.equal(videoProject.currentScriptVersionId, v1.id);
-  assert.equal(videoProject.status, "SCRIPT_READY");
+  const confirmedV1 = confirmScriptVersion(db, ctx, v1.id, null, admin);
+  assert.deepEqual(confirmedV1, v1);
+  assert.notStrictEqual(confirmedV1, v1);
+  assert.equal(db.videoProjects[0].currentScriptVersionId, v1.id);
+  assert.equal(db.videoProjects[0].status, "SCRIPT_READY");
 
   const v2 = createScriptVersion(db, ctx, {
     expectedCurrentVersionId: v1.id,
@@ -353,7 +477,9 @@ test("script versions stay immutable and rollback of V1 after V2 creates increas
   }, admin);
   assert.equal(v2.version, 2);
   assert.deepEqual(v1, v1Snapshot);
-  assert.strictEqual(confirmScriptVersion(db, ctx, v2.id, v1.id, admin), v2);
+  const confirmedV2 = confirmScriptVersion(db, ctx, v2.id, v1.id, admin);
+  assert.deepEqual(confirmedV2, v2);
+  assert.notStrictEqual(confirmedV2, v2);
   const v2Snapshot = structuredClone(v2);
 
   const v3 = confirmScriptVersion(db, ctx, v1.id, v2.id, admin);
@@ -361,10 +487,32 @@ test("script versions stay immutable and rollback of V1 after V2 creates increas
   assert.equal(v3.sourceVersionId, v1.id);
   assert.deepEqual(v3.paragraphs, v1.paragraphs);
   assert.equal(v3.narration, v1.narration);
-  assert.equal(videoProject.currentScriptVersionId, v3.id);
+  assert.equal(db.videoProjects[0].currentScriptVersionId, v3.id);
   assert.deepEqual(v1, v1Snapshot);
   assert.deepEqual(v2, v2Snapshot);
   assert.deepEqual(db.scriptVersions.map((item) => item.version), [1, 2, 3]);
+});
+
+test("returns defensive script-version DTOs whose nested edits cannot rewrite immutable history", () => {
+  const db = database();
+  const videoProject = createVideoProject(db, validInput(), admin);
+  const ctx = context(videoProject);
+  const v1 = createScriptVersion(db, ctx, {
+    expectedCurrentVersionId: null,
+    narration: "Persisted V1",
+    paragraphs: [{ text: "Persisted paragraph" }]
+  }, admin);
+
+  assert.notStrictEqual(v1, db.scriptVersions[0]);
+  v1.narration = "Caller rewrite";
+  v1.paragraphs[0].text = "Caller nested rewrite";
+  assert.equal(db.scriptVersions[0].narration, "Persisted V1");
+  assert.equal(db.scriptVersions[0].paragraphs[0].text, "Persisted paragraph");
+
+  const confirmed = confirmScriptVersion(db, ctx, v1.id, null, admin);
+  assert.notStrictEqual(confirmed, db.scriptVersions[0]);
+  confirmed.paragraphs[0].text = "Caller confirmed rewrite";
+  assert.equal(db.scriptVersions[0].paragraphs[0].text, "Persisted paragraph");
 });
 
 test("script creation and confirmation reject stale pointers without partial mutation", () => {
@@ -375,14 +523,14 @@ test("script creation and confirmation reject stale pointers without partial mut
   confirmScriptVersion(db, ctx, v1.id, null, admin);
 
   const versionsBefore = structuredClone(db.scriptVersions);
-  const projectBefore = structuredClone(videoProject);
+  const projectBefore = structuredClone(db.videoProjects[0]);
   expectStatus(() => createScriptVersion(db, ctx, {
     expectedCurrentVersionId: null,
     narration: "Stale draft"
   }, admin), 409);
   expectStatus(() => confirmScriptVersion(db, ctx, v1.id, null, admin), 409);
   assert.deepEqual(db.scriptVersions, versionsBefore);
-  assert.deepEqual(videoProject, projectBefore);
+  assert.deepEqual(db.videoProjects[0], projectBefore);
 });
 
 test("every project and script mutation revalidates live account, grant, character, and project state", () => {
@@ -425,4 +573,25 @@ test("every project and script mutation revalidates live account, grant, charact
     assert.throws(() => updateVideoProject(db, "project-a", item.id, { title: "Blocked" }, item.updatedAt, admin));
     assert.deepEqual({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions }, before);
   }
+});
+
+test("expired granted-character access blocks every M3 read and mutation without partial writes", () => {
+  const db = database();
+  const item = createVideoProject(db, validInput({ primaryCharacterId: "character-granted" }), admin);
+  const version = createScriptVersion(db, context(item), {
+    expectedCurrentVersionId: null,
+    narration: "Before expiry"
+  }, admin);
+  db.characterGrants[0].expiresAt = "2000-01-01T00:00:00.000Z";
+  const before = structuredClone({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions });
+
+  for (const run of [
+    () => getVideoProject(db, "project-a", item.id),
+    () => listVideoProjects(db, "project-a"),
+    () => updateVideoProject(db, "project-a", item.id, { title: "Blocked" }, item.updatedAt, admin),
+    () => createScriptVersion(db, context(item), { expectedCurrentVersionId: null, narration: "Blocked" }, admin),
+    () => confirmScriptVersion(db, context(item), version.id, null, admin)
+  ]) expectStatus(run, 400);
+
+  assert.deepEqual({ videoProjects: db.videoProjects, scriptVersions: db.scriptVersions }, before);
 });
