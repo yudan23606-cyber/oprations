@@ -30,6 +30,9 @@ const STORYBOARD_JOB_TYPES = Object.freeze([
 ]);
 const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
 const REVIEW_POLICY_MANUAL_CODE = "STORYBOARD_REVIEW_POLICY_MANUAL";
+const ACTIVE_JOB_CODE = "STORYBOARD_JOB_ACTIVE";
+const DEFAULT_JOB_LEASE_MS = 10 * 60 * 1000;
+const ACTIVE_STORYBOARD_CLAIMS = new Set();
 
 const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
   DRAFT: new Set(["SCRIPT_GENERATING", "CANCELLED"]),
@@ -73,6 +76,9 @@ const QUEUE_TARGET_STATUS = Object.freeze({
 const SHOT_REGEN_REVIEW_INVALIDATION_STATUSES = new Set([
   "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "READY_FOR_VIDEO"
 ]);
+const SHOT_REGEN_EXECUTION_STATUSES = new Set([
+  "STORYBOARD_REVIEW", ...SHOT_REGEN_REVIEW_INVALIDATION_STATUSES
+]);
 
 const INSTRUCTION_STRING_FIELDS = Object.freeze([
   "note", "focus", "tone", "style", "language", "audience", "callToAction", "shotGuidance"
@@ -97,6 +103,44 @@ function manualReviewPolicyError() {
   const error = errorWithStatus("Manual storyboard review is required by the effective policy.", 409);
   error.code = REVIEW_POLICY_MANUAL_CODE;
   return error;
+}
+
+function activeJobError() {
+  const error = errorWithStatus("Storyboard job is already running", 409);
+  error.code = ACTIVE_JOB_CODE;
+  return error;
+}
+
+function dependencyNow(dependencies = {}) {
+  const value = typeof dependencies.now === "function" ? dependencies.now() : new Date();
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.valueOf())) throw errorWithStatus("Storyboard job clock is invalid", 500);
+  return date;
+}
+
+function leaseDuration(dependencies = {}) {
+  const value = Number(dependencies.leaseDurationMs ?? DEFAULT_JOB_LEASE_MS);
+  return Number.isFinite(value) ? Math.max(30_000, Math.min(value, 30 * 60 * 1000))
+    : DEFAULT_JOB_LEASE_MS;
+}
+
+function claimKey(job) {
+  return `${job?.id || ""}:${job?.leaseToken || ""}`;
+}
+
+function hasLiveLocalClaim(job) {
+  return ACTIVE_STORYBOARD_CLAIMS.has(claimKey(job));
+}
+
+function leaseIsExpired(job, now = new Date()) {
+  const expiresAt = new Date(job?.leaseExpiresAt || 0).valueOf();
+  return !Number.isFinite(expiresAt) || expiresAt <= now.valueOf();
+}
+
+function isRecoverableStoryboardJob(job, now = new Date()) {
+  if (!job || !STORYBOARD_JOB_TYPE_SET.has(job.type)) return false;
+  if (job.status === "QUEUED") return true;
+  return job.status === "RUNNING" && !hasLiveLocalClaim(job) && leaseIsExpired(job, now);
 }
 
 function requiredText(value, field) {
@@ -164,6 +208,24 @@ function findShotSnapshot(db, videoProject, type, input) {
   return { shotId: shot.id, shotVersionId: version.id };
 }
 
+function expectedExecutionStatus(videoProject, type) {
+  const target = QUEUE_TARGET_STATUS[type];
+  if (target) return target;
+  if (type === "video.storyboard.review") {
+    if (videoProject.status !== "STORYBOARD_REVIEW") {
+      throw errorWithStatus("Storyboard review is not in its executable phase", 409);
+    }
+    return "STORYBOARD_REVIEW";
+  }
+  if (type === "video.shot.regenerate") {
+    if (!SHOT_REGEN_EXECUTION_STATUSES.has(videoProject.status)) {
+      throw errorWithStatus("Shot regeneration is not allowed in the current phase", 409);
+    }
+    return videoProject.status;
+  }
+  throw errorWithStatus("Storyboard job execution phase is invalid", 409);
+}
+
 function queueSnapshot(db, videoProject, type, input) {
   const storyboard = videoProject.storyboardId
     ? collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
@@ -200,7 +262,8 @@ function queueSnapshot(db, videoProject, type, input) {
     shotVersionIds,
     reviewPolicySnapshot: videoProject.reviewPolicySnapshot,
     allowedCharacterIds,
-    allowedCandidateIds
+    allowedCandidateIds,
+    expectedStatus: expectedExecutionStatus(videoProject, type)
   };
 }
 
@@ -256,11 +319,21 @@ function storyboardJobDto(job) {
   });
 }
 
+function resolveLiveActor(db, actorId) {
+  const id = requiredText(actorId, "actorId");
+  const user = collection(db, "users").find((item) => item?.id === id);
+  if (!user || !isEnabledStatus(user.status)) {
+    throw errorWithStatus("Actor authority is no longer active", 403);
+  }
+  return { id: user.id, role: user.role };
+}
+
 function validateQueueContext(db, context, actor) {
   if (!db || typeof db !== "object") throw errorWithStatus("database is required", 400);
   const projectId = requiredText(context?.projectId, "projectId");
   const videoProjectId = requiredText(context?.videoProjectId || context?.id, "videoProjectId");
-  if (!canAccessProject(actor, projectId, db)) {
+  const liveActor = resolveLiveActor(db, actor?.id);
+  if (!canAccessProject(liveActor, projectId, db)) {
     throw errorWithStatus("Actor project authority is required", 403);
   }
   const videoProject = getVideoProject(db, projectId, videoProjectId);
@@ -272,12 +345,14 @@ function validateQueueContext(db, context, actor) {
   if (stored.workflowId && (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true }))) {
     throw errorWithStatus("Video workflow is not active", 400);
   }
-  return stored;
+  return { videoProject: stored, actor: liveActor };
 }
 
 function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
   if (!STORYBOARD_JOB_TYPE_SET.has(type)) throw errorWithStatus("Unsupported storyboard job type", 400);
-  const videoProject = validateQueueContext(db, context, actor);
+  const queueContext = validateQueueContext(db, context, actor);
+  const videoProject = queueContext.videoProject;
+  const liveActor = queueContext.actor;
   const sanitizedInput = safeJobInput(type, input);
   const snapshot = queueSnapshot(db, videoProject, type, sanitizedInput);
   const idempotencyKey = stableIdempotencyKey(type, snapshot);
@@ -304,12 +379,12 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
   const targetStatus = QUEUE_TARGET_STATUS[type];
   if (duplicate) {
     if (duplicate.status !== "FAILED") return storyboardJobDto(duplicate);
-    if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
+    if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, liveActor);
     const retrySnapshot = type === "video.assets.plan"
       ? structuredClone(duplicate.payload.context)
       : snapshot;
     Object.assign(duplicate, {
-      payload: { context: retrySnapshot, input: sanitizedInput, actorId: actor.id || "" },
+      payload: { context: retrySnapshot, input: sanitizedInput, actorId: liveActor.id },
       status: "QUEUED",
       retryCount: (Number.isSafeInteger(duplicate.retryCount) ? duplicate.retryCount : 0) + 1,
       result: null,
@@ -319,7 +394,7 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
     return storyboardJobDto(duplicate);
   }
 
-  if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, actor);
+  if (targetStatus) transitionVideoProjectStatus(videoProject, targetStatus, liveActor);
   const now = new Date().toISOString();
   const job = {
     id: id("storyboard_job"),
@@ -327,7 +402,7 @@ function enqueueStoryboardJob(db, context = {}, type, input = {}, actor = {}) {
     projectId: videoProject.projectId,
     videoProjectId: videoProject.id,
     idempotencyKey,
-    payload: { context: snapshot, input: sanitizedInput, actorId: actor.id || "" },
+    payload: { context: snapshot, input: sanitizedInput, actorId: liveActor.id },
     status: "QUEUED",
     retryCount: 0,
     result: null,
@@ -359,7 +434,9 @@ function dependenciesForProcessing(dependencies = {}) {
     executeStoryboardNode: dependencies.executeStoryboardNode || defaultExecuteStoryboardNode,
     validateStoryboardNodeResult: dependencies.validateStoryboardNodeResult
       || defaultValidateStoryboardNodeResult,
-    invoker: dependencies.invoker
+    invoker: dependencies.invoker,
+    now: dependencies.now,
+    leaseDurationMs: dependencies.leaseDurationMs
   };
 }
 
@@ -391,6 +468,9 @@ function saveProviderResultCheckpoint(db, job, expectedNodeType, currentShotId, 
   const stored = storedJob(db, job);
   if (!stored || stored.status !== "RUNNING") {
     throw errorWithStatus("Running storyboard job is required for provider recovery", 409);
+  }
+  if (!job?.leaseToken || stored.leaseToken !== job.leaseToken) {
+    throw errorWithStatus("Storyboard job lease ownership changed before provider recovery", 409);
   }
   if (completed.nodeType !== expectedNodeType) {
     throw errorWithStatus("Completed storyboard provider stage does not match the job", 409);
@@ -437,12 +517,68 @@ function markProviderCheckpointApplied(state, nodeType, currentShotId, result, d
   }
   checkpoint.state = "APPLIED";
   checkpoint.domainResult = structuredClone(domainResult);
-  delete checkpoint.output;
 }
 
 function appliedAssetRouteCheckpoint(stored, shotId) {
   return providerResultCheckpoints(stored).find((item) => item?.nodeType === "shot_route"
     && item.currentShotId === shotId && item.state === "APPLIED") || null;
+}
+
+function appliedAssetRankCheckpoint(stored, shotId) {
+  return providerResultCheckpoints(stored).find((item) => item?.nodeType === "asset_rank"
+    && item.currentShotId === shotId && item.state === "APPLIED") || null;
+}
+
+function assetRecoveryContext(db, stored, snapshot, shotId) {
+  const allowed = new Set(snapshot.allowedCandidateIds || []);
+  const allowedCandidateIds = collection(db, "assetCandidates")
+    .filter((candidate) => allowed.has(candidate.id) && (!candidate.shotId || candidate.shotId === shotId))
+    .map((candidate) => candidate.id);
+  return {
+    projectId: snapshot.projectId,
+    videoProjectId: snapshot.videoProjectId,
+    workflowRunId: stored.id,
+    allowedCharacterIds: structuredClone(snapshot.allowedCharacterIds || []),
+    allowedCandidateIds,
+    currentShotId: shotId
+  };
+}
+
+function assertAppliedCheckpointCurrent(db, stored, snapshot, checkpoint, shotId) {
+  if (!checkpoint) return;
+  try {
+    defaultValidateStoryboardNodeResult(
+      db,
+      assetRecoveryContext(db, stored, snapshot, shotId),
+      checkpoint.nodeType,
+      stored.payload?.input || {},
+      checkpoint
+    );
+  } catch {
+    throw errorWithStatus("Asset planning provider route or output changed outside the failed job", 409);
+  }
+}
+
+function assertAppliedRankFingerprint(db, checkpoint) {
+  if (!checkpoint) return;
+  const rankings = checkpoint.domainResult?.rankings;
+  if (!Array.isArray(rankings) || rankings.length > 100) {
+    throw errorWithStatus("Asset planning ranked state changed outside the failed job", 409);
+  }
+  const liveRanked = collection(db, "assetCandidates")
+    .filter((candidate) => candidate?.rankedByInvocationId === checkpoint.invocationId);
+  if (liveRanked.length !== rankings.length) {
+    throw errorWithStatus("Asset planning ranked state changed outside the failed job", 409);
+  }
+  for (const expected of rankings) {
+    const candidate = liveRanked.find((item) => item.id === expected.candidateId);
+    if (!candidate || candidate.rank !== expected.rank || candidate.score !== expected.score
+      || candidate.rankReason !== expected.rankReason
+      || candidate.rankedByInvocationId !== expected.rankedByInvocationId
+      || candidate.rankedAt !== expected.rankedAt) {
+      throw errorWithStatus("Asset planning ranked state changed outside the failed job", 409);
+    }
+  }
 }
 
 function expectedAssetShotVersion(stored, snapshot) {
@@ -474,11 +610,16 @@ function assertAssetPlanOwnedProgress(db, stored, videoProject) {
     if (!shot || shot.id !== shotSnapshot.shotId
       || shot.currentVersionId !== expectedAssetShotVersion(stored, shotSnapshot)) drift();
     const checkpoint = appliedAssetRouteCheckpoint(stored, shotSnapshot.shotId);
-    if (!checkpoint) continue;
-    appliedRoutes += 1;
-    const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
-      && item.shotId === shot.id);
-    if (!version || version.metadata?.producerInvocationId !== checkpoint.invocationId) drift();
+    const rankCheckpoint = appliedAssetRankCheckpoint(stored, shotSnapshot.shotId);
+    assertAppliedCheckpointCurrent(db, stored, snapshot, checkpoint, shotSnapshot.shotId);
+    assertAppliedCheckpointCurrent(db, stored, snapshot, rankCheckpoint, shotSnapshot.shotId);
+    assertAppliedRankFingerprint(db, rankCheckpoint);
+    if (checkpoint) {
+      appliedRoutes += 1;
+      const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+        && item.shotId === shot.id);
+      if (!version || version.metadata?.producerInvocationId !== checkpoint.invocationId) drift();
+    }
   }
   if (board.revision !== Number(snapshot.storyboardRevision) + appliedRoutes) drift();
 }
@@ -489,7 +630,10 @@ function completeStoredJob(state, result) {
     result: structuredClone(result || {}),
     providerResultCheckpoints: [],
     error: "",
-    updatedAt: new Date().toISOString()
+    updatedAt: new Date().toISOString(),
+    leaseToken: "",
+    leaseExpiresAt: null,
+    claimedAt: null
   });
   return storyboardJobDto(state.stored);
 }
@@ -502,7 +646,7 @@ function completeAppliedJob(job, dependencies, result) {
 }
 
 function claimStoryboardJob(job, dependencies) {
-  return dependencies.transaction((db) => {
+  const claim = dependencies.transaction((db) => {
     const stored = storedJob(db, job);
     if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
     if (!STORYBOARD_JOB_TYPE_SET.has(stored.type)) throw errorWithStatus("Unsupported storyboard job type", 400);
@@ -512,12 +656,25 @@ function claimStoryboardJob(job, dependencies) {
     if (["FAILED", "CANCELLED"].includes(stored.status)) {
       return { completed: storyboardJobDto(stored), job: stored };
     }
-    if (stored.status === "RUNNING") throw errorWithStatus("Storyboard job is already running", 409);
+    const now = dependencyNow(dependencies);
+    if (stored.status === "RUNNING"
+      && (hasLiveLocalClaim(stored) || !leaseIsExpired(stored, now))) throw activeJobError();
+    if (!["QUEUED", "RUNNING"].includes(stored.status)) {
+      throw errorWithStatus("Storyboard job is not claimable", 409);
+    }
+    liveJobState(stored, { ...dependencies, readDatabase: () => db }, { skipLease: true });
+    const leaseToken = crypto.randomBytes(16).toString("hex");
     stored.status = "RUNNING";
     stored.error = "";
-    stored.updatedAt = new Date().toISOString();
-    return { completed: null, job: structuredClone(stored) };
+    stored.claimedAt = now.toISOString();
+    stored.leaseToken = leaseToken;
+    stored.leaseExpiresAt = new Date(now.valueOf() + leaseDuration(dependencies)).toISOString();
+    stored.updatedAt = now.toISOString();
+    const claimed = structuredClone(stored);
+    return { completed: null, job: claimed };
   });
+  if (!claim.completed) ACTIVE_STORYBOARD_CLAIMS.add(claimKey(claim.job));
+  return claim;
 }
 
 function validateSnapshotPointers(db, videoProject, snapshot, type) {
@@ -527,6 +684,10 @@ function validateSnapshotPointers(db, videoProject, snapshot, type) {
     || snapshot.platform !== videoProject.platform
     || (snapshot.workflowId || null) !== (videoProject.workflowId || null)) {
     throw errorWithStatus("Queued storyboard bindings are no longer current", 409);
+  }
+  if (typeof snapshot.expectedStatus !== "string"
+    || videoProject.status !== snapshot.expectedStatus) {
+    throw errorWithStatus("Video project execution phase changed after queue", 409);
   }
   if ((snapshot.scriptVersionId || null) !== (videoProject.currentScriptVersionId || null)) {
     throw errorWithStatus("Current script version changed after queue", 409);
@@ -551,14 +712,18 @@ function validateSnapshotPointers(db, videoProject, snapshot, type) {
   }
 }
 
-function liveJobState(job, dependencies) {
+function liveJobState(job, dependencies, options = {}) {
   const db = dependencies.readDatabase();
   if (!db || typeof db !== "object") throw errorWithStatus("Current database is required", 500);
   const stored = storedJob(db, job);
   if (!stored) throw errorWithStatus("Storyboard job is not available", 404);
+  if (!options.skipLease && stored.status === "RUNNING"
+    && (!job?.leaseToken || stored.leaseToken !== job.leaseToken)) {
+    throw errorWithStatus("Storyboard job lease ownership changed", 409);
+  }
   const snapshot = stored.payload?.context;
   if (!snapshot || typeof snapshot !== "object") throw errorWithStatus("Storyboard job context is invalid", 400);
-  const actor = { id: stored.payload.actorId || "" };
+  const actor = resolveLiveActor(db, stored.payload.actorId || "");
   if (!canAccessProject(actor, snapshot.projectId, db)) {
     throw errorWithStatus("Actor project authority is no longer available", 403);
   }
@@ -606,13 +771,16 @@ function assertAutoReviewPolicy(job, dependencies, currentDb) {
 }
 
 function executionContext(state, dependencies, patch = {}) {
+  const allowedCandidateIds = patch.currentShotId
+    ? candidatesForShot(state, patch.currentShotId).map((candidate) => candidate.id)
+    : structuredClone(state.snapshot.allowedCandidateIds || []);
   return {
     projectId: state.videoProject.projectId,
     videoProjectId: state.videoProject.id,
     workflowRunId: state.stored.id,
     actor: state.actor,
     allowedCharacterIds: structuredClone(state.snapshot.allowedCharacterIds || []),
-    allowedCandidateIds: structuredClone(state.snapshot.allowedCandidateIds || []),
+    allowedCandidateIds,
     loadDatabase: dependencies.readDatabase,
     persistDatabase: dependencies.writeDatabase,
     persistOutput: false,
@@ -629,6 +797,13 @@ async function invokeStoryboardNode(job, dependencies, nodeType, input = {}, pat
       || Array.isArray(checkpoint.domainResult)) {
       throw errorWithStatus("Applied storyboard provider checkpoint is invalid", 409);
     }
+    dependencies.validateStoryboardNodeResult(
+      state.db,
+      executionContext(state, dependencies, patch),
+      nodeType,
+      input,
+      checkpoint
+    );
     return { state, appliedResult: structuredClone(checkpoint.domainResult) };
   }
   if (checkpoint?.state === "READY") {
@@ -644,10 +819,21 @@ async function invokeStoryboardNode(job, dependencies, nodeType, input = {}, pat
     };
   }
   const suppliedCheckpointHook = patch.onValidatedProviderResult;
+  const suppliedBeforeProviderInvocation = patch.beforeProviderInvocation;
   const result = await dependencies.executeStoryboardNode(
     state.db,
     executionContext(state, dependencies, {
       ...patch,
+      beforeProviderInvocation: ({ db } = {}) => {
+        liveJobState(job, {
+          ...dependencies,
+          readDatabase: () => db || dependencies.readDatabase()
+        });
+        if (typeof suppliedBeforeProviderInvocation === "function") {
+          return suppliedBeforeProviderInvocation({ db });
+        }
+        return undefined;
+      },
       onValidatedProviderResult: async (completed) => {
         saveProviderResultCheckpoint(
           completed.db,
@@ -911,6 +1097,7 @@ function applyAssetRank(job, dependencies, shotId, result) {
     const offered = new Set(candidatesForShot(state, shotId).map((item) => item.id));
     const rankedAt = new Date().toISOString();
     const ranked = [];
+    const rankings = [];
     for (const ranking of result.output.rankings || []) {
       if (!offered.has(ranking.candidateId)) {
         throw errorWithStatus("An asset candidate is no longer offered", 409);
@@ -924,8 +1111,16 @@ function applyAssetRank(job, dependencies, shotId, result) {
         rankedAt
       });
       ranked.push(candidate.id);
+      rankings.push({
+        candidateId: candidate.id,
+        rank: candidate.rank,
+        score: candidate.score,
+        rankReason: candidate.rankReason,
+        rankedByInvocationId: candidate.rankedByInvocationId,
+        rankedAt: candidate.rankedAt
+      });
     }
-    markProviderCheckpointApplied(state, "asset_rank", shotId, result, { ranked });
+    markProviderCheckpointApplied(state, "asset_rank", shotId, result, { rankings });
     return ranked;
   });
 }
@@ -993,6 +1188,9 @@ function recordProcessingFailure(job, dependencies, error) {
       stored.error = "Storyboard job failed safely.";
       stored.result = null;
       stored.updatedAt = new Date().toISOString();
+      stored.leaseToken = "";
+      stored.leaseExpiresAt = null;
+      stored.claimedAt = null;
     }
     const videoProjectId = stored?.payload?.context?.videoProjectId || job.videoProjectId;
     const videoProject = collection(db, "videoProjects").find((item) => item.id === videoProjectId);
@@ -1014,11 +1212,12 @@ function recordProcessingFailure(job, dependencies, error) {
 
 async function processStoryboardJob(job, suppliedDependencies = {}) {
   const dependencies = dependenciesForProcessing(suppliedDependencies);
-  const claim = claimStoryboardJob(job, dependencies);
-  if (claim.completed) return claim.completed;
-  const activeJob = claim.job;
+  let activeJob = null;
   let completed;
   try {
+    const claim = claimStoryboardJob(job, dependencies);
+    if (claim.completed) return claim.completed;
+    activeJob = claim.job;
     const initial = liveJobState(activeJob, dependencies);
     if (activeJob.type === "video.storyboard.review"
       && effectiveReviewPolicy(initial.db, initial.videoProject, initial.snapshot) !== "ai_auto") {
@@ -1070,13 +1269,16 @@ async function processStoryboardJob(job, suppliedDependencies = {}) {
     }
     return completed;
   } catch (error) {
-    if (error?.code === REVIEW_POLICY_MANUAL_CODE) {
+    if (error?.code === ACTIVE_JOB_CODE) throw error;
+    if (error?.code === REVIEW_POLICY_MANUAL_CODE && activeJob) {
       return holdForManualReview(
         activeJob, dependencies, "Manual storyboard review is required by the effective policy."
       );
     }
-    recordProcessingFailure(activeJob, dependencies, error);
+    recordProcessingFailure(activeJob || job, dependencies, error);
     throw errorWithStatus("Storyboard job failed safely.", Number(error?.statusCode) || 500);
+  } finally {
+    if (activeJob) ACTIVE_STORYBOARD_CLAIMS.delete(claimKey(activeJob));
   }
 }
 
@@ -1097,5 +1299,6 @@ module.exports = {
   queueStoryboardJob,
   processStoryboardJob,
   registerStoryboardJobHandlers,
-  storyboardJobDto
+  storyboardJobDto,
+  isRecoverableStoryboardJob
 };

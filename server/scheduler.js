@@ -4,6 +4,7 @@ const { validateWorkflowExecutionAccounts } = require("./workflowAi");
 const { validateWorkflowExecutionCharacter } = require("./characterPrompt");
 const {
   STORYBOARD_JOB_TYPES,
+  isRecoverableStoryboardJob,
   processStoryboardJob,
   queueStoryboardJob
 } = require("./storyboardJobs");
@@ -128,9 +129,11 @@ async function checkStoryboardJobs(dependencies = {}) {
   const logFailure = dependencies.logFailure
     || ((failure) => console.error("Storyboard job failed", failure));
   const db = load();
+  const nowValue = typeof dependencies.now === "function" ? dependencies.now() : new Date();
+  const now = nowValue instanceof Date ? nowValue : new Date(nowValue);
   const supported = new Set(STORYBOARD_JOB_TYPES);
   const pending = (Array.isArray(db.jobs) ? db.jobs : [])
-    .filter((job) => job && supported.has(job.type) && job.status === "QUEUED")
+    .filter((job) => job && supported.has(job.type) && isRecoverableStoryboardJob(job, now))
     .map((job) => ({
       id: job.id,
       type: job.type,
@@ -169,6 +172,7 @@ async function runTick() {
 
 function start() {
   if (intervalHandle) return;
+  void checkStoryboardJobs().catch(() => {});
   intervalHandle = setInterval(() => { void runTick(); }, CHECK_INTERVAL_MS);
 }
 
