@@ -1,7 +1,8 @@
 const crypto = require("node:crypto");
 
 const { id } = require("./id");
-const { listAvailableCharacters } = require("./characterAccess");
+const { listAvailableCharacters, resolveCharacterAccess } = require("./characterAccess");
+const { listCharacterReferences } = require("./characterReferences");
 const { isEnabledStatus } = require("./lifecycle");
 const { canAccessProject } = require("./permissions");
 const {
@@ -93,13 +94,14 @@ const SAFE_JOB_REASONS = new Set([
   "AI storyboard review was uncertain; manual review is required."
 ]);
 const ASSET_CANDIDATE_IDENTITY_FIELDS = Object.freeze([
-  "id", "projectId", "videoProjectId", "storyboardId", "shotId", "assetId", "title", "status",
+  "id", "projectId", "videoProjectId", "storyboardId", "shotId", "shotVersionId", "assetId", "title", "status",
   "assetSource", "assetType", "assetVersion", "version", "contentId", "contentVersion",
-  "contentHash", "checksum", "etag", "updatedAt"
+  "contentHash", "checksum", "etag", "sourceKey", "sourceFingerprint", "identityFingerprint", "updatedAt"
 ]);
 const ASSET_IDENTITY_FIELDS = Object.freeze([
   "id", "projectId", "title", "status", "assetSource", "assetType", "type", "version",
-  "contentId", "contentVersion", "contentHash", "checksum", "etag", "updatedAt"
+  "contentId", "contentVersion", "contentHash", "checksum", "etag", "characterId", "referenceType",
+  "mimeType", "updatedAt"
 ]);
 const ASSET_COMPATIBILITY_IDENTITY_FIELDS = Object.freeze([
   "aspectRatio", "duration", "durationSeconds", "width", "height", "resolution", "orientation",
@@ -580,6 +582,62 @@ function authoritativeAssetForCandidate(db, candidate, scope) {
   }
   if (typeof candidate.assetId !== "string" || !candidate.assetId.trim()) {
     throw errorWithStatus("Asset candidate authoritative asset binding is missing or ambiguous", 409);
+  }
+  if (candidate.assetSource === "character_reference") {
+    const videoProject = videoProjects[0];
+    const authorization = candidate.authorizationSnapshot;
+    const characterId = typeof authorization?.characterId === "string" ? authorization.characterId : "";
+    if (!characterId || authorization?.referenceId !== candidate.assetId
+      || authorization?.consumerProjectId !== projectId
+      || authorization?.consumerAccountId !== videoProject.platformAccountId) {
+      throw errorWithStatus("Character reference candidate authorization identity is ambiguous", 409);
+    }
+    let access;
+    let references;
+    try {
+      access = resolveCharacterAccess(db, {
+        consumerProjectId: projectId,
+        consumerAccountId: videoProject.platformAccountId,
+        characterId
+      });
+      references = listCharacterReferences(db, {
+        consumerProjectId: projectId,
+        consumerAccountId: videoProject.platformAccountId,
+        characterId
+      });
+    } catch {
+      throw errorWithStatus("Character reference candidate authorization is no longer current", 409);
+    }
+    const reference = references.find((item) => item.id === candidate.assetId && item.status === "active");
+    const referenceVersion = reference?.updatedAt || "1";
+    const liveGrantId = access.grant?.id || null;
+    const authorizationVersion = crypto.createHash("sha256").update(JSON.stringify({
+      source: access.source,
+      grant: access.grant || null,
+      referenceId: reference?.id,
+      referenceUpdatedAt: reference?.updatedAt || null
+    })).digest("hex");
+    if (!reference || candidate.assetVersion !== referenceVersion
+      || (authorization.grantId || null) !== liveGrantId
+      || authorization.scope !== access.source
+      || authorization.authorizationVersion !== authorizationVersion
+      || (authorization.validFrom || null) !== (access.grant?.startsAt || null)
+      || (authorization.expiresAt || null) !== (access.grant?.expiresAt || null)) {
+      throw errorWithStatus("Character reference candidate identity or authorization changed", 409);
+    }
+    return {
+      id: reference.id,
+      projectId,
+      status: reference.status,
+      assetSource: "character_reference",
+      assetType: "character_reference",
+      version: referenceVersion,
+      contentHash: reference.sha256,
+      characterId,
+      referenceType: reference.referenceType,
+      mimeType: reference.mimeType,
+      updatedAt: reference.updatedAt
+    };
   }
   const matches = Array.isArray(db.assets)
     ? db.assets.filter((item) => item?.id === candidate.assetId)

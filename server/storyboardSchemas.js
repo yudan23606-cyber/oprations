@@ -175,7 +175,7 @@ const JSON_SCHEMAS = Object.freeze({
             candidateId: { type: "string", minLength: 1 },
             rank: { type: "integer", minimum: 1 },
             score: { type: "number", minimum: 0, maximum: 1 },
-            reason: { type: "string", minLength: 1 }
+            reason: { type: "string", minLength: 1, maxLength: 500 }
           }
         }
       }
@@ -591,6 +591,7 @@ function validateRank(output, context) {
       throw invalidOutput("asset_rank score must be from 0 through 1");
     }
     requiredText(ranking.reason, `${field}.reason`);
+    if (ranking.reason.length > 500) throw invalidOutput("asset_rank reason exceeds its allowed length");
     ranks.add(ranking.rank);
     candidates.add(ranking.candidateId);
   });

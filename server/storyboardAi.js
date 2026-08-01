@@ -76,7 +76,9 @@ function promptInstructionSnapshot(value) {
     || !Object.hasOwn(value, "requested")) return allowedInstructions(value);
   return {
     requested: allowedInstructions(value.requested),
-    allowedCandidates: safeOptionList(value.allowedCandidates, ["id", "assetId", "title"]),
+    allowedCandidates: safeOptionList(value.allowedCandidates, [
+      "id", "assetSource", "assetId", "assetVersion", "assetType", "title", "compatibility"
+    ]),
     allowedAssets: safeOptionList(value.allowedAssets, ["id", "title"]),
     allowedFactSources: safeOptionList(value.allowedFactSources, ["id", "title"])
   };
@@ -490,8 +492,15 @@ function liveStoryboardState(db, context, nodeType, input) {
     requested: instructions,
     allowedCandidates: candidates.filter((item) => candidateIds.includes(item.id)).map((item) => ({
       id: item.id,
+      assetSource: item.assetSource || "",
       assetId: item.assetId || "",
-      title: item.title || ""
+      assetVersion: item.assetVersion ?? item.version ?? "",
+      assetType: item.assetType || item.type || "",
+      title: item.title || "",
+      compatibility: allowlistedPromptRecord(item.compatibility, [
+        "aspectRatio", "durationSeconds", "width", "height", "resolution", "orientation",
+        "mimeType", "codec", "hasAudio"
+      ]) || {}
     })),
     allowedAssets: assets.map((item) => ({ id: item.id, title: item.title || "" })),
     allowedFactSources: facts.map((item) => ({ id: item.id, title: item.title || "" }))
