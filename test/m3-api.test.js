@@ -1,0 +1,390 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const { createTempDataDir } = require("./helpers/temp-db");
+const { discoverAssetCandidates, confirmAssetCandidate, createAssetRequirement } = require("../server/storyboardAssets");
+
+let storyboardRoutes = {};
+try {
+  storyboardRoutes = require("../server/routes/storyboardRoutes");
+} catch {
+  // The first RED run proves that the Task 6 route and manifest service are absent.
+}
+
+const { buildReadyForVideoManifest } = storyboardRoutes;
+const NOW = "2026-07-29T12:00:00.000Z";
+
+async function availablePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+async function waitForServer(baseUrl, child) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode}`);
+    try {
+      const response = await fetch(`${baseUrl}/api/health`);
+      if (response.ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("server did not become ready");
+}
+
+async function request(baseUrl, method, pathname, token, body) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" })
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const payload = response.status === 204 ? null : await response.json();
+  return { status: response.status, body: payload };
+}
+
+function seedDatabase({ compatibilityState = "validated", replaceAsset = false, revokeCharacter = false } = {}) {
+  const { defaultDatabase, hashPassword } = require("../server/db");
+  const { ROLES } = require("../server/permissions");
+  const db = defaultDatabase();
+  const enabled = db.users[0].status;
+  const users = {
+    admin: { id: "user-admin", name: "Admin", phone: "admin-m3", passwordHash: hashPassword("password"), role: ROLES.OPERATOR, status: enabled },
+    operator: { id: "user-operator", name: "Operator", phone: "operator-m3", passwordHash: hashPassword("password"), role: ROLES.OPERATOR, status: enabled },
+    reader: { id: "user-reader", name: "Reader", phone: "reader-m3", passwordHash: hashPassword("password"), role: ROLES.OPERATOR, status: enabled },
+    outsider: { id: "user-outsider", name: "Outsider", phone: "outsider-m3", passwordHash: hashPassword("password"), role: ROLES.OPERATOR, status: enabled },
+    superAdmin: { id: "user-super", name: "Super", phone: "super-m3", passwordHash: hashPassword("password"), role: ROLES.SUPER_ADMIN, status: enabled }
+  };
+  db.users = Object.values(users);
+  db.sessions = [
+    { id: "session-admin", token: "token-admin", userId: users.admin.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session-operator", token: "token-operator", userId: users.operator.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session-reader", token: "token-reader", userId: users.reader.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session-outsider", token: "token-outsider", userId: users.outsider.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session-super", token: "token-super", userId: users.superAdmin.id, expiresAt: "2999-01-01T00:00:00.000Z" }
+  ];
+  db.projects = [
+    { id: "project-a", name: "Museum", ownerId: users.admin.id, status: "active" },
+    { id: "project-b", name: "Other", ownerId: users.outsider.id, status: "active" }
+  ];
+  db.projectMembers = [
+    { id: "pm-admin", projectId: "project-a", userId: users.admin.id, role: "项目负责人", permissions: ["project:admin"] },
+    { id: "pm-operator", projectId: "project-a", userId: users.operator.id, role: "运营人员", permissions: [] },
+    { id: "pm-reader", projectId: "project-a", userId: users.reader.id, role: "运营人员", permissions: [] },
+    { id: "pm-outsider", projectId: "project-b", userId: users.outsider.id, role: "项目负责人", permissions: ["project:admin"] }
+  ];
+  db.platformAccounts = [{
+    id: "account-a", projectId: "project-a", platform: "douyin", accountName: "Museum account",
+    status: "active", operatorUserIds: [users.operator.id]
+  }];
+  db.workflows = [{
+    id: "workflow-a", projectId: "project-a", platformAccountIds: ["account-a"],
+    targetPlatforms: ["douyin"], status: "active"
+  }];
+  db.characters = [{
+    id: "character-a", projectId: "project-a", ownerAccountId: "account-a", name: "Curator",
+    type: "host", status: "active", currentPromptVersionId: "prompt-v1"
+  }];
+  db.characterPromptVersions = [{
+    id: "prompt-v1", characterId: "character-a", version: 1, prompt: "Private system prompt sk-secret"
+  }];
+  db.videoProjects = [{
+    id: "video-a", projectId: "project-a", platformAccountId: "account-a", platform: "douyin",
+    workflowId: "workflow-a", title: "Summer exhibit", topic: "How the exhibit changes after sunset",
+    aspectRatio: "9:16", targetDurationSeconds: 15, primaryCharacterId: "character-a",
+    status: "ASSET_REVIEW", currentScriptVersionId: "script-v1", storyboardId: "storyboard-a",
+    reviewPolicySnapshot: "manual", createdBy: users.operator.id,
+    createdAt: "2026-07-29T10:00:00.000Z", updatedAt: "2026-07-29T11:00:00.000Z"
+  }];
+  db.scriptVersions = [{
+    id: "script-v1", videoProjectId: "video-a", version: 1,
+    title: "Sunset exhibit", narration: "A curator follows the light through the gallery.",
+    prompt: "do not expose", knowledgeContext: "private source body", createdBy: users.operator.id,
+    createdAt: "2026-07-29T10:10:00.000Z"
+  }];
+  db.storyboards = [{
+    id: "storyboard-a", videoProjectId: "video-a", scriptVersionId: "script-v1", revision: 3,
+    createdAt: "2026-07-29T10:20:00.000Z", updatedAt: "2026-07-29T10:30:00.000Z"
+  }];
+  db.shots = [
+    { id: "shot-a", videoProjectId: "video-a", storyboardId: "storyboard-a", sequence: 1, status: "ACTIVE", currentVersionId: "shot-v1", assetConfirmationStatus: "unconfirmed" },
+    { id: "shot-b", videoProjectId: "video-a", storyboardId: "storyboard-a", sequence: 2, status: "ACTIVE", currentVersionId: "shot-v2", assetConfirmationStatus: "unconfirmed" }
+  ];
+  const binding = {
+    role: "primary", characterId: "character-a", promptVersionId: "prompt-v1", accessSource: "owned", grantId: null
+  };
+  db.shotVersions = [
+    {
+      id: "shot-v1", shotId: "shot-a", version: 1, visualType: "project_asset", durationSeconds: 8,
+      transition: "cut", description: "Visitors enter the sunset gallery", characterBindings: [binding],
+      prompt: "private prompt", storagePath: "private/video.mp4"
+    },
+    {
+      id: "shot-v2", shotId: "shot-b", version: 1, visualType: "image", durationSeconds: 7,
+      transition: "cut", description: "The final installation glows", characterBindings: [binding]
+    }
+  ];
+  db.assets = [{
+    id: "asset-a", projectId: "project-a", title: "Vertical gallery clip", status: "active",
+    assetSource: "project_asset", assetType: "video", version: 1, aspectRatio: "9:16",
+    width: 1080, height: 1920, durationSeconds: 10, capabilities: ["project_asset"],
+    usageRight: "internal", updatedAt: "2026-07-29T09:00:00.000Z", relativePath: "private/gallery.mp4"
+  }];
+  db.assetCandidates = [];
+  db.assetConfirmations = [];
+  db.assetRequirements = [];
+  db.consumerFactSources = [];
+  db.storyboardReviews = [{
+    id: "review-a", projectId: "project-a", videoProjectId: "video-a", storyboardId: "storyboard-a",
+    storyboardRevision: 3, scriptVersionId: "script-v1", decision: "pass", reviewType: "manual",
+    createdBy: users.admin.id, createdAt: "2026-07-29T10:40:00.000Z"
+  }];
+  db.storyboardReviewPolicies = [{
+    id: "policy-a", projectId: "project-a", platformAccountId: "account-a", policy: "manual"
+  }];
+  db.jobs = [];
+  db.auditLogs = [];
+
+  const context = { projectId: "project-a", videoProjectId: "video-a", now: NOW };
+  const actor = { id: users.operator.id, role: users.operator.role };
+  const [candidate] = discoverAssetCandidates(db, context, "shot-a", NOW);
+  confirmAssetCandidate(db, context, "shot-a", candidate.id, "shot-v1", actor);
+  createAssetRequirement(db, context, "shot-b", { route: "image", notes: "Create a controlled still image." });
+  if (compatibilityState === "needs_validation") {
+    db.assetCandidates.find((item) => item.id === candidate.id).compatibility.validationStatus = "needs_validation";
+  }
+  if (replaceAsset) db.assets[0].version = 2;
+  if (revokeCharacter) db.characters[0].status = "inactive";
+  return { db, users };
+}
+
+async function startServer(t, seed) {
+  const temp = createTempDataDir();
+  fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(seed.db));
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.join(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    child.kill();
+    await new Promise((resolve) => child.once("exit", resolve));
+    temp.cleanup();
+  });
+  await waitForServer(baseUrl, child).catch((error) => {
+    throw new Error(`${error.message}\n${stderr}`);
+  });
+  return { baseUrl, temp };
+}
+
+test("exports the closed READY_FOR_VIDEO manifest builder", () => {
+  assert.equal(typeof buildReadyForVideoManifest, "function");
+});
+
+test("M3 API enforces project-first and operator/admin permissions with closed envelopes", async (t) => {
+  const seed = seedDatabase();
+  const { baseUrl, temp } = await startServer(t, seed);
+
+  const unauthenticated = await request(baseUrl, "GET", "/api/projects/project-a/video-projects");
+  assert.equal(unauthenticated.status, 401);
+
+  const malformed = await fetch(`${baseUrl}/api/projects/project-a/video-projects`, {
+    method: "POST",
+    headers: { Authorization: "Bearer token-operator", "Content-Type": "application/json" },
+    body: "{"
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal(JSON.stringify(await malformed.json()).includes("ops-platform-db"), false);
+
+  const denied = await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-does-not-exist", "token-outsider");
+  assert.equal(denied.status, 403);
+  assert.equal(JSON.stringify(denied.body).includes("video-does-not-exist"), false);
+
+  const listed = await request(baseUrl, "GET", "/api/projects/project-a/video-projects", "token-operator");
+  assert.equal(listed.status, 200);
+  assert.ok(Array.isArray(listed.body.items));
+  assert.deepEqual(Object.keys(listed.body), ["items"]);
+
+  const readerList = await request(baseUrl, "GET", "/api/projects/project-a/video-projects", "token-reader");
+  assert.equal(readerList.status, 200);
+  const readerCreate = await request(baseUrl, "POST", "/api/projects/project-a/video-projects", "token-reader", {
+    platformAccountId: "account-a", workflowId: "workflow-a", title: "Unauthorized draft",
+    topic: "Reader cannot create for this account", aspectRatio: "9:16", targetDurationSeconds: 30,
+    primaryCharacterId: "character-a"
+  });
+  assert.equal(readerCreate.status, 403);
+
+  const detail = await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a", "token-operator");
+  assert.equal(detail.status, 200);
+  assert.deepEqual(Object.keys(detail.body), ["item"]);
+  assert.equal(JSON.stringify(detail.body).includes("prompt"), false);
+
+  const created = await request(baseUrl, "POST", "/api/projects/project-a/video-projects", "token-operator", {
+    platformAccountId: "account-a", workflowId: "workflow-a", title: "Autumn exhibit",
+    topic: "How the autumn collection used sk-topicsecret12345", aspectRatio: "9:16", targetDurationSeconds: 30,
+    primaryCharacterId: "character-a", prompt: "sk-never-persist", apiKey: "secret-key",
+    relativePath: "private/file.mp4", bytes: "never-persist"
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(Object.keys(created.body), ["item"]);
+  assert.equal(JSON.stringify(created.body).includes("sk-never-persist"), false);
+  assert.equal(JSON.stringify(created.body).includes("sk-topicsecret12345"), false);
+
+  const conflict = await request(baseUrl, "PATCH", "/api/projects/project-a/video-projects/video-a", "token-operator", {
+    expectedUpdatedAt: "stale", title: "Stale edit"
+  });
+  assert.equal(conflict.status, 409);
+
+  const policyDenied = await request(baseUrl, "PATCH", "/api/projects/project-a/accounts/account-a/storyboard-review-policy", "token-operator", { policy: "ai_auto" });
+  assert.equal(policyDenied.status, 403);
+  const policyUpdated = await request(baseUrl, "PATCH", "/api/projects/project-a/accounts/account-a/storyboard-review-policy", "token-admin", { policy: "ai_auto" });
+  assert.equal(policyUpdated.status, 200);
+  assert.deepEqual(Object.keys(policyUpdated.body), ["item"]);
+
+  const board = await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "token-operator");
+  assert.equal(board.status, 200);
+  assert.deepEqual(Object.keys(board.body), ["item"]);
+  const serializedBoard = JSON.stringify(board.body);
+  for (const forbidden of ["private prompt", "storagePath", "private/video.mp4", "sk-secret"]) {
+    assert.equal(serializedBoard.includes(forbidden), false, forbidden);
+  }
+
+  const versions = await request(baseUrl, "GET", "/api/projects/project-a/shots/shot-a/versions?videoProjectId=video-a", "token-operator");
+  assert.equal(versions.status, 200);
+  assert.ok(Array.isArray(versions.body.items));
+  assert.equal(JSON.stringify(versions.body).includes("private prompt"), false);
+
+  const candidates = await request(baseUrl, "GET", "/api/projects/project-a/shots/shot-a/asset-candidates?videoProjectId=video-a", "token-operator");
+  assert.equal(candidates.status, 200);
+  assert.ok(Array.isArray(candidates.body.items));
+  assert.equal(JSON.stringify(candidates.body).includes("relativePath"), false);
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  const auditText = JSON.stringify(persisted.auditLogs.filter((item) => item.resourceType.startsWith("storyboard") || item.resourceType === "videoProject"));
+  for (const forbidden of ["sk-never-persist", "sk-topicsecret12345", "secret-key", "private/file.mp4", "never-persist", "private prompt", "sk-secret"]) {
+    assert.equal(auditText.includes(forbidden), false, forbidden);
+  }
+});
+
+test("finalize atomically returns a deterministic controlled-ID manifest", async (t) => {
+  const { baseUrl } = await startServer(t, seedDatabase());
+  const first = await request(baseUrl, "POST", "/api/projects/project-a/video-projects/video-a/finalize", "token-admin", {
+    expectedUpdatedAt: "2026-07-29T11:00:00.000Z"
+  });
+  assert.equal(first.status, 200);
+  assert.deepEqual(Object.keys(first.body), ["item"]);
+  assert.equal(first.body.item.videoProjectId, "video-a");
+  assert.equal(first.body.item.consumer.projectId, "project-a");
+  assert.equal(first.body.item.consumer.accountId, "account-a");
+  assert.equal(first.body.item.storyboard.revision, 3);
+  assert.deepEqual(first.body.item.shots.map((item) => item.shotId), ["shot-a", "shot-b"]);
+  assert.equal(first.body.item.shots[0].asset.assetId, "asset-a");
+  assert.equal(first.body.item.shots[0].asset.compatibilityState, "validated");
+  assert.equal(first.body.item.shots[1].requirement.requirementSheetId.startsWith("asset_requirement_"), true);
+
+  const readOne = await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/manifest", "token-operator");
+  const readTwo = await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/manifest", "token-operator");
+  assert.equal(readOne.status, 200);
+  assert.deepEqual(readOne.body, readTwo.body);
+  assert.deepEqual(readOne.body, first.body);
+  const serialized = JSON.stringify(readOne.body);
+  for (const forbidden of ["path", "bytes", "prompt", "knowledge", "secret", "provider", "authorizationSnapshot", "identityFingerprint"]) {
+    assert.equal(serialized.toLowerCase().includes(forbidden.toLowerCase()), false, forbidden);
+  }
+});
+
+test("manual approval revalidates every current shot character before recording a review", async (t) => {
+  const seed = seedDatabase();
+  seed.db.videoProjects[0].status = "STORYBOARD_REVIEW";
+  seed.db.storyboardReviews = [];
+  seed.db.characters[0].status = "inactive";
+  const { baseUrl, temp } = await startServer(t, seed);
+  const response = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/storyboard/review",
+    "token-admin",
+    { expectedRevision: 3, decision: "pass" }
+  );
+  assert.equal(response.status, 409);
+  assert.match(response.body.error, /character|authorization/i);
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.storyboardReviews.length, 0);
+  assert.equal(persisted.videoProjects[0].status, "STORYBOARD_REVIEW");
+});
+
+test("manifest revalidation uses current time so an expired supporting grant invalidates readiness", () => {
+  const { db } = seedDatabase();
+  db.projects.push({ id: "project-owner", ownerId: "owner", status: "active" });
+  db.platformAccounts.push({
+    id: "account-owner", projectId: "project-owner", platform: "douyin", status: "active"
+  });
+  db.characters.push({
+    id: "character-b", projectId: "project-owner", ownerAccountId: "account-owner",
+    status: "active", currentPromptVersionId: "prompt-v2"
+  });
+  db.characterPromptVersions.push({
+    id: "prompt-v2", characterId: "character-b", version: 1, prompt: "Private guest prompt"
+  });
+  db.characterGrants.push({
+    id: "grant-b", characterId: "character-b", ownerProjectId: "project-owner",
+    targetProjectId: "project-a", allowedAccountIds: ["account-a"], status: "active",
+    startsAt: null, expiresAt: "2026-07-30T00:00:00.000Z", revokedAt: null
+  });
+  for (const version of db.shotVersions) {
+    version.characterBindings.push({
+      role: "supporting_1", characterId: "character-b", promptVersionId: "prompt-v2",
+      accessSource: "granted", grantId: "grant-b"
+    });
+  }
+  db.assetRequirements[0].characterIds.push("character-b");
+  db.videoProjects[0].status = "READY_FOR_VIDEO";
+  db.videoProjects[0].readyForVideo = { authorizationVerifiedAt: NOW };
+
+  assert.throws(() => buildReadyForVideoManifest(db, {
+    projectId: "project-a",
+    videoProjectId: "video-a",
+    now: "2026-08-01T00:00:00.000Z"
+  }), /character|authorization/i);
+});
+
+test("manifest rejects a live but structurally invalid primary-role binding", () => {
+  const { db } = seedDatabase();
+  db.shotVersions[0].characterBindings[0].role = "supporting_1";
+  assert.throws(() => buildReadyForVideoManifest(db, {
+    projectId: "project-a", videoProjectId: "video-a", now: NOW
+  }), /primary|binding/i);
+});
+
+for (const [name, options, expected] of [
+  ["needs_validation candidate", { compatibilityState: "needs_validation" }, /validation/i],
+  ["authoritative asset replacement", { replaceAsset: true }, /asset|candidate|reconfirmation/i],
+  ["character revocation after review", { revokeCharacter: true }, /character|authorization/i]
+]) {
+  test(`finalize rejects ${name} without changing status`, async (t) => {
+    const { baseUrl, temp } = await startServer(t, seedDatabase(options));
+    const response = await request(baseUrl, "POST", "/api/projects/project-a/video-projects/video-a/finalize", "token-admin", {
+      expectedUpdatedAt: "2026-07-29T11:00:00.000Z"
+    });
+    assert.equal(response.status, 409);
+    assert.match(response.body.error, expected);
+    const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+    assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    assert.equal(persisted.videoProjects[0].readyForVideo, undefined);
+  });
+}

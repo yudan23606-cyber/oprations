@@ -22,6 +22,7 @@ const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
 const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
 const { handleCharacterRoutes } = require("./routes/characterRoutes");
+const { handleStoryboardRoutes } = require("./routes/storyboardRoutes");
 const { executeWorkflowNode, resolveWorkflowAccounts, validateWorkflowExecutionAccounts } = require("./workflowAi");
 const {
   resolveWorkflowCharacterSelection,
@@ -240,6 +241,7 @@ async function route(req, res, cors) {
   if (await handleAiConfigRoutes(req, res, cors, user, url)) return;
   if (await handlePlatformAccountRoutes(req, res, cors, user, pathname)) return;
   if (await handleCharacterRoutes(req, res, cors, user, url)) return;
+  if (await handleStoryboardRoutes(req, res, cors, user, url)) return;
 
   // 任何登录用户都能改自己的密码：校验旧密码 + 新密码强度。
   if (req.method === "POST" && pathname === "/api/me/password") {
