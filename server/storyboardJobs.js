@@ -92,6 +92,14 @@ const SAFE_JOB_REASONS = new Set([
   "AI storyboard review requested changes.",
   "AI storyboard review was uncertain; manual review is required."
 ]);
+const ASSET_CANDIDATE_IDENTITY_FIELDS = Object.freeze([
+  "id", "projectId", "videoProjectId", "storyboardId", "shotId", "assetId", "title", "status",
+  "assetVersion", "version", "contentId", "contentVersion", "contentHash", "checksum", "etag", "updatedAt"
+]);
+const ASSET_IDENTITY_FIELDS = Object.freeze([
+  "id", "projectId", "title", "status", "version", "contentId", "contentVersion", "contentHash",
+  "checksum", "etag", "updatedAt"
+]);
 
 function errorWithStatus(message, statusCode) {
   const error = new Error(message);
@@ -529,6 +537,29 @@ function appliedAssetRankCheckpoint(stored, shotId) {
     && item.currentShotId === shotId && item.state === "APPLIED") || null;
 }
 
+function safeIdentityProjection(value, fields) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return Object.fromEntries(fields.flatMap((field) => {
+    const item = value[field];
+    const type = typeof item;
+    if (!["string", "number", "boolean"].includes(type)) return [];
+    if (type === "number" && !Number.isFinite(item)) return [];
+    return [[field, typeof item === "string" ? item.slice(0, 2000) : item]];
+  }));
+}
+
+function assetCandidateIdentityFingerprint(db, candidate) {
+  const asset = Array.isArray(db.assets)
+    ? db.assets.find((item) => item?.id === candidate?.assetId
+      && (!item.projectId || item.projectId === candidate.projectId))
+    : null;
+  const identity = {
+    candidate: safeIdentityProjection(candidate, ASSET_CANDIDATE_IDENTITY_FIELDS),
+    asset: safeIdentityProjection(asset, ASSET_IDENTITY_FIELDS)
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
 function assetRecoveryContext(db, stored, snapshot, shotId) {
   const allowed = new Set(snapshot.allowedCandidateIds || []);
   const allowedCandidateIds = collection(db, "assetCandidates")
@@ -575,7 +606,9 @@ function assertAppliedRankFingerprint(db, checkpoint) {
     if (!candidate || candidate.rank !== expected.rank || candidate.score !== expected.score
       || candidate.rankReason !== expected.rankReason
       || candidate.rankedByInvocationId !== expected.rankedByInvocationId
-      || candidate.rankedAt !== expected.rankedAt) {
+      || candidate.rankedAt !== expected.rankedAt
+      || !/^[a-f0-9]{64}$/.test(expected.candidateIdentityFingerprint || "")
+      || assetCandidateIdentityFingerprint(db, candidate) !== expected.candidateIdentityFingerprint) {
       throw errorWithStatus("Asset planning ranked state changed outside the failed job", 409);
     }
   }
@@ -1113,6 +1146,7 @@ function applyAssetRank(job, dependencies, shotId, result) {
       ranked.push(candidate.id);
       rankings.push({
         candidateId: candidate.id,
+        candidateIdentityFingerprint: assetCandidateIdentityFingerprint(db, candidate),
         rank: candidate.rank,
         score: candidate.score,
         rankReason: candidate.rankReason,
@@ -1183,6 +1217,8 @@ function authorizationFailure(error) {
 function recordProcessingFailure(job, dependencies, error) {
   dependencies.transaction((db) => {
     const stored = storedJob(db, job);
+    const ownsStoredClaim = !job?.leaseToken || stored?.leaseToken === job.leaseToken;
+    if (stored && !ownsStoredClaim) return;
     if (stored) {
       stored.status = "FAILED";
       stored.error = "Storyboard job failed safely.";
@@ -1195,6 +1231,7 @@ function recordProcessingFailure(job, dependencies, error) {
     const videoProjectId = stored?.payload?.context?.videoProjectId || job.videoProjectId;
     const videoProject = collection(db, "videoProjects").find((item) => item.id === videoProjectId);
     if (!videoProject || stored?.type === "video.shot.regenerate") return;
+    if (videoProject.status !== stored?.payload?.context?.expectedStatus) return;
     if (stored?.type === "video.storyboard.review") {
       videoProject.storyboardReviewReason = "AI review could not be completed safely.";
       if (videoProject.status !== "STORYBOARD_REVIEW"

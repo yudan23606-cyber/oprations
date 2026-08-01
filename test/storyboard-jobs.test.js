@@ -563,6 +563,37 @@ test("live phase guards block cancelled jobs at claim, provider, recovery, and d
   }
 });
 
+test("an incompatible external phase fails only the stale job and preserves the authoritative project status", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+  db.videoProjects[0].status = "STORYBOARD_GENERATING";
+  let providerInvocations = 0;
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+    providerInvocations += 1;
+  })), (error) => error.statusCode === 409);
+
+  assert.equal(providerInvocations, 0);
+  assert.equal(db.scriptVersions.length, 0);
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(db.jobs[0].error, "Storyboard job failed safely.");
+  assert.equal(db.videoProjects[0].status, "STORYBOARD_GENERATING");
+});
+
+test("failure cleanup cannot overwrite a successor worker lease or its live project phase", async () => {
+  const db = database();
+  queueStoryboardJob(db, context(), "video.script.generate", {}, actor);
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependenciesFor(db, async () => {
+    db.jobs[0].leaseToken = "successor-worker-lease";
+    throw new Error("original worker lost ownership");
+  })), /failed safely/i);
+
+  assert.equal(db.jobs[0].status, "RUNNING");
+  assert.equal(db.jobs[0].leaseToken, "successor-worker-lease");
+  assert.equal(db.videoProjects[0].status, "SCRIPT_GENERATING");
+});
+
 test("shot regeneration has an explicit live phase contract and cannot revive terminal projects", async () => {
   const cancelled = storyboardDatabase({ status: "CANCELLED" });
   assert.throws(
@@ -1240,10 +1271,12 @@ test("asset recovery rejects applied-stage producer and ranked-domain drift", as
     const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
     db.assetCandidates.push({
       id: "candidate-a", projectId: "project-a", videoProjectId: "video-a",
-      storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening"
+      storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening",
+      assetId: "asset-opening-v1", assetVersion: 1
     }, {
       id: "candidate-b", projectId: "project-a", videoProjectId: "video-a",
-      storyboardId: "storyboard-a", shotId: "shot-b", status: "active", title: "Closing"
+      storyboardId: "storyboard-a", shotId: "shot-b", status: "active", title: "Closing",
+      assetId: "asset-closing-v1", assetVersion: 1
     });
     configureRecoveryModel(db, ["shot_route", "asset_rank"]);
     queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
@@ -1285,6 +1318,13 @@ test("asset recovery rejects applied-stage producer and ranked-domain drift", as
   for (const drift of [
     (db) => { db.assetCandidates = db.assetCandidates.filter((item) => item.id !== "candidate-a"); },
     (db) => { db.assetCandidates.find((item) => item.id === "candidate-a").score = 0.12; },
+    (db) => {
+      Object.assign(db.assetCandidates.find((item) => item.id === "candidate-a"), {
+        assetId: "asset-opening-replaced",
+        assetVersion: 2
+      });
+    },
+    (db) => { db.assetCandidates.find((item) => item.id === "candidate-a").title = "Replaced opening"; },
     (db) => {
       db.aiModels.push({
         id: "substitute-route-model", provider: "test", modelName: "substitute-route-model",
