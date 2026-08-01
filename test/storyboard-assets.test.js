@@ -434,6 +434,35 @@ test("keeps production-shape M2 references as needs-validation candidates withou
   assert.doesNotMatch(JSON.stringify(items), /relativePath|sha256|contentBase64|buffer/i);
 });
 
+test("normalizes portrait aspect ratios and rejects landscape, square, or contradictory known dimensions", () => {
+  const cases = [
+    { name: "normalized portrait", aspectRatio: " 90 : 160 ", width: 721, height: 1280 },
+    { name: "landscape", aspectRatio: "16:9", width: 2276, height: 1280 },
+    { name: "square", aspectRatio: "1:1", width: 1280, height: 1280 },
+    { name: "contradictory", aspectRatio: "9:16", width: 1280, height: 1280 }
+  ];
+
+  const outcomes = cases.map((item) => {
+    const db = baseDb();
+    db.characterReferences = [{
+      ...structuredClone(db.characterReferences[0]),
+      aspectRatio: item.aspectRatio,
+      width: item.width,
+      height: item.height
+    }];
+    setShotRoute(db, "avatar", { durationSeconds: 4 });
+    const candidates = discoverAssetCandidates(db, context(), "shot-a", NOW);
+    return { name: item.name, offered: candidates.some((candidate) => candidate.assetId === "host-reference") };
+  });
+
+  assert.deepEqual(outcomes, [
+    { name: "normalized portrait", offered: true },
+    { name: "landscape", offered: false },
+    { name: "square", offered: false },
+    { name: "contradictory", offered: false }
+  ]);
+});
+
 test("rejects model-route drift between ranking resolution and provider invocation", async () => {
   const db = baseDb();
   db.aiModels.push(aiModel("different-model"));
@@ -576,6 +605,33 @@ test("confirming a replacement atomically supersedes the prior candidate while p
   assert.equal(db.assetConfirmations.length, 2);
   assert.equal(db.assetConfirmations.find((item) => item.id === firstConfirmation.id).status, "superseded");
   assert.equal(db.assetConfirmations.find((item) => item.id === secondConfirmation.id).status, "confirmed");
+});
+
+test("reconfirming a superseded candidate clears stale markers and keeps one independent current history record", () => {
+  const db = baseDb();
+  db.assets.push({
+    ...structuredClone(db.assets[0]),
+    id: "asset-second",
+    title: "Second compatible ocean installation clip",
+    version: 1,
+    updatedAt: "2026-07-22T00:00:00.000Z"
+  });
+  const candidates = discoverAssetCandidates(db, context(), "shot-a", NOW);
+  const first = candidates.find((item) => item.assetId === "asset-good");
+  const second = candidates.find((item) => item.assetId === "asset-second");
+
+  confirmAssetCandidate(db, context(), "shot-a", first.id, "shot-v1", actor);
+  confirmAssetCandidate(db, context(), "shot-a", second.id, "shot-v1", actor);
+  const currentConfirmation = confirmAssetCandidate(db, context(), "shot-a", first.id, "shot-v1", actor);
+
+  const currentCandidate = db.assetCandidates.find((item) => item.id === first.id);
+  assert.equal(db.assetCandidates.filter((item) => item.confirmationStatus === "confirmed").length, 1);
+  assert.equal(currentCandidate.confirmationStatus, "confirmed");
+  assert.equal(Object.hasOwn(currentCandidate, "supersededAt"), false);
+  assert.equal(Object.hasOwn(currentCandidate, "supersededByCandidateId"), false);
+  assert.equal(db.assetConfirmations.length, 3);
+  assert.equal(db.assetConfirmations.filter((item) => item.status === "confirmed").length, 1);
+  assert.equal(db.assetConfirmations.find((item) => item.id === currentConfirmation.id).status, "confirmed");
 });
 
 test("creates an idempotent, path-free requirement sheet from the current topic, script, and routed shot", () => {

@@ -20,6 +20,8 @@ const MAX_REASON_LENGTH = 500;
 const MAX_CANDIDATES = 100;
 const MAX_NOTE_LENGTH = 1000;
 const MAX_CONSTRAINTS = 20;
+const ASPECT_RATIO_TOLERANCE = 0.02;
+const ASPECT_ORIENTATIONS = new Set(["portrait", "landscape", "square"]);
 
 const ROUTE_TYPES = Object.freeze({
   ai_video: new Set(["video", "image", "character_reference"]),
@@ -96,12 +98,48 @@ function parseResolution(asset) {
   return { width, height };
 }
 
+function normalizedAspectRatio(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  const pair = text.match(/^(\d+(?:\.\d+)?)\s*[:/x脳]\s*(\d+(?:\.\d+)?)$/i);
+  if (pair) {
+    const width = Number(pair[1]);
+    const height = Number(pair[2]);
+    return width > 0 && height > 0 ? width / height : undefined;
+  }
+  const decimal = Number(text);
+  return Number.isFinite(decimal) && decimal > 0 ? decimal : undefined;
+}
+
+function ratiosAgree(left, right) {
+  return Math.abs(left - right) <= ASPECT_RATIO_TOLERANCE;
+}
+
+function ratioOrientation(ratio) {
+  if (ratiosAgree(ratio, 1)) return "square";
+  return ratio < 1 ? "portrait" : "landscape";
+}
+
 function compatibleAspect(asset, targetRatio) {
-  if (asset.aspectRatio !== undefined) return asset.aspectRatio === targetRatio;
-  if (asset.orientation !== undefined && String(asset.orientation).toLowerCase() !== "portrait") return false;
+  const target = normalizedAspectRatio(targetRatio);
+  if (target === undefined) return false;
+  const declaredPresent = asset.aspectRatio !== undefined;
+  const declared = declaredPresent ? normalizedAspectRatio(asset.aspectRatio) : undefined;
+  if (declaredPresent && declared === undefined) return false;
   const { width, height } = parseResolution(asset);
-  if (!width || !height) return false;
-  return Math.abs(width / height - 9 / 16) <= 0.02;
+  const dimensions = width && height && width > 0 && height > 0 ? width / height : undefined;
+  if (declared !== undefined && !ratiosAgree(declared, target)) return false;
+  if (dimensions !== undefined && !ratiosAgree(dimensions, target)) return false;
+  if (declared !== undefined && dimensions !== undefined && !ratiosAgree(declared, dimensions)) return false;
+  if (asset.orientation !== undefined) {
+    const orientation = String(asset.orientation).trim().toLowerCase();
+    if (!ASPECT_ORIENTATIONS.has(orientation)) return false;
+    if (orientation !== ratioOrientation(target)) return false;
+    if (declared !== undefined && orientation !== ratioOrientation(declared)) return false;
+    if (dimensions !== undefined && orientation !== ratioOrientation(dimensions)) return false;
+  }
+  return declared !== undefined || dimensions !== undefined;
 }
 
 function sufficientResolution(asset) {
@@ -166,6 +204,7 @@ function rawReferenceCompatibility(reference) {
   const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
   return {
     ...(typeof reference.aspectRatio === "string" ? { aspectRatio: reference.aspectRatio } : {}),
+    ...(typeof reference.orientation === "string" ? { orientation: reference.orientation } : {}),
     ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     ...(width !== undefined ? { width } : {}),
     ...(height !== undefined ? { height } : {})
@@ -175,9 +214,9 @@ function rawReferenceCompatibility(reference) {
 function referenceCompatibility(reference, targetRatio) {
   const { width, height } = parseResolution(reference);
   const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
-  const aspectRatio = typeof reference.aspectRatio === "string"
-    ? reference.aspectRatio
-    : width && height ? targetRatio : "unknown";
+  const aspectKnown = normalizedAspectRatio(reference.aspectRatio) !== undefined
+    || Boolean(width && height && width > 0 && height > 0);
+  const aspectRatio = aspectKnown ? targetRatio : "unknown";
   const resolutionKnown = Boolean(width && height);
   const durationNeeded = inferredType(reference) === "video";
   const needsValidation = aspectRatio === "unknown" || !resolutionKnown
@@ -658,9 +697,12 @@ function confirmAssetCandidate(db, context = {}, shotId, candidateId, expectedSh
     previousCandidate.updatedAt = now;
   }
   collection(db, "assetConfirmations").push(confirmation);
+  delete candidate.supersededAt;
+  delete candidate.supersededByCandidateId;
   candidate.confirmationStatus = "confirmed";
   candidate.confirmedBy = actor.id;
   candidate.confirmedAt = now;
+  candidate.updatedAt = now;
   state.shot.assetConfirmationStatus = "confirmed";
   state.shot.updatedAt = now;
   return clone(confirmation);
