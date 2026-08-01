@@ -17,7 +17,12 @@ const {
   confirmAssetCandidate,
   createAssetRequirement
 } = require("../storyboardAssets");
-const { queueStoryboardJob, storyboardJobDto, transitionVideoProjectStatus } = require("../storyboardJobs");
+const {
+  STORYBOARD_JOB_TYPES,
+  queueStoryboardJob,
+  storyboardJobDto,
+  transitionVideoProjectStatus
+} = require("../storyboardJobs");
 const { getStoryboardReviewPolicy, updateStoryboardReviewPolicy } = require("../storyboardPolicy");
 const {
   createShot,
@@ -80,6 +85,21 @@ const BLOCKING_MARKERS = new Set([
   "needs_validation", "needs_reconfirmation", "blocking", "blocked", "failed",
   "authorization_required"
 ]);
+const TERMINAL_JOB_STATUSES = new Set(["COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED"]);
+const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
+const DOWNSTREAM_STORYBOARD_STATUSES = new Set([
+  "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "READY_FOR_VIDEO"
+]);
+const CREDENTIAL_PATTERNS = Object.freeze([
+  /\bghp_[a-z0-9]{20,}\b/gi,
+  /\bgithub_pat_[a-z0-9_]{20,}\b/gi,
+  /\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/gi,
+  /\bxox[baprs]-[a-z0-9-]{10,}\b/gi,
+  /\bAIza[a-z0-9_-]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[^\s,;]+/gi,
+  /\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+\b/gi
+]);
 
 function routeError(message, statusCode = 400) {
   const error = new Error(message);
@@ -108,9 +128,11 @@ function collection(db, name) {
   return db[name];
 }
 
-function tokenShaped(value) {
-  return typeof value === "string"
-    && /^(?:sk|tok|ghp|github_pat|bearer|api)[-_][a-z0-9_-]{12,}$/i.test(value.trim());
+function redactCredentialValues(value) {
+  if (typeof value !== "string") return value;
+  let safe = sanitizeSnapshotValue(value);
+  for (const pattern of CREDENTIAL_PATTERNS) safe = safe.replace(pattern, "[redacted]");
+  return safe;
 }
 
 function safeValue(value) {
@@ -118,8 +140,7 @@ function safeValue(value) {
   if (Array.isArray(value)) return value.map(safeValue).filter((item) => item !== undefined);
   if (value instanceof Date) return value.toISOString();
   if (!value || typeof value !== "object") {
-    if (tokenShaped(value)) return undefined;
-    return typeof value === "string" ? sanitizeSnapshotValue(value) : value;
+    return typeof value === "string" ? redactCredentialValues(value) : value;
   }
   if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return undefined;
   return Object.fromEntries(Object.entries(value).flatMap(([key, nested]) => {
@@ -198,13 +219,14 @@ function boundedId(value) {
 }
 
 function auditDetail(value = {}) {
+  const sanitized = safeValue(value) || {};
   const allowed = [
     "videoProjectId", "scriptVersionId", "storyboardId", "storyboardRevision", "reviewId",
     "shotId", "shotVersionId", "candidateId", "requirementSheetId", "accountId", "status",
     "version", "modelId", "providerId", "policy"
   ];
   return Object.fromEntries(allowed.flatMap((field) => {
-    const item = value[field];
+    const item = sanitized[field];
     if (typeof item === "number" && Number.isSafeInteger(item)) return [[field, item]];
     if (typeof item === "string" && item.length <= 200
       && (field === "status" || field === "policy" || SAFE_ID.test(item))) return [[field, item]];
@@ -251,10 +273,34 @@ function assertOperator(db, user, videoProject) {
   )) throw routeError("Active account operator authority is required", 403);
 }
 
+function liveActor(db, user) {
+  const actor = collection(db, "users").find((item) => item.id === user?.id);
+  if (!actor || !isEnabledStatus(actor.status)) {
+    throw routeError("Active actor authority is required", 403);
+  }
+  return actor;
+}
+
+function liveOperator(db, user, videoProject) {
+  const actor = liveActor(db, user);
+  assertOperator(db, actor, videoProject);
+  return actor;
+}
+
+function liveAdmin(db, user, projectId) {
+  const actor = liveActor(db, user);
+  assertAdmin(db, actor, projectId);
+  return actor;
+}
+
 function assertMutable(videoProject) {
   if (["READY_FOR_VIDEO", "CANCELLED"].includes(videoProject.status)) {
     throw routeError("Video project is not editable", 409);
   }
+}
+
+function assertStoryboardMutable(videoProject) {
+  if (videoProject.status === "CANCELLED") throw routeError("Video project is not editable", 409);
 }
 
 function assertAdmin(db, user, projectId) {
@@ -302,6 +348,45 @@ function blockingValue(value) {
   if (Array.isArray(value)) return value.some(blockingValue);
   if (!value || typeof value !== "object") return false;
   return Object.values(value).some(blockingValue);
+}
+
+function invalidateOutdatedStoryboardAssets(db, videoProject) {
+  const currentVersionByShot = new Map(collection(db, "shots")
+    .filter((shot) => shot.videoProjectId === videoProject.id && shot.status !== "INACTIVE")
+    .map((shot) => [shot.id, shot.currentVersionId]));
+  const outdated = (item) => item.videoProjectId === videoProject.id
+    && currentVersionByShot.get(item.shotId) !== item.shotVersionId;
+  for (const candidate of collection(db, "assetCandidates")) {
+    if (!outdated(candidate)) continue;
+    if (candidate.confirmationStatus === "confirmed") candidate.confirmationStatus = "needs_reconfirmation";
+    if (candidate.status === "active") candidate.status = "superseded";
+  }
+  for (const confirmation of collection(db, "assetConfirmations")) {
+    if (outdated(confirmation) && confirmation.status === "confirmed") {
+      confirmation.status = "needs_reconfirmation";
+    }
+  }
+  for (const requirement of collection(db, "assetRequirements")) {
+    if (outdated(requirement) && requirement.status === "required") requirement.status = "superseded";
+  }
+}
+
+function invalidateStoryboardDownstream(db, videoProject, actor) {
+  invalidateOutdatedStoryboardAssets(db, videoProject);
+  if (DOWNSTREAM_STORYBOARD_STATUSES.has(videoProject.status)) {
+    transitionVideoProjectStatus(videoProject, "STORYBOARD_REVIEW", actor);
+  }
+  delete videoProject.readyForVideo;
+}
+
+function assertStoryboardRevision(db, videoProject, expectedRevision, required = false) {
+  const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
+    && item.videoProjectId === videoProject.id);
+  if (!board) throw routeError("Storyboard not found", 404);
+  if (expectedRevision === undefined && !required) return board;
+  if (!Number.isInteger(expectedRevision)) throw routeError("expectedRevision is required", 400);
+  if (expectedRevision !== board.revision) throw routeError("Storyboard revision conflict", 409);
+  return board;
 }
 
 function exactApprovedReview(db, videoProject, board) {
@@ -504,8 +589,13 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
     && Number.isSafeInteger(item.revision) && item.revision > 0);
   if (!board) throw routeError("Current storyboard is stale or invalid", 409);
   const review = exactApprovedReview(db, videoProject, board);
-  if (collection(db, "jobs").some((job) => job.videoProjectId === videoProject.id && job.status === "FAILED")) {
+  const relevantJobs = collection(db, "jobs").filter((job) => job.videoProjectId === videoProject.id
+    && STORYBOARD_JOB_TYPE_SET.has(job.type));
+  if (relevantJobs.some((job) => job.status === "FAILED")) {
     throw routeError("A failed storyboard job blocks finalization", 409);
+  }
+  if (relevantJobs.some((job) => !TERMINAL_JOB_STATUSES.has(job.status))) {
+    throw routeError("An unfinished storyboard job blocks finalization", 409);
   }
 
   const shots = collection(db, "shots")
@@ -523,13 +613,14 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   const now = validationNow;
   let totalDurationSeconds = 0;
   const manifestShots = shots.map((shot) => {
-    if (shot.status === "AUTHORIZATION_REQUIRED" || blockingValue(shot.assetConfirmationStatus)) {
+    if (shot.status === "AUTHORIZATION_REQUIRED" || blockingValue(shot)) {
       throw routeError("Shot authorization or asset confirmation is blocking", 409);
     }
     const version = collection(db, "shotVersions")
       .find((item) => item.id === shot.currentVersionId && item.shotId === shot.id
         && Number.isSafeInteger(item.version) && item.version > 0);
     if (!version) throw routeError("Current immutable shot version is missing", 409);
+    if (blockingValue(version)) throw routeError("Current shot version needs validation", 409);
     validateShotRoute(version, { consumerFactSourceIds: currentFactSourceIds(db, projectId) });
     totalDurationSeconds += version.durationSeconds;
     const characterIds = validateBindings(db, videoProject, version.characterBindings, now);
@@ -544,9 +635,13 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
     }
     const confirmed = currentConfirmations.filter((item) => item.status === "confirmed");
     if (confirmed.length > 1) throw routeError("A shot has multiple confirmed assets", 409);
-    const requirements = collection(db, "assetRequirements")
+    const currentRequirements = collection(db, "assetRequirements")
       .filter((item) => item.videoProjectId === videoProject.id && item.storyboardId === board.id
-        && item.shotId === shot.id && item.shotVersionId === version.id && item.status === "required");
+        && item.shotId === shot.id && item.shotVersionId === version.id);
+    if (currentRequirements.some(blockingValue)) {
+      throw routeError("Asset requirement needs validation or reconfirmation", 409);
+    }
+    const requirements = currentRequirements.filter((item) => item.status === "required");
     if (!confirmed.length && requirements.length !== 1) {
       throw routeError("A confirmed asset or one requirement sheet is required", 409);
     }
@@ -617,10 +712,11 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const input = videoProjectInput(body, projectId);
     const item = transaction((nextDb) => {
-      if (!canOperatePlatformAccount(user, projectId, input.platformAccountId, nextDb)) {
+      const actor = liveActor(nextDb, user);
+      if (!canOperatePlatformAccount(actor, projectId, input.platformAccountId, nextDb)) {
         throw routeError("Active account operator authority is required", 403);
       }
-      return createVideoProject(nextDb, input, user);
+      return createVideoProject(nextDb, input, actor);
     });
     auditMutation(req, user, "create", "videoProject", item.id, projectId, {
       videoProjectId: item.id, status: item.status
@@ -640,9 +736,12 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     if (req.method === "PATCH") {
       assertAdmin(db, user, projectId);
       const body = await parseRouteBody(req);
-      const item = transaction((nextDb) => updateStoryboardReviewPolicy(
-        nextDb, projectId, policy[2], { policy: body.policy }, user
-      ));
+      const item = transaction((nextDb) => {
+        const actor = liveAdmin(nextDb, user, projectId);
+        return updateStoryboardReviewPolicy(
+          nextDb, projectId, policy[2], { policy: body.policy }, actor
+        );
+      });
       auditMutation(req, user, "update", "storyboardReviewPolicy", item.id, projectId, {
         accountId: policy[2], policy: item.policy
       });
@@ -663,14 +762,19 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     assertOperator(db, user, videoProject);
     assertMutable(videoProject);
     const body = await parseRouteBody(req);
-    const item = transaction((nextDb) => updateVideoProject(
-      nextDb,
-      projectId,
-      detail[2],
-      pick(body, ["title", "topic", "aspectRatio", "targetDurationSeconds"]),
-      body.expectedUpdatedAt,
-      user
-    ));
+    const item = transaction((nextDb) => {
+      const current = rawVideoProject(nextDb, projectId, detail[2]);
+      const actor = liveOperator(nextDb, user, current);
+      assertMutable(current);
+      return updateVideoProject(
+        nextDb,
+        projectId,
+        detail[2],
+        pick(body, ["title", "topic", "aspectRatio", "targetDurationSeconds"]),
+        body.expectedUpdatedAt,
+        actor
+      );
+    });
     auditMutation(req, user, "update", "videoProject", item.id, projectId, {
       videoProjectId: item.id, status: item.status
     });
@@ -698,9 +802,9 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const job = transaction((nextDb) => {
       const videoProject = rawVideoProject(nextDb, projectId, jobAction[2]);
-      assertOperator(nextDb, user, videoProject);
+      const actor = liveOperator(nextDb, user, videoProject);
       assertMutable(videoProject);
-      return queueStoryboardJob(nextDb, context(projectId, videoProject.id), type, body, user);
+      return queueStoryboardJob(nextDb, context(projectId, videoProject.id), type, body, actor);
     });
     auditMutation(req, user, "queue", "storyboardJob", job.id, projectId, {
       videoProjectId: jobAction[2], status: job.status
@@ -714,10 +818,10 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const videoProject = rawVideoProject(nextDb, projectId, confirmScript[2]);
-      assertOperator(nextDb, user, videoProject);
+      const actor = liveOperator(nextDb, user, videoProject);
       assertMutable(videoProject);
       return confirmScriptVersion(
-        nextDb, context(projectId, videoProject.id), body.versionId, body.expectedCurrentVersionId, user
+        nextDb, context(projectId, videoProject.id), body.versionId, body.expectedCurrentVersionId, actor
       );
     });
     auditMutation(req, user, "confirm", "storyboardScript", item.id, projectId, {
@@ -739,6 +843,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     assertAdmin(db, user, projectId);
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
+      const actor = liveAdmin(nextDb, user, projectId);
       const videoProject = rawVideoProject(nextDb, projectId, review[2]);
       const board = collection(nextDb, "storyboards").find((candidate) => candidate.id === videoProject.storyboardId
         && candidate.videoProjectId === videoProject.id);
@@ -753,11 +858,13 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
         storyboardId: board.id, storyboardRevision: board.revision,
         scriptVersionId: videoProject.currentScriptVersionId, reviewType: "manual",
         decision: PASS_DECISIONS.has(decision) ? "pass" : "reject",
-        summary: typeof body.summary === "string" ? body.summary.slice(0, 1000) : "",
-        issues: [], createdBy: user.id, createdAt: new Date().toISOString()
+        summary: typeof body.summary === "string"
+          ? redactCredentialValues(body.summary).slice(0, 1000)
+          : "",
+        issues: [], createdBy: actor.id, createdAt: new Date().toISOString()
       };
       collection(nextDb, "storyboardReviews").push(record);
-      if (record.decision === "pass") transitionVideoProjectStatus(videoProject, "STORYBOARD_APPROVED", user);
+      if (record.decision === "pass") transitionVideoProjectStatus(videoProject, "STORYBOARD_APPROVED", actor);
       return record;
     });
     auditMutation(req, user, "review", "storyboardReview", item.id, projectId, {
@@ -780,11 +887,12 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     assertAdmin(db, user, projectId);
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
+      const actor = liveAdmin(nextDb, user, projectId);
       const videoProject = rawVideoProject(nextDb, projectId, finalize[2]);
       if (requiredText(body.expectedUpdatedAt, "expectedUpdatedAt") !== videoProject.updatedAt) {
         throw routeError("Video project update conflict", 409);
       }
-      transitionVideoProjectStatus(videoProject, "READY_FOR_VIDEO", user);
+      transitionVideoProjectStatus(videoProject, "READY_FOR_VIDEO", actor);
       const authorizationVerifiedAt = new Date().toISOString();
       const manifest = buildReadyForVideoManifest(nextDb, context(projectId, videoProject.id, {
         authorizationVerifiedAt,
@@ -810,9 +918,12 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const videoProject = rawVideoProject(nextDb, projectId, requiredText(body.videoProjectId, "videoProjectId"));
-      assertOperator(nextDb, user, videoProject);
-      assertMutable(videoProject);
-      return createShot(nextDb, context(projectId, videoProject.id), shotInput(body), user);
+      const actor = liveOperator(nextDb, user, videoProject);
+      assertStoryboardMutable(videoProject);
+      assertStoryboardRevision(nextDb, videoProject, body.expectedRevision, true);
+      const created = createShot(nextDb, context(projectId, videoProject.id), shotInput(body), actor);
+      invalidateStoryboardDownstream(nextDb, videoProject, actor);
+      return created;
     });
     auditMutation(req, user, "create", "storyboardShot", item.id, projectId, {
       videoProjectId: body.videoProjectId, shotId: item.id, shotVersionId: item.currentVersionId
@@ -828,11 +939,13 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const videoProject = rawVideoProject(nextDb, projectId, requiredText(body.videoProjectId, "videoProjectId"));
-      assertOperator(nextDb, user, videoProject);
-      assertMutable(videoProject);
-      return reorderShots(
-        nextDb, context(projectId, videoProject.id), body.orderedShotIds, body.expectedRevision, user
+      const actor = liveOperator(nextDb, user, videoProject);
+      assertStoryboardMutable(videoProject);
+      const reordered = reorderShots(
+        nextDb, context(projectId, videoProject.id), body.orderedShotIds, body.expectedRevision, actor
       );
+      invalidateStoryboardDownstream(nextDb, videoProject, actor);
+      return reordered;
     });
     auditMutation(req, user, "reorder", "storyboard", item.id, projectId, {
       videoProjectId: body.videoProjectId, storyboardId: item.id, storyboardRevision: item.revision
@@ -846,19 +959,31 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const scope = findShotVideoProject(nextDb, projectId, shotItem[2], body.videoProjectId);
-      assertOperator(nextDb, user, scope.videoProject);
-      assertMutable(scope.videoProject);
+      const actor = liveOperator(nextDb, user, scope.videoProject);
+      assertStoryboardMutable(scope.videoProject);
       if (body.status === "INACTIVE") {
-        return deactivateShot(nextDb, context(projectId, scope.videoProject.id), scope.shot.id, user);
+        assertStoryboardRevision(nextDb, scope.videoProject, body.expectedRevision, true);
+        const expectedVersionId = requiredText(body.expectedCurrentVersionId, "expectedCurrentVersionId");
+        if (expectedVersionId !== scope.shot.currentVersionId) {
+          throw routeError("Shot version conflict", 409);
+        }
+        const deactivated = deactivateShot(
+          nextDb, context(projectId, scope.videoProject.id), scope.shot.id, actor
+        );
+        invalidateStoryboardDownstream(nextDb, scope.videoProject, actor);
+        return deactivated;
       }
-      return createShotVersion(
+      assertStoryboardRevision(nextDb, scope.videoProject, body.expectedRevision);
+      const version = createShotVersion(
         nextDb,
         context(projectId, scope.videoProject.id),
         scope.shot.id,
         shotInput(body),
         body.expectedCurrentVersionId,
-        user
+        actor
       );
+      invalidateStoryboardDownstream(nextDb, scope.videoProject, actor);
+      return version;
     });
     auditMutation(req, user, "update", "storyboardShot", shotItem[2], projectId, {
       videoProjectId: body.videoProjectId, shotId: shotItem[2], shotVersionId: item.id || item.currentVersionId,
@@ -873,14 +998,14 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const job = transaction((nextDb) => {
       const scope = findShotVideoProject(nextDb, projectId, regenerate[2], body.videoProjectId);
-      assertOperator(nextDb, user, scope.videoProject);
+      const actor = liveOperator(nextDb, user, scope.videoProject);
       assertMutable(scope.videoProject);
       return queueStoryboardJob(
         nextDb,
         context(projectId, scope.videoProject.id),
         "video.shot.regenerate",
         { ...body, shotId: scope.shot.id },
-        user
+        actor
       );
     });
     auditMutation(req, user, "queue", "storyboardJob", job.id, projectId, {
@@ -895,16 +1020,19 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const scope = findShotVideoProject(nextDb, projectId, rollback[2], body.videoProjectId);
-      assertOperator(nextDb, user, scope.videoProject);
-      assertMutable(scope.videoProject);
-      return rollbackShotVersion(
+      const actor = liveOperator(nextDb, user, scope.videoProject);
+      assertStoryboardMutable(scope.videoProject);
+      assertStoryboardRevision(nextDb, scope.videoProject, body.expectedRevision);
+      const version = rollbackShotVersion(
         nextDb,
         context(projectId, scope.videoProject.id),
         scope.shot.id,
         body.sourceVersionId,
         body.expectedCurrentVersionId,
-        user
+        actor
       );
+      invalidateStoryboardDownstream(nextDb, scope.videoProject, actor);
+      return version;
     });
     auditMutation(req, user, "rollback", "storyboardShot", rollback[2], projectId, {
       videoProjectId: body.videoProjectId, shotId: rollback[2], shotVersionId: item.id, version: item.version
@@ -938,7 +1066,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const scope = findShotVideoProject(nextDb, projectId, confirmation[2], body.videoProjectId);
-      assertOperator(nextDb, user, scope.videoProject);
+      const actor = liveOperator(nextDb, user, scope.videoProject);
       assertMutable(scope.videoProject);
       return confirmAssetCandidate(
         nextDb,
@@ -946,7 +1074,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
         scope.shot.id,
         body.candidateId,
         body.expectedShotVersionId,
-        user
+        actor
       );
     });
     auditMutation(req, user, "confirm", "storyboardAsset", item.id, projectId, {
@@ -973,7 +1101,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
     const body = await parseRouteBody(req);
     const item = transaction((nextDb) => {
       const scope = findShotVideoProject(nextDb, projectId, requirements[2], body.videoProjectId);
-      assertOperator(nextDb, user, scope.videoProject);
+      liveOperator(nextDb, user, scope.videoProject);
       assertMutable(scope.videoProject);
       return createAssetRequirement(
         nextDb,

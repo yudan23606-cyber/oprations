@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -52,6 +53,41 @@ async function request(baseUrl, method, pathname, token, body) {
   });
   const payload = response.status === 204 ? null : await response.json();
   return { status: response.status, body: payload };
+}
+
+function slowJsonRequest(baseUrl, method, pathname, token, body) {
+  const target = new URL(pathname, baseUrl);
+  const payload = JSON.stringify(body);
+  const splitAt = Math.max(1, payload.length - 1);
+  let finish;
+  const response = new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload)
+      }
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null });
+      });
+    });
+    req.once("error", reject);
+    req.write(payload.slice(0, splitAt));
+    finish = () => req.end(payload.slice(splitAt));
+  });
+  return { response, finish };
+}
+
+async function letServerReachBodyParser() {
+  await new Promise((resolve) => setTimeout(resolve, 100));
 }
 
 function seedDatabase({ compatibilityState = "validated", replaceAsset = false, revokeCharacter = false } = {}) {
@@ -388,3 +424,208 @@ for (const [name, options, expected] of [
     assert.equal(persisted.videoProjects[0].readyForVideo, undefined);
   });
 }
+
+test("mutation commit boundary rejects a storyboard review after administrator revocation", async (t) => {
+  const seed = seedDatabase();
+  seed.db.videoProjects[0].status = "STORYBOARD_REVIEW";
+  seed.db.storyboardReviews = [];
+  const { baseUrl, temp } = await startServer(t, seed);
+  const slow = slowJsonRequest(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/storyboard/review",
+    "token-admin",
+    { expectedRevision: 3, decision: "pass" }
+  );
+  await letServerReachBodyParser();
+
+  const revoked = await request(
+    baseUrl, "DELETE", "/api/projects/project-a/members/user-admin", "token-super"
+  );
+  assert.equal(revoked.status, 200);
+  slow.finish();
+  const response = await slow.response;
+  assert.equal(response.status, 403);
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.storyboardReviews.length, 0);
+  assert.equal(persisted.videoProjects[0].status, "STORYBOARD_REVIEW");
+});
+
+test("mutation commit boundary rejects finalize after administrator revocation", async (t) => {
+  const seed = seedDatabase();
+  const { baseUrl, temp } = await startServer(t, seed);
+  const slow = slowJsonRequest(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  await letServerReachBodyParser();
+
+  const revoked = await request(
+    baseUrl, "DELETE", "/api/projects/project-a/members/user-admin", "token-super"
+  );
+  assert.equal(revoked.status, 200);
+  slow.finish();
+  const response = await slow.response;
+  assert.equal(response.status, 403);
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+  assert.equal(persisted.videoProjects[0].readyForVideo, undefined);
+});
+
+test("mutation commit boundary rejects video edits after account operator revocation", async (t) => {
+  const seed = seedDatabase();
+  const { baseUrl, temp } = await startServer(t, seed);
+  const slow = slowJsonRequest(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/video-projects/video-a",
+    "token-operator",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z", title: "Must not persist" }
+  );
+  await letServerReachBodyParser();
+
+  const revoked = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/platform-accounts/account-a",
+    "token-admin",
+    { operatorUserIds: [] }
+  );
+  assert.equal(revoked.status, 200);
+  slow.finish();
+  const response = await slow.response;
+  assert.equal(response.status, 403);
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.videoProjects[0].title, "Summer exhibit");
+});
+
+test("finalize rejects nonterminal jobs and blocking current M3 records", async (t) => {
+  const running = seedDatabase();
+  running.db.jobs.push({
+    id: "job-running", projectId: "project-a", videoProjectId: "video-a",
+    type: "video.shot.regenerate", status: "RUNNING"
+  });
+  const runningServer = await startServer(t, running);
+  const runningResponse = await request(
+    runningServer.baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  assert.equal(runningResponse.status, 409);
+  assert.match(runningResponse.body.error, /job|complete|running|final/i);
+
+  const blocked = seedDatabase();
+  blocked.db.shotVersions[0].validationStatus = "needs_validation";
+  const blockedServer = await startServer(t, blocked);
+  const blockedResponse = await request(
+    blockedServer.baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  assert.equal(blockedResponse.status, 409);
+  assert.match(blockedResponse.body.error, /validation|blocking|shot/i);
+});
+
+test("public DTOs redact embedded credential-shaped strings", async (t) => {
+  const seed = seedDatabase();
+  const embedded = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  seed.db.scriptVersions[0].narration = `Narration accidentally contains ${embedded} inside prose.`;
+  const { baseUrl } = await startServer(t, seed);
+  const response = await request(
+    baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/scripts", "token-operator"
+  );
+  assert.equal(response.status, 200);
+  const serialized = JSON.stringify(response.body);
+  assert.equal(serialized.includes(embedded), false);
+  assert.match(serialized, /redacted/i);
+});
+
+test("shot deactivation and manual creation require current storyboard concurrency tokens", async (t) => {
+  const { baseUrl, temp } = await startServer(t, seedDatabase());
+  const missingDeactivate = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/shot-a",
+    "token-operator",
+    { videoProjectId: "video-a", status: "INACTIVE" }
+  );
+  assert.equal(missingDeactivate.status, 400);
+
+  const staleDeactivate = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/shot-a",
+    "token-operator",
+    {
+      videoProjectId: "video-a", status: "INACTIVE", expectedRevision: 2,
+      expectedCurrentVersionId: "shot-v1"
+    }
+  );
+  assert.equal(staleDeactivate.status, 409);
+
+  const missingCreate = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/shots",
+    "token-operator",
+    {
+      videoProjectId: "video-a", visualType: "image", durationSeconds: 5,
+      transition: "cut", description: "A topic-specific establishing image",
+      characterBindings: [{ role: "primary", characterId: "character-a" }]
+    }
+  );
+  assert.equal(missingCreate.status, 400);
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.shots.find((item) => item.id === "shot-a").status, "ACTIVE");
+  assert.equal(persisted.storyboards[0].revision, 3);
+});
+
+test("manual shot mutation invalidates downstream state and permits an exact fresh review", async (t) => {
+  const { baseUrl, temp } = await startServer(t, seedDatabase());
+  const updated = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/shot-a",
+    "token-operator",
+    {
+      videoProjectId: "video-a", expectedRevision: 3, expectedCurrentVersionId: "shot-v1",
+      visualType: "project_asset", durationSeconds: 8, transition: "cut",
+      description: "The selected topic determines the new scene and action",
+      characterBindings: [{ role: "primary", characterId: "character-a" }]
+    }
+  );
+  assert.equal(updated.status, 200);
+
+  let persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.storyboards[0].revision, 4);
+  assert.equal(persisted.videoProjects[0].status, "STORYBOARD_REVIEW");
+  assert.equal(persisted.videoProjects[0].readyForVideo, undefined);
+  assert.equal(persisted.assetCandidates.find((item) => item.shotId === "shot-a").status, "superseded");
+  assert.equal(
+    persisted.assetConfirmations.find((item) => item.shotId === "shot-a").status,
+    "needs_reconfirmation"
+  );
+
+  const reviewed = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/storyboard/review",
+    "token-admin",
+    { expectedRevision: 4, decision: "pass" }
+  );
+  assert.equal(reviewed.status, 200);
+  persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.videoProjects[0].status, "STORYBOARD_APPROVED");
+  assert.equal(persisted.storyboardReviews.at(-1).storyboardRevision, 4);
+});
