@@ -556,6 +556,64 @@ test("reference fingerprints normalize equivalent evidence and replace candidate
   ]);
 });
 
+test("material reference identity drift retires the confirmed identity and requires reconfirmation", () => {
+  const db = baseDb();
+  const reference = db.characterReferences[0];
+  db.characterReferences = [reference];
+  delete reference.width;
+  delete reference.height;
+  reference.aspectRatio = 9 / 16;
+  setShotRoute(db, "avatar", { durationSeconds: 4 });
+
+  const first = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+  confirmAssetCandidate(db, context(), "shot-a", first.id, "shot-v1", actor);
+  const firstStored = db.assetCandidates.find((item) => item.id === first.id);
+  const stableSourceKey = firstStored.sourceKey;
+  const historicalConfirmationId = db.assetConfirmations[0].id;
+
+  reference.aspectRatio = 0.56;
+  const replacement = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+  const replacementStored = db.assetCandidates.find((item) => item.id === replacement.id);
+
+  assert.notEqual(replacement.id, first.id);
+  assert.equal(replacementStored.sourceKey, stableSourceKey);
+  assert.equal(replacementStored.shotVersionId, firstStored.shotVersionId);
+  assert.notEqual(replacementStored.identityFingerprint, firstStored.identityFingerprint);
+  assert.equal(db.assetCandidates.filter((item) => item.status === "active").length, 1);
+  assert.equal(firstStored.status, "superseded");
+  assert.equal(firstStored.confirmationStatus, "needs_reconfirmation");
+  assert.equal(replacementStored.status, "active");
+  assert.equal(replacementStored.confirmationStatus, "unconfirmed");
+  assert.equal(db.assetConfirmations.length, 1);
+  assert.equal(db.assetConfirmations[0].id, historicalConfirmationId);
+  assert.equal(db.assetConfirmations[0].status, "needs_reconfirmation");
+  assert.equal(db.shots[0].assetConfirmationStatus, "needs_reconfirmation");
+});
+
+test("equivalent reference fingerprint formatting preserves one active confirmed identity", () => {
+  const db = baseDb();
+  const reference = db.characterReferences[0];
+  db.characterReferences = [reference];
+  delete reference.width;
+  delete reference.height;
+  reference.aspectRatio = 9 / 16;
+  setShotRoute(db, "avatar", { durationSeconds: 4 });
+
+  const first = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+  const confirmation = confirmAssetCandidate(db, context(), "shot-a", first.id, "shot-v1", actor);
+  reference.aspectRatio = " 90 : 160 ";
+  const rediscovered = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+
+  assert.equal(rediscovered.id, first.id);
+  assert.equal(db.assetCandidates.length, 1);
+  assert.equal(db.assetCandidates[0].status, "active");
+  assert.equal(db.assetCandidates[0].confirmationStatus, "confirmed");
+  assert.equal(db.assetConfirmations.length, 1);
+  assert.equal(db.assetConfirmations[0].id, confirmation.id);
+  assert.equal(db.assetConfirmations[0].status, "confirmed");
+  assert.equal(db.shots[0].assetConfirmationStatus, "confirmed");
+});
+
 test("rejects model-route drift between ranking resolution and provider invocation", async () => {
   const db = baseDb();
   db.aiModels.push(aiModel("different-model"));

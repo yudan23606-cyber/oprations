@@ -546,10 +546,10 @@ function candidateScopeMatches(candidate, state) {
     && candidate.shotId === state.shot.id;
 }
 
-function retireCandidate(candidate) {
+function retireCandidate(candidate, now = new Date().toISOString()) {
   if (candidate.confirmationStatus === "confirmed") candidate.confirmationStatus = "needs_reconfirmation";
   candidate.status = "superseded";
-  candidate.updatedAt = new Date().toISOString();
+  candidate.updatedAt = now;
 }
 
 function markHistoricalConfirmations(db, state) {
@@ -561,14 +561,29 @@ function markHistoricalConfirmations(db, state) {
 
 function installOffers(db, state, offers) {
   const candidates = collection(db, "assetCandidates");
-  const activeKeys = new Set(offers.map((offer) => offer.sourceKey));
-  for (const candidate of candidates) {
-    if (!candidateScopeMatches(candidate, state)) continue;
-    if (candidate.shotVersionId !== state.version.id || !activeKeys.has(candidate.sourceKey)) {
-      if (candidate.status !== "superseded") retireCandidate(candidate);
-    }
-  }
+  const activeIdentities = new Set(offers.map((offer) => JSON.stringify([
+    offer.sourceKey, offer.identityFingerprint
+  ])));
+  const retired = candidates.filter((candidate) => candidateScopeMatches(candidate, state)
+    && candidate.status !== "superseded"
+    && (candidate.shotVersionId !== state.version.id
+      || !activeIdentities.has(JSON.stringify([candidate.sourceKey, candidate.identityFingerprint]))));
   const now = state.now.toISOString();
+  const invalidatesCurrentSelection = retired.some((candidate) => candidate.confirmationStatus === "confirmed");
+  const retiredIds = new Set(retired.map((candidate) => candidate.id));
+  let invalidatedConfirmation = false;
+  for (const candidate of retired) retireCandidate(candidate, now);
+  for (const confirmation of collection(db, "assetConfirmations")) {
+    if (!candidateScopeMatches(confirmation, state) || confirmation.status !== "confirmed"
+      || !retiredIds.has(confirmation.candidateId)) continue;
+    confirmation.status = "needs_reconfirmation";
+    confirmation.reconfirmationRequiredAt = now;
+    invalidatedConfirmation = true;
+  }
+  if (invalidatesCurrentSelection || invalidatedConfirmation) {
+    state.shot.assetConfirmationStatus = "needs_reconfirmation";
+    state.shot.updatedAt = now;
+  }
   return offers.map((offer) => {
     let candidate = candidates.find((item) => candidateScopeMatches(item, state)
       && item.shotVersionId === state.version.id
