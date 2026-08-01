@@ -85,16 +85,39 @@ function assetVersion(asset) {
   return typeof safe === "string" && safe.trim() ? safe.trim().slice(0, 200) : "1";
 }
 
-function parseResolution(asset) {
+function dimensionEvidence(asset) {
+  const widthProvided = asset.width !== undefined;
+  const heightProvided = asset.height !== undefined;
+  const resolutionProvided = asset.resolution !== undefined;
   let width = finiteNumber(asset.width);
   let height = finiteNumber(asset.height);
-  if ((!width || !height) && typeof asset.resolution === "string") {
-    const match = asset.resolution.match(/^(\d{2,5})\s*[x×]\s*(\d{2,5})$/i);
-    if (match) {
-      width = Number(match[1]);
-      height = Number(match[2]);
+  let valid = (!widthProvided || (width !== undefined && width > 0))
+    && (!heightProvided || (height !== undefined && height > 0));
+  if (resolutionProvided) {
+    const match = typeof asset.resolution === "string"
+      ? asset.resolution.trim().match(/^(\d{2,5})\s*[x\u00d7]\s*(\d{2,5})$/i)
+      : null;
+    if (!match) {
+      valid = false;
+    } else {
+      const resolutionWidth = Number(match[1]);
+      const resolutionHeight = Number(match[2]);
+      if ((width !== undefined && width !== resolutionWidth)
+        || (height !== undefined && height !== resolutionHeight)) valid = false;
+      width ??= resolutionWidth;
+      height ??= resolutionHeight;
     }
   }
+  return {
+    valid,
+    width,
+    height,
+    resolutionKnown: valid && width !== undefined && height !== undefined
+  };
+}
+
+function parseResolution(asset) {
+  const { width, height } = dimensionEvidence(asset);
   return { width, height };
 }
 
@@ -102,7 +125,7 @@ function normalizedAspectRatio(value) {
   if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : undefined;
   if (typeof value !== "string") return undefined;
   const text = value.trim();
-  const pair = text.match(/^(\d+(?:\.\d+)?)\s*[:/x脳]\s*(\d+(?:\.\d+)?)$/i);
+  const pair = text.match(/^(\d+(?:\.\d+)?)\s*[:/x\u00d7]\s*(\d+(?:\.\d+)?)$/i);
   if (pair) {
     const width = Number(pair[1]);
     const height = Number(pair[2]);
@@ -121,25 +144,45 @@ function ratioOrientation(ratio) {
   return ratio < 1 ? "portrait" : "landscape";
 }
 
-function compatibleAspect(asset, targetRatio) {
+function analyzeAspectEvidence(asset, targetRatio) {
   const target = normalizedAspectRatio(targetRatio);
-  if (target === undefined) return false;
+  const dimensions = dimensionEvidence(asset);
   const declaredPresent = asset.aspectRatio !== undefined;
   const declared = declaredPresent ? normalizedAspectRatio(asset.aspectRatio) : undefined;
-  if (declaredPresent && declared === undefined) return false;
-  const { width, height } = parseResolution(asset);
-  const dimensions = width && height && width > 0 && height > 0 ? width / height : undefined;
-  if (declared !== undefined && !ratiosAgree(declared, target)) return false;
-  if (dimensions !== undefined && !ratiosAgree(dimensions, target)) return false;
-  if (declared !== undefined && dimensions !== undefined && !ratiosAgree(declared, dimensions)) return false;
-  if (asset.orientation !== undefined) {
-    const orientation = String(asset.orientation).trim().toLowerCase();
-    if (!ASPECT_ORIENTATIONS.has(orientation)) return false;
-    if (orientation !== ratioOrientation(target)) return false;
-    if (declared !== undefined && orientation !== ratioOrientation(declared)) return false;
-    if (dimensions !== undefined && orientation !== ratioOrientation(dimensions)) return false;
+  const orientationPresent = asset.orientation !== undefined;
+  const orientation = orientationPresent && typeof asset.orientation === "string"
+    ? asset.orientation.trim().toLowerCase()
+    : undefined;
+  const dimensionRatio = dimensions.resolutionKnown ? dimensions.width / dimensions.height : undefined;
+  const valid = target !== undefined
+    && dimensions.valid
+    && (!declaredPresent || declared !== undefined)
+    && (!orientationPresent || ASPECT_ORIENTATIONS.has(orientation));
+  let compatible = valid;
+  if (compatible && declared !== undefined && !ratiosAgree(declared, target)) compatible = false;
+  if (compatible && dimensionRatio !== undefined && !ratiosAgree(dimensionRatio, target)) compatible = false;
+  if (compatible && declared !== undefined && dimensionRatio !== undefined
+    && !ratiosAgree(declared, dimensionRatio)) compatible = false;
+  if (compatible && orientation !== undefined) {
+    if (orientation !== ratioOrientation(target)) compatible = false;
+    if (declared !== undefined && orientation !== ratioOrientation(declared)) compatible = false;
+    if (dimensionRatio !== undefined && orientation !== ratioOrientation(dimensionRatio)) compatible = false;
   }
-  return declared !== undefined || dimensions !== undefined;
+  return {
+    valid,
+    compatible,
+    declared,
+    orientation,
+    width: dimensions.width,
+    height: dimensions.height,
+    resolutionKnown: dimensions.resolutionKnown,
+    ratioKnown: declared !== undefined || dimensionRatio !== undefined
+  };
+}
+
+function compatibleAspect(asset, targetRatio) {
+  const evidence = analyzeAspectEvidence(asset, targetRatio);
+  return evidence.valid && evidence.compatible && evidence.ratioKnown;
 }
 
 function sufficientResolution(asset) {
@@ -200,31 +243,41 @@ function compatibility(asset, targetRatio) {
 }
 
 function rawReferenceCompatibility(reference) {
-  const { width, height } = parseResolution(reference);
+  const dimensions = dimensionEvidence(reference);
+  const declared = reference.aspectRatio !== undefined
+    ? normalizedAspectRatio(reference.aspectRatio)
+    : undefined;
+  const dimensionAspectRatio = dimensions.resolutionKnown
+    ? dimensions.width / dimensions.height
+    : undefined;
+  const orientation = typeof reference.orientation === "string"
+    ? reference.orientation.trim().toLowerCase()
+    : undefined;
   const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
   return {
-    ...(typeof reference.aspectRatio === "string" ? { aspectRatio: reference.aspectRatio } : {}),
-    ...(typeof reference.orientation === "string" ? { orientation: reference.orientation } : {}),
+    ...(declared !== undefined ? { aspectRatio: declared } : {}),
+    ...(dimensionAspectRatio !== undefined ? { dimensionAspectRatio } : {}),
+    ...(orientation !== undefined ? { orientation } : {}),
     ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-    ...(width !== undefined ? { width } : {}),
-    ...(height !== undefined ? { height } : {})
+    ...(dimensions.width !== undefined ? { width: dimensions.width } : {}),
+    ...(dimensions.height !== undefined ? { height: dimensions.height } : {})
   };
 }
 
 function referenceCompatibility(reference, targetRatio) {
-  const { width, height } = parseResolution(reference);
+  const evidence = analyzeAspectEvidence(reference, targetRatio);
   const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
-  const aspectKnown = normalizedAspectRatio(reference.aspectRatio) !== undefined
-    || Boolean(width && height && width > 0 && height > 0);
-  const aspectRatio = aspectKnown ? targetRatio : "unknown";
-  const resolutionKnown = Boolean(width && height);
+  const aspectRatio = evidence.ratioKnown ? targetRatio : "unknown";
   const durationNeeded = inferredType(reference) === "video";
-  const needsValidation = aspectRatio === "unknown" || !resolutionKnown
+  const needsValidation = aspectRatio === "unknown" || !evidence.resolutionKnown
     || (durationNeeded && durationSeconds === undefined);
   return {
     aspectRatio,
+    ...(evidence.orientation !== undefined ? { orientation: evidence.orientation } : {}),
     ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-    ...(resolutionKnown ? { width, height } : { resolution: "unknown" }),
+    ...(evidence.width !== undefined ? { width: evidence.width } : {}),
+    ...(evidence.height !== undefined ? { height: evidence.height } : {}),
+    ...(!evidence.resolutionKnown ? { resolution: "unknown" } : {}),
     validationStatus: needsValidation ? "needs_validation" : "validated"
   };
 }
@@ -446,10 +499,11 @@ function suitableAsset(asset, state, source) {
 function suitableReference(reference, state) {
   if (!isEnabledStatus(reference.status)
     || !routeCompatible(reference, state.version.visualType, "character_reference")) return false;
-  const { width, height } = parseResolution(reference);
-  const aspectKnown = typeof reference.aspectRatio === "string" || Boolean(width && height);
-  if (aspectKnown && !compatibleAspect(reference, state.videoProject.aspectRatio)) return false;
-  if (width && height && !sufficientResolution(reference)) return false;
+  const evidence = analyzeAspectEvidence(reference, state.videoProject.aspectRatio);
+  if (!evidence.valid || !evidence.compatible) return false;
+  if ((evidence.width !== undefined && evidence.width < 720)
+    || (evidence.height !== undefined && evidence.height < 1280)) return false;
+  if (evidence.resolutionKnown && !sufficientResolution(reference)) return false;
   const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
   if (durationSeconds !== undefined && durationSeconds < state.version.durationSeconds) return false;
   return true;

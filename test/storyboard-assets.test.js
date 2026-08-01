@@ -463,6 +463,99 @@ test("normalizes portrait aspect ratios and rejects landscape, square, or contra
   ]);
 });
 
+test("classifies every supplied reference aspect, orientation, and partial-dimension evidence", () => {
+  const unknown = {
+    aspectRatio: "unknown", resolution: "unknown", validationStatus: "needs_validation"
+  };
+  const cases = [
+    { name: "no evidence", evidence: {}, want: unknown },
+    { name: "numeric portrait", evidence: { aspectRatio: 9 / 16 }, want: {
+      aspectRatio: "9:16", resolution: "unknown", validationStatus: "needs_validation"
+    } },
+    { name: "string portrait", evidence: { aspectRatio: "90:160" }, want: {
+      aspectRatio: "9:16", resolution: "unknown", validationStatus: "needs_validation"
+    } },
+    { name: "portrait orientation only", evidence: { orientation: " PORTRAIT " }, want: {
+      aspectRatio: "unknown", orientation: "portrait", resolution: "unknown",
+      validationStatus: "needs_validation"
+    } },
+    { name: "width only", evidence: { width: 720 }, want: {
+      aspectRatio: "unknown", width: 720, resolution: "unknown", validationStatus: "needs_validation"
+    } },
+    { name: "height only", evidence: { height: 1280 }, want: {
+      aspectRatio: "unknown", height: 1280, resolution: "unknown", validationStatus: "needs_validation"
+    } },
+    { name: "portrait dimensions", evidence: { width: 721, height: 1280 }, want: {
+      aspectRatio: "9:16", width: 721, height: 1280, validationStatus: "validated"
+    } },
+    { name: "numeric square", evidence: { aspectRatio: 1 }, want: null },
+    { name: "numeric landscape", evidence: { aspectRatio: 16 / 9 }, want: null },
+    { name: "landscape orientation only", evidence: { orientation: "landscape" }, want: null },
+    { name: "square orientation only", evidence: { orientation: "square" }, want: null },
+    { name: "invalid orientation only", evidence: { orientation: "diagonal" }, want: null },
+    { name: "landscape dimensions", evidence: { width: 2276, height: 1280 }, want: null },
+    { name: "square dimensions", evidence: { width: 1280, height: 1280 }, want: null },
+    { name: "numeric contradiction", evidence: { aspectRatio: 9 / 16, width: 1280, height: 1280 }, want: null },
+    { name: "orientation contradiction", evidence: { aspectRatio: "9:16", orientation: "landscape" }, want: null },
+    { name: "known narrow partial width", evidence: { width: 719 }, want: null },
+    { name: "known short partial height", evidence: { height: 1279 }, want: null },
+    { name: "invalid partial width", evidence: { width: 0 }, want: null },
+    { name: "invalid partial height", evidence: { height: "1280" }, want: null }
+  ];
+
+  const outcomes = cases.map((item) => {
+    const db = baseDb();
+    const reference = structuredClone(db.characterReferences[0]);
+    for (const field of ["aspectRatio", "orientation", "width", "height", "resolution"]) {
+      delete reference[field];
+    }
+    Object.assign(reference, item.evidence);
+    db.characterReferences = [reference];
+    setShotRoute(db, "avatar", { durationSeconds: 4 });
+    const candidate = discoverAssetCandidates(db, context(), "shot-a", NOW)
+      .find((entry) => entry.assetId === "host-reference");
+    return { name: item.name, compatibility: candidate?.compatibility || null };
+  });
+
+  assert.deepEqual(outcomes, cases.map((item) => ({ name: item.name, compatibility: item.want })));
+});
+
+test("reference fingerprints normalize equivalent evidence and replace candidates on material evidence drift", () => {
+  const rediscover = (initialEvidence, nextEvidence) => {
+    const db = baseDb();
+    const reference = db.characterReferences[0];
+    db.characterReferences = [reference];
+    for (const field of ["aspectRatio", "orientation", "width", "height", "resolution"]) {
+      delete reference[field];
+    }
+    Object.assign(reference, initialEvidence);
+    setShotRoute(db, "avatar", { durationSeconds: 4 });
+    const first = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+    Object.assign(reference, nextEvidence);
+    const second = discoverAssetCandidates(db, context(), "shot-a", NOW)[0];
+    const storedFirst = db.assetCandidates.find((item) => item.id === first.id);
+    const storedSecond = db.assetCandidates.find((item) => item.id === second.id);
+    return {
+      sameCandidate: first.id === second.id,
+      sameFingerprint: storedFirst.sourceFingerprint === storedSecond.sourceFingerprint
+    };
+  };
+
+  assert.deepEqual([
+    rediscover({ aspectRatio: 9 / 16 }, { aspectRatio: "9:16" }),
+    rediscover({ orientation: "portrait" }, { orientation: " PORTRAIT " }),
+    rediscover({ aspectRatio: 9 / 16 }, { aspectRatio: 0.56 }),
+    rediscover({ width: 720 }, { width: 721 }),
+    rediscover({ height: 1280 }, { height: 1281 })
+  ], [
+    { sameCandidate: true, sameFingerprint: true },
+    { sameCandidate: true, sameFingerprint: true },
+    { sameCandidate: false, sameFingerprint: false },
+    { sameCandidate: false, sameFingerprint: false },
+    { sameCandidate: false, sameFingerprint: false }
+  ]);
+});
+
 test("rejects model-route drift between ranking resolution and provider invocation", async () => {
   const db = baseDb();
   db.aiModels.push(aiModel("different-model"));
