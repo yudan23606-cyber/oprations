@@ -94,11 +94,22 @@ const SAFE_JOB_REASONS = new Set([
 ]);
 const ASSET_CANDIDATE_IDENTITY_FIELDS = Object.freeze([
   "id", "projectId", "videoProjectId", "storyboardId", "shotId", "assetId", "title", "status",
-  "assetVersion", "version", "contentId", "contentVersion", "contentHash", "checksum", "etag", "updatedAt"
+  "assetSource", "assetType", "assetVersion", "version", "contentId", "contentVersion",
+  "contentHash", "checksum", "etag", "updatedAt"
 ]);
 const ASSET_IDENTITY_FIELDS = Object.freeze([
-  "id", "projectId", "title", "status", "version", "contentId", "contentVersion", "contentHash",
-  "checksum", "etag", "updatedAt"
+  "id", "projectId", "title", "status", "assetSource", "assetType", "type", "version",
+  "contentId", "contentVersion", "contentHash", "checksum", "etag", "updatedAt"
+]);
+const ASSET_COMPATIBILITY_IDENTITY_FIELDS = Object.freeze([
+  "aspectRatio", "duration", "durationSeconds", "width", "height", "resolution", "orientation",
+  "mimeType", "codec", "hasAudio"
+]);
+const ASSET_AUTHORIZATION_IDENTITY_FIELDS = Object.freeze([
+  "authorizationId", "authorizationVersion", "projectId", "ownerProjectId", "consumerProjectId",
+  "accountId", "platformAccountId", "ownerAccountId", "consumerAccountId", "characterId", "grantId",
+  "referenceId", "assetId", "assetVersion", "sourceAssetId", "status", "scope", "usageRight",
+  "validFrom", "validUntil", "expiresAt", "version", "updatedAt"
 ]);
 
 function errorWithStatus(message, statusCode) {
@@ -548,13 +559,46 @@ function safeIdentityProjection(value, fields) {
   }));
 }
 
-function assetCandidateIdentityFingerprint(db, candidate) {
-  const asset = Array.isArray(db.assets)
-    ? db.assets.find((item) => item?.id === candidate?.assetId
-      && (!item.projectId || item.projectId === candidate.projectId))
-    : null;
+function authoritativeAssetForCandidate(db, candidate, scope) {
+  const projectId = typeof scope?.projectId === "string" ? scope.projectId : "";
+  const videoProjectId = typeof scope?.videoProjectId === "string" ? scope.videoProjectId : "";
+  if (!projectId || !videoProjectId || !candidate || typeof candidate !== "object") {
+    throw errorWithStatus("Asset candidate authoritative project binding is missing", 409);
+  }
+  const videoProjects = collection(db, "videoProjects").filter((item) => item?.id === videoProjectId);
+  if (videoProjects.length !== 1 || videoProjects[0].projectId !== projectId) {
+    throw errorWithStatus("Asset candidate authoritative project binding is ambiguous", 409);
+  }
+  if ((candidate.projectId && candidate.projectId !== projectId)
+    || (candidate.videoProjectId && candidate.videoProjectId !== videoProjectId)
+    || (candidate.storyboardId && candidate.storyboardId !== scope.storyboardId)
+    || (candidate.shotId && candidate.shotId !== scope.shotId)) {
+    throw errorWithStatus("Asset candidate is outside its authoritative project binding", 409);
+  }
+  if (!candidate.projectId && !candidate.videoProjectId && !candidate.storyboardId && !candidate.shotId) {
+    throw errorWithStatus("Asset candidate authoritative project binding is missing", 409);
+  }
+  if (typeof candidate.assetId !== "string" || !candidate.assetId.trim()) {
+    throw errorWithStatus("Asset candidate authoritative asset binding is missing or ambiguous", 409);
+  }
+  const matches = Array.isArray(db.assets)
+    ? db.assets.filter((item) => item?.id === candidate.assetId)
+    : [];
+  if (matches.length !== 1 || matches[0].projectId !== projectId) {
+    throw errorWithStatus("Asset candidate authoritative asset binding is missing or ambiguous", 409);
+  }
+  return matches[0];
+}
+
+function assetCandidateIdentityFingerprint(db, candidate, scope) {
+  const asset = authoritativeAssetForCandidate(db, candidate, scope);
   const identity = {
     candidate: safeIdentityProjection(candidate, ASSET_CANDIDATE_IDENTITY_FIELDS),
+    compatibility: safeIdentityProjection(candidate?.compatibility, ASSET_COMPATIBILITY_IDENTITY_FIELDS),
+    authorization: safeIdentityProjection(
+      candidate?.authorizationSnapshot,
+      ASSET_AUTHORIZATION_IDENTITY_FIELDS
+    ),
     asset: safeIdentityProjection(asset, ASSET_IDENTITY_FIELDS)
   };
   return crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -590,7 +634,7 @@ function assertAppliedCheckpointCurrent(db, stored, snapshot, checkpoint, shotId
   }
 }
 
-function assertAppliedRankFingerprint(db, checkpoint) {
+function assertAppliedRankFingerprint(db, checkpoint, scope) {
   if (!checkpoint) return;
   const rankings = checkpoint.domainResult?.rankings;
   if (!Array.isArray(rankings) || rankings.length > 100) {
@@ -608,7 +652,7 @@ function assertAppliedRankFingerprint(db, checkpoint) {
       || candidate.rankedByInvocationId !== expected.rankedByInvocationId
       || candidate.rankedAt !== expected.rankedAt
       || !/^[a-f0-9]{64}$/.test(expected.candidateIdentityFingerprint || "")
-      || assetCandidateIdentityFingerprint(db, candidate) !== expected.candidateIdentityFingerprint) {
+      || assetCandidateIdentityFingerprint(db, candidate, scope) !== expected.candidateIdentityFingerprint) {
       throw errorWithStatus("Asset planning ranked state changed outside the failed job", 409);
     }
   }
@@ -646,7 +690,12 @@ function assertAssetPlanOwnedProgress(db, stored, videoProject) {
     const rankCheckpoint = appliedAssetRankCheckpoint(stored, shotSnapshot.shotId);
     assertAppliedCheckpointCurrent(db, stored, snapshot, checkpoint, shotSnapshot.shotId);
     assertAppliedCheckpointCurrent(db, stored, snapshot, rankCheckpoint, shotSnapshot.shotId);
-    assertAppliedRankFingerprint(db, rankCheckpoint);
+    assertAppliedRankFingerprint(db, rankCheckpoint, {
+      projectId: snapshot.projectId,
+      videoProjectId: snapshot.videoProjectId,
+      storyboardId: snapshot.storyboardId,
+      shotId: shotSnapshot.shotId
+    });
     if (checkpoint) {
       appliedRoutes += 1;
       const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
@@ -1146,7 +1195,12 @@ function applyAssetRank(job, dependencies, shotId, result) {
       ranked.push(candidate.id);
       rankings.push({
         candidateId: candidate.id,
-        candidateIdentityFingerprint: assetCandidateIdentityFingerprint(db, candidate),
+        candidateIdentityFingerprint: assetCandidateIdentityFingerprint(db, candidate, {
+          projectId: state.videoProject.projectId,
+          videoProjectId: state.videoProject.id,
+          storyboardId: state.videoProject.storyboardId,
+          shotId
+        }),
         rank: candidate.rank,
         score: candidate.score,
         rankReason: candidate.rankReason,

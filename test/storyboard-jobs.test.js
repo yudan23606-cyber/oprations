@@ -169,6 +169,69 @@ function recoverableExecutor(counter, outputFor) {
   };
 }
 
+async function failedTwoShotAssetPlanForIdentityRecovery() {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  db.assets = [{
+    id: "asset-stable", projectId: "project-a", title: "Underlying V1", status: "active",
+    version: 1, contentHash: "hash-v1"
+  }, {
+    id: "asset-closing", projectId: "project-a", title: "Closing V1", status: "active",
+    version: 1, contentHash: "closing-hash-v1"
+  }];
+  db.assetCandidates.push({
+    id: "candidate-a", videoProjectId: "video-a", storyboardId: "storyboard-a",
+    shotId: "shot-a", status: "active", title: "Opening", assetSource: "project_asset",
+    assetId: "asset-stable", assetVersion: 1, assetType: "video",
+    authorizationSnapshot: {
+      consumerProjectId: "project-a", consumerAccountId: "account-a",
+      authorizationId: "asset-authorization-a", authorizationVersion: 1,
+      credentials: { token: "must-not-enter-fingerprint-input" }
+    }
+  }, {
+    id: "candidate-b", videoProjectId: "video-a", storyboardId: "storyboard-a",
+    shotId: "shot-b", status: "active", title: "Closing", assetSource: "project_asset",
+    assetId: "asset-closing", assetVersion: 1, assetType: "video",
+    authorizationSnapshot: {
+      consumerProjectId: "project-a", consumerAccountId: "account-a",
+      authorizationId: "asset-authorization-b", authorizationVersion: 1
+    }
+  });
+  configureRecoveryModel(db, ["shot_route", "asset_rank"]);
+  queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  const providerCalls = [];
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    const shotId = executionContext.currentShotId;
+    providerCalls.push(`${nodeType}:${shotId}`);
+    if (nodeType === "shot_route" && shotId === "shot-b") {
+      throw new Error("shot-b unavailable");
+    }
+    const invocationId = `${nodeType}-${shotId}`;
+    const output = nodeType === "shot_route"
+      ? { shotId, visualType: "ai_video", durationSeconds: 15, transition: "cut" }
+      : {
+          shotId,
+          rankings: [{ candidateId: "candidate-a", rank: 1, score: 0.91, reason: "Strong match" }]
+        };
+    await executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: {
+        modelId: `${nodeType}-recovery-model`, configSource: "node", routeSlot: "primary"
+      }
+    });
+    executionDb.aiExecutionLogs.push({ id: `execution-${invocationId}`, invocationId });
+    executionDb.aiCostLogs.push({ id: `cost-${invocationId}`, invocationId, cost: 0.03 });
+    return { invocationId, output };
+  });
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+  assert.deepEqual(providerCalls, ["shot_route:shot-a", "asset_rank:shot-a", "shot_route:shot-b"]);
+  assert.equal(db.jobs[0].status, "FAILED");
+  return { db, providerCalls };
+}
+
 test("exports exactly the five M3 storyboard job types", () => {
   assert.deepEqual(STORYBOARD_JOB_TYPES, [
     "video.script.generate",
@@ -1144,12 +1207,19 @@ test("a manual policy drift blocks a cached AI pass before recovery commit", asy
 
 test("asset planning revalidates queued shot versions, routes and ranks without duplicate versions or candidates", async () => {
   const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  db.assets = [{
+    id: "asset-a", projectId: "project-a", title: "Opening source", status: "active", version: 1
+  }, {
+    id: "asset-b", projectId: "project-a", title: "Closing source", status: "active", version: 1
+  }];
   db.assetCandidates.push({
     id: "candidate-a", projectId: "project-a", videoProjectId: "video-a",
-    storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening asset"
+    storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening asset",
+    assetId: "asset-a", assetVersion: 1
   }, {
     id: "candidate-b", projectId: "project-a", videoProjectId: "video-a",
-    storyboardId: "storyboard-a", shotId: "shot-b", status: "active", title: "Closing asset"
+    storyboardId: "storyboard-a", shotId: "shot-b", status: "active", title: "Closing asset",
+    assetId: "asset-b", assetVersion: 1
   });
   configureRecoveryModel(db, ["shot_route", "asset_rank"]);
   queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
@@ -1269,6 +1339,13 @@ test("asset planning retry keeps its production snapshot and skips its own appli
 test("asset recovery rejects applied-stage producer and ranked-domain drift", async () => {
   async function partiallyAppliedAssetJob() {
     const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+    db.assets = [{
+      id: "asset-opening-v1", projectId: "project-a", title: "Opening asset", status: "active",
+      version: 1, contentHash: "opening-hash-v1"
+    }, {
+      id: "asset-closing-v1", projectId: "project-a", title: "Closing asset", status: "active",
+      version: 1, contentHash: "closing-hash-v1"
+    }];
     db.assetCandidates.push({
       id: "candidate-a", projectId: "project-a", videoProjectId: "video-a",
       storyboardId: "storyboard-a", shotId: "shot-a", status: "active", title: "Opening",
@@ -1348,6 +1425,41 @@ test("asset recovery rejects applied-stage producer and ranked-domain drift", as
     );
     assert.equal(db.jobs[0].status, "FAILED");
   }
+});
+
+test("asset recovery binds a project-implicit candidate to its authoritative project asset", async () => {
+  const { db, providerCalls } = await failedTwoShotAssetPlanForIdentityRecovery();
+  Object.assign(db.assets.find((item) => item.id === "asset-stable"), {
+    title: "Underlying replaced", version: 2, contentHash: "hash-v2"
+  });
+  const beforeRecovery = structuredClone(db);
+
+  assert.throws(
+    () => queueStoryboardJob(db, context(), "video.assets.plan", {}, actor),
+    (error) => error.statusCode === 409
+  );
+
+  assert.deepEqual(providerCalls, ["shot_route:shot-a", "asset_rank:shot-a", "shot_route:shot-b"]);
+  assert.deepEqual(db, beforeRecovery);
+});
+
+test("asset recovery binds the stable authorization snapshot without persisting its secrets", async () => {
+  const { db, providerCalls } = await failedTwoShotAssetPlanForIdentityRecovery();
+  const checkpoint = db.jobs[0].providerResultCheckpoints
+    .find((item) => item.nodeType === "asset_rank" && item.currentShotId === "shot-a");
+  assert.equal(JSON.stringify(checkpoint).includes("must-not-enter-fingerprint-input"), false);
+  Object.assign(db.assetCandidates.find((item) => item.id === "candidate-a").authorizationSnapshot, {
+    authorizationId: "asset-authorization-replaced", authorizationVersion: 2
+  });
+  const beforeRecovery = structuredClone(db);
+
+  assert.throws(
+    () => queueStoryboardJob(db, context(), "video.assets.plan", {}, actor),
+    (error) => error.statusCode === 409
+  );
+
+  assert.deepEqual(providerCalls, ["shot_route:shot-a", "asset_rank:shot-a", "shot_route:shot-b"]);
+  assert.deepEqual(db, beforeRecovery);
 });
 
 test("asset planning blocks every provider before partial writes when any queued shot version drifted", async () => {
