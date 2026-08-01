@@ -105,7 +105,7 @@ const ASSET_IDENTITY_FIELDS = Object.freeze([
 ]);
 const ASSET_COMPATIBILITY_IDENTITY_FIELDS = Object.freeze([
   "aspectRatio", "duration", "durationSeconds", "width", "height", "resolution", "orientation",
-  "mimeType", "codec", "hasAudio"
+  "mimeType", "codec", "hasAudio", "validationStatus"
 ]);
 const ASSET_AUTHORIZATION_IDENTITY_FIELDS = Object.freeze([
   "authorizationId", "authorizationVersion", "projectId", "ownerProjectId", "consumerProjectId",

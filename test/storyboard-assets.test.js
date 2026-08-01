@@ -340,7 +340,8 @@ test("ranks only the server-filtered set and persists bounded scores and reasons
   assert.equal(calls.length, 1);
   assert.equal(calls[0].model, "rank-model");
   assert.match(calls[0].prompt, new RegExp(candidates[0].id));
-  assert.doesNotMatch(calls[0].prompt, /asset-owner|assets\/private|sk-/i);
+  assert.doesNotMatch(calls[0].prompt,
+    /asset-owner|assets\/private|sk-|asset-restricted|Wrong account|asset-landscape|Landscape/i);
   assert.equal(result[0].score, 0.91);
   assert.equal(result[0].reason, "Matches the blue-light shot.");
   assert.equal(db.assetCandidates[0].score, 0.91);
@@ -395,6 +396,42 @@ test("rejects candidate, route, and authorization drift before a ranking provide
     assert.equal(invoked, false);
     assert.equal(db.assetCandidates[0].score, undefined);
   }
+});
+
+test("fails closed for an explicit account asset without an authoritative current-account binding", () => {
+  const db = baseDb();
+  db.assets.push({
+    id: "unbound-account-asset", projectId: "consumer-project", status: "active",
+    title: "Unbound screen recording", assetSource: "account_asset",
+    assetType: "screen_recording", version: 1, capabilities: ["screen_recording"],
+    aspectRatio: "9:16", width: 720, height: 1280, durationSeconds: 10
+  });
+  setShotRoute(db, "screen_recording", { durationSeconds: 5 });
+
+  const items = discoverAssetCandidates(db, context(), "shot-a", NOW);
+  assert.equal(items.some((item) => item.assetId === "unbound-account-asset"), false);
+});
+
+test("keeps production-shape M2 references as needs-validation candidates without inventing 9:16 metadata", () => {
+  const db = baseDb();
+  for (const reference of db.characterReferences) {
+    delete reference.width;
+    delete reference.height;
+    delete reference.aspectRatio;
+    delete reference.capabilities;
+  }
+  setShotRoute(db, "avatar", { durationSeconds: 4 });
+
+  const items = discoverAssetCandidates(db, context(), "shot-a", NOW);
+  assert.deepEqual(items.map((item) => item.assetId).sort(), ["host-reference", "performer-reference"]);
+  for (const item of items) {
+    assert.deepEqual(item.compatibility, {
+      aspectRatio: "unknown",
+      resolution: "unknown",
+      validationStatus: "needs_validation"
+    });
+  }
+  assert.doesNotMatch(JSON.stringify(items), /relativePath|sha256|contentBase64|buffer/i);
 });
 
 test("rejects model-route drift between ranking resolution and provider invocation", async () => {
@@ -515,6 +552,30 @@ test("a new shot version preserves confirmation history and requires reconfirmat
   assert.equal(db.assetConfirmations[0].status, "needs_reconfirmation");
   assert.equal(db.assetConfirmations[0].shotVersionId, "shot-v1");
   assert.notEqual(next.id, first.id);
+});
+
+test("confirming a replacement atomically supersedes the prior candidate while preserving history", () => {
+  const db = baseDb();
+  db.assets.push({
+    ...structuredClone(db.assets[0]),
+    id: "asset-second",
+    title: "Second compatible ocean installation clip",
+    version: 1,
+    updatedAt: "2026-07-22T00:00:00.000Z"
+  });
+  const candidates = discoverAssetCandidates(db, context(), "shot-a", NOW);
+  const first = candidates.find((item) => item.assetId === "asset-good");
+  const second = candidates.find((item) => item.assetId === "asset-second");
+
+  const firstConfirmation = confirmAssetCandidate(db, context(), "shot-a", first.id, "shot-v1", actor);
+  const secondConfirmation = confirmAssetCandidate(db, context(), "shot-a", second.id, "shot-v1", actor);
+
+  assert.equal(db.assetCandidates.filter((item) => item.confirmationStatus === "confirmed").length, 1);
+  assert.equal(db.assetCandidates.find((item) => item.id === first.id).confirmationStatus, "superseded");
+  assert.equal(db.assetCandidates.find((item) => item.id === second.id).confirmationStatus, "confirmed");
+  assert.equal(db.assetConfirmations.length, 2);
+  assert.equal(db.assetConfirmations.find((item) => item.id === firstConfirmation.id).status, "superseded");
+  assert.equal(db.assetConfirmations.find((item) => item.id === secondConfirmation.id).status, "confirmed");
 });
 
 test("creates an idempotent, path-free requirement sheet from the current topic, script, and routed shot", () => {

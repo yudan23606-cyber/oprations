@@ -126,10 +126,11 @@ function routeCompatible(asset, route, source) {
   return ROUTE_TYPES[route]?.has(type) === true;
 }
 
-function accountCompatible(asset, state) {
+function accountCompatible(asset, state, source) {
   const accountIds = normalizedStringList(asset.allowedAccountIds || asset.platformAccountIds);
-  if (accountIds.length && !accountIds.includes(state.account.id)) return false;
   const boundAccountId = asset.platformAccountId || asset.accountId;
+  if (source === "account_asset" && !boundAccountId && !accountIds.length) return false;
+  if (accountIds.length && !accountIds.includes(state.account.id)) return false;
   if (boundAccountId && boundAccountId !== state.account.id) return false;
   const platforms = normalizedStringList(asset.platforms || asset.targetPlatforms);
   if (platforms.length && !platforms.includes(state.account.platform)) return false;
@@ -157,6 +158,35 @@ function compatibility(asset, targetRatio) {
     ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     ...(width !== undefined ? { width } : {}),
     ...(height !== undefined ? { height } : {})
+  };
+}
+
+function rawReferenceCompatibility(reference) {
+  const { width, height } = parseResolution(reference);
+  const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
+  return {
+    ...(typeof reference.aspectRatio === "string" ? { aspectRatio: reference.aspectRatio } : {}),
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {})
+  };
+}
+
+function referenceCompatibility(reference, targetRatio) {
+  const { width, height } = parseResolution(reference);
+  const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
+  const aspectRatio = typeof reference.aspectRatio === "string"
+    ? reference.aspectRatio
+    : width && height ? targetRatio : "unknown";
+  const resolutionKnown = Boolean(width && height);
+  const durationNeeded = inferredType(reference) === "video";
+  const needsValidation = aspectRatio === "unknown" || !resolutionKnown
+    || (durationNeeded && durationSeconds === undefined);
+  return {
+    aspectRatio,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(resolutionKnown ? { width, height } : { resolution: "unknown" }),
+    validationStatus: needsValidation ? "needs_validation" : "validated"
   };
 }
 
@@ -192,7 +222,7 @@ function authoritativeReferenceIdentity(reference) {
     sha256: reference.sha256,
     updatedAt: reference.updatedAt,
     capabilities: normalizedStringList(reference.compatibleVisualTypes || reference.capabilities),
-    compatibility: compatibility(reference, "9:16")
+    compatibility: rawReferenceCompatibility(reference)
   };
 }
 
@@ -288,7 +318,10 @@ function assetAuthorization(state, asset) {
     assetId: asset.id,
     assetVersion: assetVersion(asset),
     status: asset.status,
-    scope: asset.platformAccountId || asset.accountId ? "account" : "project",
+    scope: asset.assetSource === "account_asset" || asset.platformAccountId || asset.accountId
+      || normalizedStringList(asset.allowedAccountIds || asset.platformAccountIds).length
+      ? "account"
+      : "project",
     usageRight: boundedText(asset.usageRight, 100),
     updatedAt: asset.updatedAt || null
   };
@@ -351,7 +384,7 @@ function offerFromReference(state, reference, access) {
     assetVersion: reference.updatedAt || "1",
     assetType: "character_reference",
     title: boundedText(reference.filename || reference.referenceType || reference.id),
-    compatibility: compatibility(reference, state.videoProject.aspectRatio),
+    compatibility: referenceCompatibility(reference, state.videoProject.aspectRatio),
     authorizationSnapshot,
     sourceFingerprint: stableHash(authoritativeReferenceIdentity(reference)),
     identityFingerprint: stableHash({
@@ -364,11 +397,23 @@ function offerFromReference(state, reference, access) {
 
 function suitableAsset(asset, state, source) {
   return isEnabledStatus(asset.status)
-    && accountCompatible(asset, state)
+    && accountCompatible(asset, state, source)
     && routeCompatible(asset, state.version.visualType, source)
     && compatibleAspect(asset, state.videoProject.aspectRatio)
     && sufficientResolution(asset)
     && durationCompatible(asset, state.version);
+}
+
+function suitableReference(reference, state) {
+  if (!isEnabledStatus(reference.status)
+    || !routeCompatible(reference, state.version.visualType, "character_reference")) return false;
+  const { width, height } = parseResolution(reference);
+  const aspectKnown = typeof reference.aspectRatio === "string" || Boolean(width && height);
+  if (aspectKnown && !compatibleAspect(reference, state.videoProject.aspectRatio)) return false;
+  if (width && height && !sufficientResolution(reference)) return false;
+  const durationSeconds = finiteNumber(reference.durationSeconds ?? reference.duration);
+  if (durationSeconds !== undefined && durationSeconds < state.version.durationSeconds) return false;
+  return true;
 }
 
 function buildOffers(db, state) {
@@ -389,7 +434,7 @@ function buildOffers(db, state) {
         now: state.now
       });
       for (const reference of references) {
-        if (reference.status !== "active" || !suitableAsset(reference, state, "character_reference")) continue;
+        if (reference.status !== "active" || !suitableReference(reference, state)) continue;
         offers.push(offerFromReference(state, reference, access));
       }
     }
@@ -594,9 +639,23 @@ function confirmAssetCandidate(db, context = {}, shotId, candidateId, expectedSh
     confirmedAt: now
   };
   for (const previous of collection(db, "assetConfirmations")) {
-    if (previous.shotId === state.shot.id && previous.status === "confirmed") {
+    if (candidateScopeMatches(previous, state) && previous.status === "confirmed") {
       previous.status = "superseded";
+      previous.supersededAt = now;
+      previous.supersededByCandidateId = candidate.id;
     }
+  }
+  for (const previousCandidate of collection(db, "assetCandidates")) {
+    if (!candidateScopeMatches(previousCandidate, state)
+      || previousCandidate.shotVersionId !== state.version.id
+      || previousCandidate.id === candidate.id
+      || previousCandidate.confirmationStatus !== "confirmed") {
+      continue;
+    }
+    previousCandidate.confirmationStatus = "superseded";
+    previousCandidate.supersededAt = now;
+    previousCandidate.supersededByCandidateId = candidate.id;
+    previousCandidate.updatedAt = now;
   }
   collection(db, "assetConfirmations").push(confirmation);
   candidate.confirmationStatus = "confirmed";

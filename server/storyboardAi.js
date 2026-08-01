@@ -471,8 +471,15 @@ function liveStoryboardState(db, context, nodeType, input) {
       throw new Error(`Asset candidate ${candidateId} is not currently offered`);
     }
   }
-  const assets = collection(db, "assets").filter((item) => item.projectId === projectId
+  const projectAssets = collection(db, "assets").filter((item) => item.projectId === projectId
     && isEnabledStatus(item.status, { missingIsEnabled: true }));
+  const rankedCandidateAssetIds = new Set(candidates
+    .filter((item) => candidateIds.includes(item.id))
+    .map((item) => item.assetId)
+    .filter(Boolean));
+  const assets = nodeType === "asset_rank"
+    ? projectAssets.filter((item) => rankedCandidateAssetIds.has(item.id))
+    : projectAssets;
   const facts = collection(db, "consumerFactSources").filter((item) => item.projectId === projectId
     && isEnabledStatus(item.status, { missingIsEnabled: true }));
   const shots = collection(db, "shots").filter((item) => item.videoProjectId === videoProject.id
@@ -499,7 +506,7 @@ function liveStoryboardState(db, context, nodeType, input) {
       title: item.title || "",
       compatibility: allowlistedPromptRecord(item.compatibility, [
         "aspectRatio", "durationSeconds", "width", "height", "resolution", "orientation",
-        "mimeType", "codec", "hasAudio"
+        "mimeType", "codec", "hasAudio", "validationStatus"
       ]) || {}
     })),
     allowedAssets: assets.map((item) => ({ id: item.id, title: item.title || "" })),
