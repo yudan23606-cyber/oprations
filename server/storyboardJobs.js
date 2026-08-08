@@ -1091,10 +1091,14 @@ function reviewOutcome(output) {
 function safeReviewRecord(output, state, invocationId) {
   return {
     id: id("storyboard_review"),
+    jobId: state.stored.id,
     invocationId: invocationId || "",
     projectId: state.videoProject.projectId,
     videoProjectId: state.videoProject.id,
-    storyboardId: state.videoProject.storyboardId,
+    storyboardId: state.snapshot.storyboardId,
+    storyboardRevision: state.snapshot.storyboardRevision,
+    scriptVersionId: state.snapshot.scriptVersionId,
+    reviewType: "ai_auto",
     decision: typeof output.decision === "string" ? output.decision : "uncertain",
     summary: typeof output.summary === "string" ? output.summary.slice(0, 2000) : "",
     referenceIds: Array.isArray(output.referenceIds)

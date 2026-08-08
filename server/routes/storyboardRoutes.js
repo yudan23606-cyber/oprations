@@ -83,14 +83,17 @@ const SAFE_ID = /^[a-z0-9_-]{1,200}$/i;
 const PASS_DECISIONS = new Set(["pass", "approve", "approved"]);
 const BLOCKING_MARKERS = new Set([
   "needs_validation", "needs_reconfirmation", "blocking", "blocked", "failed",
-  "authorization_required"
+  "authorization_required", "needs_authorization", "requires_authorization",
+  "requires_validation", "requires_reconfirmation", "reconfirmation_required",
+  "validation_failed", "reconfirmation_failed", "authorization_failed"
 ]);
-const TERMINAL_JOB_STATUSES = new Set(["COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED"]);
+const SUCCESSFUL_JOB_STATUSES = new Set(["COMPLETED", "SUCCEEDED"]);
 const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
 const DOWNSTREAM_STORYBOARD_STATUSES = new Set([
   "STORYBOARD_APPROVED", "ASSET_PLANNING", "ASSET_REVIEW", "READY_FOR_VIDEO"
 ]);
 const CREDENTIAL_PATTERNS = Object.freeze([
+  /\btok_[a-f0-9]{48}\b/gi,
   /\bghp_[a-z0-9]{20,}\b/gi,
   /\bgithub_pat_[a-z0-9_]{20,}\b/gi,
   /\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/gi,
@@ -131,6 +134,7 @@ function collection(db, name) {
 function redactCredentialValues(value) {
   if (typeof value !== "string") return value;
   let safe = sanitizeSnapshotValue(value);
+  if (typeof safe !== "string") return undefined;
   for (const pattern of CREDENTIAL_PATTERNS) safe = safe.replace(pattern, "[redacted]");
   return safe;
 }
@@ -343,11 +347,26 @@ function stateHash(videoProject, manifest) {
   })).digest("hex");
 }
 
-function blockingValue(value) {
-  if (typeof value === "string") return BLOCKING_MARKERS.has(value.trim().toLowerCase());
-  if (Array.isArray(value)) return value.some(blockingValue);
+function normalizedStateMarker(value) {
+  return String(value).trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function blockingBooleanKey(key) {
+  const normalized = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return [
+    "needsvalidation", "needsreconfirmation", "needsauthorization",
+    "requiresvalidation", "requiresreconfirmation", "requiresauthorization",
+    "authorizationrequired", "reconfirmationrequired", "validationfailed",
+    "reconfirmationfailed", "authorizationfailed", "blocking", "blocked", "failed"
+  ].includes(normalized);
+}
+
+function blockingValue(value, key = "") {
+  if (typeof value === "string") return BLOCKING_MARKERS.has(normalizedStateMarker(value));
+  if (typeof value === "boolean") return value && blockingBooleanKey(key);
+  if (Array.isArray(value)) return value.some((item) => blockingValue(item, key));
   if (!value || typeof value !== "object") return false;
-  return Object.values(value).some(blockingValue);
+  return Object.entries(value).some(([nestedKey, nested]) => blockingValue(nested, nestedKey));
 }
 
 function invalidateOutdatedStoryboardAssets(db, videoProject) {
@@ -389,25 +408,76 @@ function assertStoryboardRevision(db, videoProject, expectedRevision, required =
   return board;
 }
 
+function assertShotMutationConcurrency(db, videoProject, shot, expectedRevision, expectedCurrentVersionId) {
+  const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
+    && item.videoProjectId === videoProject.id);
+  if (!board) throw routeError("Storyboard not found", 404);
+  if (!Number.isInteger(expectedRevision) || expectedRevision !== board.revision) {
+    throw routeError("Storyboard revision conflict", 409);
+  }
+  const expectedVersionId = typeof expectedCurrentVersionId === "string"
+    ? expectedCurrentVersionId.trim()
+    : "";
+  if (!expectedVersionId || expectedVersionId !== shot.currentVersionId) {
+    throw routeError("Shot version conflict", 409);
+  }
+  return board;
+}
+
 function exactApprovedReview(db, videoProject, board) {
   const reviews = collection(db, "storyboardReviews")
     .filter((review) => review.videoProjectId === videoProject.id
       && review.storyboardId === board.id && PASS_DECISIONS.has(String(review.decision).toLowerCase()));
-  const manual = reviews.find((review) => review.storyboardRevision === board.revision
+  const manual = reviews.find((review) => review.reviewType === "manual"
+    && review.storyboardRevision === board.revision
     && review.scriptVersionId === videoProject.currentScriptVersionId);
   if (manual) return manual;
-  const aiJob = collection(db, "jobs").find((job) => job.type === "video.storyboard.review"
-    && job.videoProjectId === videoProject.id && job.status === "COMPLETED"
+  const aiJobs = collection(db, "jobs").filter((job) => job.type === "video.storyboard.review"
+    && job.videoProjectId === videoProject.id && SUCCESSFUL_JOB_STATUSES.has(job.status)
     && job.result?.outcome === "pass" && job.payload?.context?.storyboardId === board.id
     && job.payload?.context?.storyboardRevision === board.revision
     && job.payload?.context?.scriptVersionId === videoProject.currentScriptVersionId);
-  if (!aiJob) throw routeError("Storyboard approval is stale or missing", 409);
-  const invocationIds = new Set((aiJob.providerResultCheckpoints || [])
-    .filter((item) => item?.nodeType === "storyboard_review" && item.state === "APPLIED")
-    .map((item) => item.invocationId));
-  const aiReview = reviews.find((review) => invocationIds.has(review.invocationId));
+  const aiJobIds = new Set(aiJobs.map((job) => job.id));
+  const aiReview = reviews.find((review) => review.reviewType === "ai_auto"
+    && review.storyboardRevision === board.revision
+    && review.scriptVersionId === videoProject.currentScriptVersionId
+    && aiJobIds.has(review.jobId));
   if (!aiReview) throw routeError("Storyboard approval is stale or missing", 409);
   return aiReview;
+}
+
+function jobReferencesCurrentOutput(db, job, videoProject, board) {
+  if (job.result?.scriptVersionId === videoProject.currentScriptVersionId
+    || job.result?.storyboardId === board.id) return true;
+  const currentVersionIds = new Set(collection(db, "shots")
+    .filter((shot) => shot.videoProjectId === videoProject.id && shot.storyboardId === board.id
+      && shot.status !== "INACTIVE")
+    .map((shot) => shot.currentVersionId));
+  if (currentVersionIds.has(job.result?.shotVersionId)) return true;
+  return (job.providerResultCheckpoints || []).some((checkpoint) => (
+    currentVersionIds.has(checkpoint?.domainResult?.shotVersionId)
+  ));
+}
+
+function jobTargetsCurrentAuthority(db, job, videoProject, board) {
+  const snapshot = job.payload?.context;
+  if (!snapshot || typeof snapshot !== "object") return true;
+  if (snapshot.projectId && snapshot.projectId !== videoProject.projectId) return false;
+  if (snapshot.videoProjectId && snapshot.videoProjectId !== videoProject.id) return false;
+  if (snapshot.scriptVersionId && snapshot.scriptVersionId !== videoProject.currentScriptVersionId) return false;
+  if (snapshot.storyboardId && snapshot.storyboardId !== board.id) return false;
+  if (Number.isInteger(snapshot.storyboardRevision) && snapshot.storyboardRevision !== board.revision) {
+    return jobReferencesCurrentOutput(db, job, videoProject, board);
+  }
+  if (snapshot.shotId) {
+    const shot = collection(db, "shots").find((item) => item.id === snapshot.shotId
+      && item.videoProjectId === videoProject.id && item.storyboardId === board.id
+      && item.status !== "INACTIVE");
+    if (!shot) return false;
+    if (snapshot.shotVersionId && snapshot.shotVersionId !== shot.currentVersionId
+      && job.result?.shotVersionId !== shot.currentVersionId) return false;
+  }
+  return true;
 }
 
 function currentFactSourceIds(db, projectId) {
@@ -554,6 +624,7 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   if (!["ASSET_REVIEW", "READY_FOR_VIDEO"].includes(videoProject.status)) {
     throw routeError("Video project is not ready to finalize", 409);
   }
+  if (blockingValue(videoProject)) throw routeError("Video project needs validation", 409);
   const account = collection(db, "platformAccounts").find((item) => item.id === videoProject.platformAccountId
     && item.projectId === projectId && isEnabledStatus(item.status));
   if (!account || account.platform !== videoProject.platform) {
@@ -584,18 +655,19 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   const script = collection(db, "scriptVersions").find((item) => item.id === videoProject.currentScriptVersionId
     && item.videoProjectId === videoProject.id && Number.isSafeInteger(item.version) && item.version > 0);
   if (!script) throw routeError("Confirmed script version is missing or invalid", 409);
+  if (blockingValue(script)) throw routeError("Confirmed script needs validation", 409);
   const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
     && item.videoProjectId === videoProject.id && item.scriptVersionId === script.id
     && Number.isSafeInteger(item.revision) && item.revision > 0);
   if (!board) throw routeError("Current storyboard is stale or invalid", 409);
+  if (blockingValue(board)) throw routeError("Current storyboard needs validation", 409);
   const review = exactApprovedReview(db, videoProject, board);
+  if (blockingValue(review)) throw routeError("Current storyboard review is blocking", 409);
   const relevantJobs = collection(db, "jobs").filter((job) => job.videoProjectId === videoProject.id
-    && STORYBOARD_JOB_TYPE_SET.has(job.type));
-  if (relevantJobs.some((job) => job.status === "FAILED")) {
-    throw routeError("A failed storyboard job blocks finalization", 409);
-  }
-  if (relevantJobs.some((job) => !TERMINAL_JOB_STATUSES.has(job.status))) {
-    throw routeError("An unfinished storyboard job blocks finalization", 409);
+    && STORYBOARD_JOB_TYPE_SET.has(job.type)
+    && jobTargetsCurrentAuthority(db, job, videoProject, board));
+  if (relevantJobs.some((job) => !SUCCESSFUL_JOB_STATUSES.has(job.status))) {
+    throw routeError("An incomplete storyboard job blocks finalization", 409);
   }
 
   const shots = collection(db, "shots")
@@ -859,7 +931,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
         scriptVersionId: videoProject.currentScriptVersionId, reviewType: "manual",
         decision: PASS_DECISIONS.has(decision) ? "pass" : "reject",
         summary: typeof body.summary === "string"
-          ? redactCredentialValues(body.summary).slice(0, 1000)
+          ? (redactCredentialValues(body.summary) || "").slice(0, 1000)
           : "",
         issues: [], createdBy: actor.id, createdAt: new Date().toISOString()
       };
@@ -973,7 +1045,13 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
         invalidateStoryboardDownstream(nextDb, scope.videoProject, actor);
         return deactivated;
       }
-      assertStoryboardRevision(nextDb, scope.videoProject, body.expectedRevision);
+      assertShotMutationConcurrency(
+        nextDb,
+        scope.videoProject,
+        scope.shot,
+        body.expectedRevision,
+        body.expectedCurrentVersionId
+      );
       const version = createShotVersion(
         nextDb,
         context(projectId, scope.videoProject.id),
@@ -1022,7 +1100,13 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
       const scope = findShotVideoProject(nextDb, projectId, rollback[2], body.videoProjectId);
       const actor = liveOperator(nextDb, user, scope.videoProject);
       assertStoryboardMutable(scope.videoProject);
-      assertStoryboardRevision(nextDb, scope.videoProject, body.expectedRevision);
+      assertShotMutationConcurrency(
+        nextDb,
+        scope.videoProject,
+        scope.shot,
+        body.expectedRevision,
+        body.expectedCurrentVersionId
+      );
       const version = rollbackShotVersion(
         nextDb,
         context(projectId, scope.videoProject.id),

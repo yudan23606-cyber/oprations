@@ -412,6 +412,10 @@ test("ai_auto advances only a validated pass and holds reject or uncertain outpu
     assert.equal(db.videoProjects[0].status, expectedStatus, decision);
     assert.match(db.videoProjects[0].storyboardReviewReason, new RegExp(reason, "i"), decision);
     assert.equal(db.storyboardReviews.length, 1, decision);
+    assert.equal(db.storyboardReviews[0].storyboardRevision, 1, decision);
+    assert.equal(db.storyboardReviews[0].scriptVersionId, "script-v1", decision);
+    assert.equal(db.storyboardReviews[0].reviewType, "ai_auto", decision);
+    assert.equal(db.storyboardReviews[0].jobId, db.jobs[0].id, decision);
     assert.equal(
       db.jobs.filter((job) => job.type === "video.assets.plan").length,
       decision === "pass" ? 1 : 0,
