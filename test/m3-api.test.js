@@ -1904,7 +1904,14 @@ test("all nested M3 DTOs redact internal correlation keys while preserving busin
   seed.db.scriptVersions[0].scenes = [{
     label: "Gallery entrance",
     producerInvocationId: "scene-invocation-private",
-    nested: { publicNote: "Keep this scene note", providerTraceId: "scene-trace-private" }
+    producerInvocation: { marker: "leak-producer-invocation" },
+    ProviderTRACE: "leak-provider-trace",
+    internalMetadata: { marker: "leak-scene-internal-metadata" },
+    nested: {
+      publicNote: "Keep this scene note",
+      providerTraceId: "scene-trace-private",
+      traceabilityLabel: "Preserve traceability business content"
+    }
   }];
   seed.db.scriptVersions[0].segments = [{
     purpose: "hook",
@@ -1913,23 +1920,37 @@ test("all nested M3 DTOs redact internal correlation keys while preserving busin
   seed.db.storyboardReviews[0].issues = [{
     severity: "info",
     message: "Business review note",
-    diagnostics: { providerTraceId: "issue-trace-private" }
+    diagnostics: {
+      providerTraceId: "issue-trace-private",
+      requestCorrelation: { marker: "leak-request-correlation" },
+      providerTrace: "leak-issue-provider-trace"
+    }
   }];
   seed.db.shotVersions[0].chartSpec = {
     type: "bar",
-    data: [{ label: "Visitors", value: 42, producerInvocationId: "chart-invocation-private" }]
+    data: [{ label: "Visitors", value: 42, producerInvocationId: "chart-invocation-private" }],
+    diagnostics: {
+      invocation: { marker: "leak-chart-invocation" },
+      TRACE: "leak-chart-trace"
+    }
   };
   seed.db.shotVersions[0].screenRecording = {
     steps: [{ label: "Open exhibit", providerTraceId: "screen-trace-private" }]
   };
   seed.db.shotVersions[0].uiDemo = {
     target: "exhibit detail",
-    producerInvocationId: "ui-invocation-private"
+    producerInvocationId: "ui-invocation-private",
+    InternalMetadata: { marker: "leak-ui-internal-metadata" }
   };
   seed.db.assetCandidates[0].compatibility = {
     validationStatus: "validated",
     aspectRatio: "9:16",
-    diagnostics: { providerTraceId: "candidate-trace-private" },
+    correlationalSummary: "Preserve correlational business content",
+    diagnostics: {
+      providerTraceId: "candidate-trace-private",
+      providerTrace: "leak-candidate-provider-trace",
+      correlation: { marker: "leak-candidate-correlation" }
+    },
     producerInvocationId: "candidate-invocation-private"
   };
   const { baseUrl } = await startServer(t, seed);
@@ -1952,6 +1973,7 @@ test("all nested M3 DTOs redact internal correlation keys while preserving busin
     assert.equal(serialized.includes("InvocationId"), false);
     assert.equal(serialized.includes("providerTraceId"), false);
     assert.equal(serialized.includes("-private"), false);
+    assert.equal(serialized.includes("leak-"), false);
   }
   assert.equal(responses[0].body.items[0].scenes[0].label, "Gallery entrance");
   assert.equal(responses[0].body.items[0].scenes[0].nested.publicNote, "Keep this scene note");
@@ -1959,6 +1981,14 @@ test("all nested M3 DTOs redact internal correlation keys while preserving busin
   assert.equal(responses[2].body.items[0].chartSpec.type, "bar");
   assert.equal(responses[2].body.items[0].screenRecording.steps[0].label, "Open exhibit");
   assert.equal(responses[3].body.items[0].compatibility.aspectRatio, "9:16");
+  assert.equal(
+    responses[0].body.items[0].scenes[0].nested.traceabilityLabel,
+    "Preserve traceability business content"
+  );
+  assert.equal(
+    responses[3].body.items[0].compatibility.correlationalSummary,
+    "Preserve correlational business content"
+  );
   assert.equal(responses[4].body.item.shots[1].currentVersion.chartSpec.type, "bar");
   assert.equal(responses[5].body.item.currentVersion.uiDemo.target, "exhibit detail");
 });

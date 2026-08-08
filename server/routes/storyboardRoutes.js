@@ -79,7 +79,19 @@ const REVIEW_FIELDS = Object.freeze([
   "id", "projectId", "videoProjectId", "storyboardId", "storyboardRevision", "scriptVersionId",
   "reviewType", "decision", "summary", "issues", "modelId", "providerId", "createdBy", "createdAt"
 ]);
-const FORBIDDEN_PUBLIC_KEY = /(prompt|knowledge|secret|token|credential|password|authorization|grant|path|bytes|buffer|payload|checkpoint|lease|rawerror|stack|invocationid|traceid|correlationid)/i;
+const FORBIDDEN_PUBLIC_KEY = /(prompt|knowledge|secret|token|credential|password|authorization|grant|path|bytes|buffer|payload|checkpoint|lease|rawerror|stack)/i;
+const INTERNAL_PUBLIC_KEY_QUALIFIERS = Object.freeze([
+  "", "producer", "provider", "request", "response", "execution", "internal", "job",
+  "workflow", "model", "ai"
+]);
+const INTERNAL_PUBLIC_KEY_SUFFIXES = Object.freeze([
+  "", "id", "ids", "metadata", "context", "detail", "details", "info", "data", "value",
+  "values", "key", "keys", "ref", "reference", "status", "state", "attempt", "attempts",
+  "error", "errors"
+]);
+const INTERNAL_PUBLIC_KEY_NAMESPACES = Object.freeze([
+  "invocation", "trace", "correlation", "internalmetadata"
+]);
 const SAFE_ID = /^[a-z0-9_-]{1,200}$/i;
 const PASS_DECISIONS = new Set(["pass", "approve", "approved"]);
 const BLOCKING_MARKERS = new Set([
@@ -150,6 +162,20 @@ function redactCredentialValues(value) {
   return safe;
 }
 
+function isInternalPublicKey(key) {
+  const normalized = typeof key === "string"
+    ? key.replace(/[^a-z0-9]/gi, "").toLowerCase()
+    : "";
+  if (!normalized) return false;
+  return INTERNAL_PUBLIC_KEY_NAMESPACES.some((namespace) => (
+    INTERNAL_PUBLIC_KEY_QUALIFIERS.some((qualifier) => (
+      INTERNAL_PUBLIC_KEY_SUFFIXES.some((suffix) => (
+        normalized === `${qualifier}${namespace}${suffix}`
+      ))
+    ))
+  ));
+}
+
 function safeValue(value) {
   if (Buffer.isBuffer(value) || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return undefined;
   if (Array.isArray(value)) return value.map(safeValue).filter((item) => item !== undefined);
@@ -159,7 +185,7 @@ function safeValue(value) {
   }
   if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return undefined;
   return Object.fromEntries(Object.entries(value).flatMap(([key, nested]) => {
-    if (FORBIDDEN_PUBLIC_KEY.test(key)) return [];
+    if (FORBIDDEN_PUBLIC_KEY.test(key) || isInternalPublicKey(key)) return [];
     const safe = safeValue(nested);
     return safe === undefined ? [] : [[key, safe]];
   }));
