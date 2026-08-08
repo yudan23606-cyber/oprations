@@ -474,83 +474,339 @@ function currentShotVersions(db, videoProject, board) {
     .map((shot) => [shot.id, shot.currentVersionId]));
 }
 
-function jobReferencesCurrentRevision(db, job, videoProject, board) {
-  const currentVersions = new Set(currentShotVersions(db, videoProject, board).values());
-  const durableResults = [job.result, ...(job.providerResultCheckpoints || [])
-    .map((checkpoint) => checkpoint?.domainResult)]
-    .filter((value) => value && typeof value === "object");
-  return durableResults.some((result) => (
-    (result.storyboardId === board.id && result.storyboardRevision === board.revision)
-    || currentVersions.has(result.shotVersionId)
-  ));
+function knownShotVersion(db, videoProject, shotVersionId) {
+  const version = collection(db, "shotVersions").find((item) => item.id === shotVersionId);
+  if (!version) return null;
+  const shot = collection(db, "shots").find((item) => item.id === version.shotId
+    && item.videoProjectId === videoProject.id);
+  return shot ? { shot, version } : null;
 }
 
-function classifyJobShotInputs(db, job, videoProject, board, snapshot, revisionClassification) {
-  const currentVersions = currentShotVersions(db, videoProject, board);
-  if (job.type === "video.shot.regenerate") {
-    if (typeof snapshot.shotId !== "string" || typeof snapshot.shotVersionId !== "string") {
-      return "invalid";
-    }
-    if (!currentVersions.has(snapshot.shotId)) return "historical";
-    if (currentVersions.get(snapshot.shotId) === snapshot.shotVersionId) {
-      return revisionClassification;
-    }
-    return revisionClassification === "current" ? "invalid" : "historical";
+function strictlyEarlierRecord(candidate, current) {
+  if (!candidate || !current || candidate.id === current.id) return false;
+  if (Number.isSafeInteger(candidate.version) && Number.isSafeInteger(current.version)) {
+    return candidate.version < current.version;
   }
-  if ([
-    "video.storyboard.generate", "video.storyboard.review", "video.assets.plan"
-  ].includes(job.type)) {
-    if (!Array.isArray(snapshot.shotVersionIds) || !snapshot.shotVersionIds.length) return "invalid";
+  const candidateTime = new Date(candidate.createdAt || "").valueOf();
+  const currentTime = new Date(current.createdAt || "").valueOf();
+  return Number.isFinite(candidateTime) && Number.isFinite(currentTime) && candidateTime < currentTime;
+}
+
+function scriptIdentityClassification(db, videoProject, scriptVersionId) {
+  const script = collection(db, "scriptVersions").find((item) => item.id === scriptVersionId
+    && item.videoProjectId === videoProject.id);
+  if (!script) return "invalid";
+  if (script.id === videoProject.currentScriptVersionId) return "current";
+  const current = collection(db, "scriptVersions").find((item) => item.id === videoProject.currentScriptVersionId
+    && item.videoProjectId === videoProject.id);
+  return strictlyEarlierRecord(script, current) ? "historical" : "invalid";
+}
+
+function shotVersionIdentityClassification(db, videoProject, shotVersionId) {
+  const known = knownShotVersion(db, videoProject, shotVersionId);
+  if (!known) return "invalid";
+  if (known.shot.status !== "INACTIVE" && known.shot.currentVersionId === shotVersionId) return "current";
+  const current = knownShotVersion(db, videoProject, known.shot.currentVersionId);
+  return current && strictlyEarlierRecord(known.version, current.version) ? "historical" : "invalid";
+}
+
+function identityRecordClassification(db, record, videoProject, board) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return "none";
+  const states = new Set();
+  let invalid = false;
+  const addShotVersion = (shotId, shotVersionId) => {
+    if (typeof shotVersionId !== "string" || !shotVersionId) {
+      invalid = true;
+      return;
+    }
+    const known = knownShotVersion(db, videoProject, shotVersionId);
+    if (!known || (typeof shotId === "string" && shotId && known.shot.id !== shotId)) {
+      invalid = true;
+      return;
+    }
+    const classification = shotVersionIdentityClassification(db, videoProject, shotVersionId);
+    if (classification === "invalid") invalid = true;
+    else states.add(classification);
+  };
+
+  if (Object.hasOwn(record, "scriptVersionId")) {
+    if (typeof record.scriptVersionId !== "string" || !record.scriptVersionId) {
+      invalid = true;
+    } else {
+      const classification = scriptIdentityClassification(db, videoProject, record.scriptVersionId);
+      if (classification === "invalid") invalid = true;
+      else states.add(classification);
+    }
+  }
+
+  const hasStoryboardId = Object.hasOwn(record, "storyboardId");
+  const hasStoryboardRevision = Object.hasOwn(record, "storyboardRevision");
+  if (hasStoryboardId || hasStoryboardRevision) {
+    const storyboardId = record.storyboardId;
+    const revision = record.storyboardRevision;
+    if (hasStoryboardRevision && (!Number.isSafeInteger(revision) || revision <= 0)) {
+      invalid = true;
+    } else if (!hasStoryboardId && hasStoryboardRevision) {
+      invalid = true;
+    } else if (typeof storyboardId !== "string" || !storyboardId) {
+      invalid = true;
+    } else {
+      const knownBoard = collection(db, "storyboards").find((item) => item.id === storyboardId
+        && item.videoProjectId === videoProject.id);
+      if (!knownBoard) {
+        invalid = true;
+      } else if (!hasStoryboardRevision) {
+        if (storyboardId !== board.id) states.add("historical");
+      } else if (storyboardId !== board.id) {
+        states.add("historical");
+      } else if (revision === board.revision) {
+        states.add("current");
+      } else if (revision < board.revision) {
+        states.add("historical");
+      } else {
+        invalid = true;
+      }
+    }
+  }
+
+  if (Object.hasOwn(record, "shotVersionId")) {
+    addShotVersion(record.shotId, record.shotVersionId);
+  }
+  if (Array.isArray(record.shots)) {
+    for (const item of record.shots) {
+      if (item && typeof item === "object" && Object.hasOwn(item, "shotVersionId")) {
+        addShotVersion(item.shotId, item.shotVersionId);
+      }
+    }
+  }
+  if (invalid || (states.has("current") && states.has("historical"))) return "invalid";
+  if (states.has("current")) return "current";
+  if (states.has("historical")) return "historical";
+  return "none";
+}
+
+function durableJobIdentityRecords(db, job, videoProject) {
+  const records = [job, job.payload, job.result];
+  let invalidAssociation = Object.hasOwn(job, "providerResultCheckpoints")
+    && !Array.isArray(job.providerResultCheckpoints);
+  const checkpoints = Array.isArray(job.providerResultCheckpoints)
+    ? job.providerResultCheckpoints
+    : [];
+  for (const checkpoint of checkpoints) {
+    if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) {
+      invalidAssociation = true;
+      continue;
+    }
+    records.push(checkpoint, checkpoint.domainResult, checkpoint.result, checkpoint.output);
+  }
+
+  const linkedLogs = collection(db, "aiExecutionLogs")
+    .filter((log) => log?.workflowRunId === job.id);
+  const invocationIds = new Set();
+  for (const log of linkedLogs) {
+    if ((log.projectId && log.projectId !== videoProject.projectId)
+      || typeof log.invocationId !== "string" || !log.invocationId) {
+      invalidAssociation = true;
+      continue;
+    }
+    invocationIds.add(log.invocationId);
+    records.push(log.outputSnapshot);
+  }
+  for (const usage of collection(db, "characterUsageLogs")
+    .filter((item) => item?.workflowRunId === job.id)) {
+    if ((usage.consumerProjectId && usage.consumerProjectId !== videoProject.projectId)
+      || typeof usage.invocationId !== "string" || !usage.invocationId) {
+      invalidAssociation = true;
+      continue;
+    }
+    invocationIds.add(usage.invocationId);
+  }
+  for (const checkpoint of checkpoints) {
+    if (typeof checkpoint?.invocationId === "string" && checkpoint.invocationId) {
+      invocationIds.add(checkpoint.invocationId);
+    }
+  }
+  if (typeof job.invocationId === "string" && job.invocationId) invocationIds.add(job.invocationId);
+
+  for (const script of collection(db, "scriptVersions")) {
+    if (script.videoProjectId === videoProject.id && invocationIds.has(script.producerInvocationId)) {
+      records.push({ scriptVersionId: script.id });
+    }
+  }
+  for (const version of collection(db, "shotVersions")) {
+    if (invocationIds.has(version.metadata?.producerInvocationId)) {
+      const known = knownShotVersion(db, videoProject, version.id);
+      if (known) records.push({ shotId: known.shot.id, shotVersionId: version.id });
+    }
+  }
+  for (const review of collection(db, "storyboardReviews")) {
+    if (review.videoProjectId === videoProject.id
+      && (review.jobId === job.id || invocationIds.has(review.invocationId))) {
+      records.push({
+        scriptVersionId: review.scriptVersionId,
+        storyboardId: review.storyboardId,
+        storyboardRevision: review.storyboardRevision
+      });
+    }
+  }
+  for (const candidate of collection(db, "assetCandidates")) {
+    if (candidate.videoProjectId === videoProject.id && invocationIds.has(candidate.rankedByInvocationId)) {
+      records.push({ shotId: candidate.shotId, shotVersionId: candidate.shotVersionId });
+    }
+  }
+  return { records, invalidAssociation };
+}
+
+function completeHistoricalDurableIdentity(db, records, videoProject, board) {
+  let hasHistoricalScript = false;
+  let hasHistoricalBoardOrShot = false;
+  const inspect = (record) => {
+    if (!record || typeof record !== "object" || Array.isArray(record)) return;
+    if (typeof record.scriptVersionId === "string"
+      && scriptIdentityClassification(db, videoProject, record.scriptVersionId) === "historical") {
+      hasHistoricalScript = true;
+    }
+    if (typeof record.storyboardId === "string" && Number.isSafeInteger(record.storyboardRevision)
+      && record.storyboardRevision > 0
+      && ((record.storyboardId === board.id && record.storyboardRevision < board.revision)
+        || collection(db, "storyboards").some((item) => item.id === record.storyboardId
+          && item.videoProjectId === videoProject.id && item.id !== board.id))) {
+      hasHistoricalBoardOrShot = true;
+    }
+    if (typeof record.shotVersionId === "string"
+      && shotVersionIdentityClassification(db, videoProject, record.shotVersionId) === "historical") {
+      hasHistoricalBoardOrShot = true;
+    }
+    if (Array.isArray(record.shots)) record.shots.forEach(inspect);
+  };
+  records.forEach(inspect);
+  return hasHistoricalScript && hasHistoricalBoardOrShot;
+}
+
+function classifyDurableJobIdentity(db, job, videoProject, board) {
+  const { records, invalidAssociation } = durableJobIdentityRecords(db, job, videoProject);
+  if (invalidAssociation) return { classification: "invalid", completeHistorical: false };
+  const states = new Set(records.map((record) => (
+    identityRecordClassification(db, record, videoProject, board)
+  )).filter((state) => state !== "none"));
+  if (states.has("invalid") || (states.has("current") && states.has("historical"))) {
+    return { classification: "invalid", completeHistorical: false };
+  }
+  if (states.has("current")) return { classification: "current", completeHistorical: false };
+  if (states.has("historical")) {
+    return {
+      classification: "historical",
+      completeHistorical: completeHistoricalDurableIdentity(db, records, videoProject, board)
+    };
+  }
+  return { classification: "none", completeHistorical: false };
+}
+
+function classifySnapshotShotInputs(db, job, videoProject, board, snapshot, baseClassification) {
+  const currentVersions = currentShotVersions(db, videoProject, board);
+  const validatePair = (item) => {
+    if (!item || typeof item.shotId !== "string" || !item.shotId
+      || typeof item.shotVersionId !== "string" || !item.shotVersionId) return null;
+    const known = knownShotVersion(db, videoProject, item.shotVersionId);
+    return known && known.shot.id === item.shotId ? known : null;
+  };
+  if (job.type === "video.shot.regenerate") {
+    const known = validatePair(snapshot);
+    if (!known) return "invalid";
+    if (baseClassification === "current") {
+      return known.shot.status !== "INACTIVE"
+        && currentVersions.get(known.shot.id) === known.version.id
+        ? "current"
+        : "invalid";
+    }
+    return baseClassification;
+  }
+  if (["video.storyboard.generate", "video.storyboard.review", "video.assets.plan"].includes(job.type)) {
+    if (!Array.isArray(snapshot.shotVersionIds)) return "invalid";
+    if (!snapshot.shotVersionIds.length) {
+      return job.type === "video.storyboard.generate" && snapshot.storyboardId === null
+        ? baseClassification
+        : "invalid";
+    }
     const supplied = new Map();
     for (const item of snapshot.shotVersionIds) {
-      if (!item || typeof item.shotId !== "string" || typeof item.shotVersionId !== "string"
-        || supplied.has(item.shotId)) return "invalid";
+      if (!validatePair(item) || supplied.has(item.shotId)) return "invalid";
       supplied.set(item.shotId, item.shotVersionId);
     }
-    const exact = supplied.size === currentVersions.size
-      && [...currentVersions].every(([shotId, versionId]) => supplied.get(shotId) === versionId);
-    if (exact) return revisionClassification;
-    return revisionClassification === "current" ? "invalid" : "historical";
+    if (baseClassification === "current") {
+      const exact = supplied.size === currentVersions.size
+        && [...currentVersions].every(([shotId, versionId]) => supplied.get(shotId) === versionId);
+      return exact ? "current" : "invalid";
+    }
   }
-  return revisionClassification;
+  return baseClassification;
+}
+
+function classifyJobSnapshot(db, job, videoProject, board) {
+  const snapshot = job.payload?.context;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return "invalid";
+  if (snapshot.projectId !== videoProject.projectId || snapshot.videoProjectId !== videoProject.id) {
+    return "invalid";
+  }
+
+  let classification = "current";
+  if (job.type === "video.script.generate" && snapshot.scriptVersionId === null) {
+    classification = "undetermined";
+  } else if (typeof snapshot.scriptVersionId !== "string" || !snapshot.scriptVersionId) {
+    return "invalid";
+  } else {
+    const scriptClassification = scriptIdentityClassification(db, videoProject, snapshot.scriptVersionId);
+    if (scriptClassification === "invalid") return "invalid";
+    if (scriptClassification === "historical") classification = "historical";
+  }
+
+  const allowsEmptyBoard = ["video.script.generate", "video.storyboard.generate"].includes(job.type);
+  if (snapshot.storyboardId === null && snapshot.storyboardRevision === null && allowsEmptyBoard) {
+    if (job.type === "video.storyboard.generate" && classification === "current") {
+      classification = "historical";
+    }
+  } else {
+    if (typeof snapshot.storyboardId !== "string" || !snapshot.storyboardId
+      || !Number.isSafeInteger(snapshot.storyboardRevision) || snapshot.storyboardRevision <= 0) {
+      return "invalid";
+    }
+    const snapshotBoard = collection(db, "storyboards").find((item) => item.id === snapshot.storyboardId
+      && item.videoProjectId === videoProject.id);
+    if (!snapshotBoard) return "invalid";
+    if (snapshot.storyboardId !== board.id) {
+      if (snapshot.storyboardRevision > snapshotBoard.revision
+        || (snapshotBoard.scriptVersionId && snapshotBoard.scriptVersionId !== snapshot.scriptVersionId)) {
+        return "invalid";
+      }
+      classification = "historical";
+    } else if (snapshot.storyboardRevision < board.revision) {
+      classification = "historical";
+    } else if (snapshot.storyboardRevision > board.revision) {
+      return "invalid";
+    } else if (classification === "historical") {
+      return "invalid";
+    }
+  }
+  return classifySnapshotShotInputs(db, job, videoProject, board, snapshot, classification);
 }
 
 function classifyJobAuthority(db, job, videoProject, board) {
   if (job.projectId !== videoProject.projectId || job.videoProjectId !== videoProject.id) {
     return "invalid";
   }
-  const snapshot = job.payload?.context;
-  if (!snapshot || typeof snapshot !== "object") return "current";
-  if (snapshot.projectId !== videoProject.projectId || snapshot.videoProjectId !== videoProject.id) {
-    return "invalid";
+  const durable = classifyDurableJobIdentity(db, job, videoProject, board);
+  const snapshotClassification = classifyJobSnapshot(db, job, videoProject, board);
+  if (durable.classification === "invalid") return "invalid";
+  if (snapshotClassification === "invalid") {
+    return durable.classification === "historical" && durable.completeHistorical
+      ? "historical"
+      : "invalid";
   }
-  if (snapshot.scriptVersionId !== videoProject.currentScriptVersionId) {
-    if (!snapshot.scriptVersionId) return "historical";
-    const script = collection(db, "scriptVersions").find((item) => item.id === snapshot.scriptVersionId
-      && item.videoProjectId === videoProject.id);
-    return script ? "historical" : "invalid";
+  if (durable.classification === "current") return "current";
+  if (durable.classification === "historical") {
+    return snapshotClassification === "current" ? "invalid" : "historical";
   }
-  if (snapshot.storyboardId !== board.id) {
-    if (!snapshot.storyboardId && ["video.script.generate", "video.storyboard.generate"].includes(job.type)) {
-      return "historical";
-    }
-    const snapshotBoard = collection(db, "storyboards").find((item) => item.id === snapshot.storyboardId
-      && item.videoProjectId === videoProject.id);
-    return snapshotBoard ? "historical" : "invalid";
-  }
-  if (!Number.isInteger(snapshot.storyboardRevision)) return "invalid";
-  let revisionClassification = "current";
-  if (snapshot.storyboardRevision > board.revision) revisionClassification = "invalid";
-  if (snapshot.storyboardRevision < board.revision) {
-    revisionClassification = jobReferencesCurrentRevision(db, job, videoProject, board)
-      ? "current"
-      : "historical";
-  }
-  if (revisionClassification === "invalid") return "invalid";
-  if (revisionClassification === "historical") return "historical";
-  return classifyJobShotInputs(
-    db, job, videoProject, board, snapshot, revisionClassification
-  );
+  return snapshotClassification === "undetermined" ? "invalid" : snapshotClassification;
 }
 
 function currentFactSourceIds(db, projectId) {

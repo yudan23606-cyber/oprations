@@ -701,7 +701,11 @@ test("finalize treats a current cancelled M3 job as incomplete but ignores an ex
     type: "video.assets.plan", status: "CANCELLED",
     payload: { context: {
       projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
-      storyboardId: "storyboard-a", storyboardRevision: 2
+      storyboardId: "storyboard-a", storyboardRevision: 2,
+      shotVersionIds: [
+        { shotId: "shot-a", shotVersionId: "shot-v1" },
+        { shotId: "shot-b", shotVersionId: "shot-v2" }
+      ]
     } }
   });
   const staleServer = await startServer(t, stale);
@@ -931,11 +935,21 @@ test("finalize classifies M3 jobs by exact current revision and node input snaps
       name: "historical script version job",
       status: "FAILED",
       type: "video.storyboard.review",
-      context: { scriptVersionId: "script-old", storyboardRevision: 3 },
+      context: { scriptVersionId: "script-old", storyboardRevision: 2 },
       setup: (db) => db.scriptVersions.push({
         id: "script-old", videoProjectId: "video-a", version: 0
       }),
       expected: 200
+    },
+    {
+      name: "historical script cannot claim the exact current storyboard revision",
+      status: "FAILED",
+      type: "video.storyboard.review",
+      context: { scriptVersionId: "script-old", storyboardRevision: 3 },
+      setup: (db) => db.scriptVersions.push({
+        id: "script-old", videoProjectId: "video-a", version: 0
+      }),
+      expected: 409
     },
     {
       name: "unknown script version job",
@@ -974,6 +988,9 @@ test("finalize classifies M3 jobs by exact current revision and node input snaps
       status: "FAILED",
       type: "video.shot.regenerate",
       context: { storyboardRevision: 2, shotId: "shot-a", shotVersionId: "shot-old" },
+      setup: (db) => db.shotVersions.push({
+        id: "shot-old", shotId: "shot-a", version: 0
+      }),
       expected: 200
     },
     {
@@ -1022,7 +1039,12 @@ test("finalize classifies M3 jobs by exact current revision and node input snaps
       projectId: "project-a", videoProjectId: "video-a", type: item.type, status: item.status,
       payload: { context: {
         projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
-        storyboardId: "storyboard-a", ...item.context
+        storyboardId: "storyboard-a",
+        shotVersionIds: [
+          { shotId: "shot-a", shotVersionId: "shot-v1" },
+          { shotId: "shot-b", shotVersionId: "shot-v2" }
+        ],
+        ...item.context
       } },
       ...(item.result ? { result: item.result } : {})
     });
@@ -1035,5 +1057,274 @@ test("finalize classifies M3 jobs by exact current revision and node input snaps
       { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
     );
     assert.equal(response.status, item.expected, item.name);
+  }
+});
+
+test("finalize fails closed for malformed current M3 job identity snapshots", async (t) => {
+  const currentContext = () => ({
+    projectId: "project-a",
+    videoProjectId: "video-a",
+    scriptVersionId: "script-v1",
+    storyboardId: "storyboard-a",
+    storyboardRevision: 3,
+    shotVersionIds: [
+      { shotId: "shot-a", shotVersionId: "shot-v1" },
+      { shotId: "shot-b", shotVersionId: "shot-v2" }
+    ]
+  });
+  const cases = [
+    {
+      name: "missing payload on successful review",
+      job: { type: "video.storyboard.review", status: "SUCCEEDED" },
+      mutate: (job) => { delete job.payload; }
+    },
+    {
+      name: "null context on successful review",
+      job: { type: "video.storyboard.review", status: "SUCCEEDED" },
+      mutate: (job) => { job.payload.context = null; }
+    },
+    {
+      name: "missing script on failed review",
+      job: { type: "video.storyboard.review", status: "FAILED" },
+      mutate: (job) => { delete job.payload.context.scriptVersionId; }
+    },
+    {
+      name: "null script on failed review",
+      job: { type: "video.storyboard.review", status: "FAILED" },
+      mutate: (job) => { job.payload.context.scriptVersionId = null; }
+    },
+    {
+      name: "zero revision on successful review",
+      job: { type: "video.storyboard.review", status: "SUCCEEDED" },
+      mutate: (job) => { job.payload.context.storyboardRevision = 0; }
+    },
+    {
+      name: "negative revision on successful review",
+      job: { type: "video.storyboard.review", status: "SUCCEEDED" },
+      mutate: (job) => { job.payload.context.storyboardRevision = -1; }
+    },
+    {
+      name: "unknown current shot regeneration",
+      job: { type: "video.shot.regenerate", status: "FAILED" },
+      mutate: (job) => {
+        job.payload.context.shotId = "shot-unknown";
+        job.payload.context.shotVersionId = "shot-version-unknown";
+      }
+    },
+    {
+      name: "inactive current shot regeneration",
+      job: { type: "video.shot.regenerate", status: "FAILED" },
+      setup: (db) => db.shots.push({
+        id: "shot-inactive", videoProjectId: "video-a", storyboardId: "storyboard-a",
+        sequence: 3, status: "INACTIVE", currentVersionId: "shot-v-inactive"
+      }),
+      mutate: (job) => {
+        job.payload.context.shotId = "shot-inactive";
+        job.payload.context.shotVersionId = "shot-v-inactive";
+      }
+    },
+    {
+      name: "missing review shot inputs",
+      job: { type: "video.storyboard.review", status: "FAILED" },
+      mutate: (job) => { delete job.payload.context.shotVersionIds; }
+    },
+    {
+      name: "missing asset-plan shot inputs",
+      job: { type: "video.assets.plan", status: "FAILED" },
+      mutate: (job) => { job.payload.context.shotVersionIds = null; }
+    },
+    {
+      name: "missing regeneration shot version",
+      job: { type: "video.shot.regenerate", status: "FAILED" },
+      mutate: (job) => {
+        job.payload.context.shotId = "shot-a";
+        delete job.payload.context.shotVersionId;
+      }
+    },
+    {
+      name: "malformed provider checkpoints on successful review",
+      job: { type: "video.storyboard.review", status: "SUCCEEDED" },
+      mutate: (job) => { job.providerResultCheckpoints = {}; }
+    }
+  ];
+
+  for (const item of cases) {
+    await t.test(item.name, async (t) => {
+      const seed = seedDatabase();
+      item.setup?.(seed.db);
+      const job = {
+        id: `job-malformed-${item.name.replace(/\s/g, "-")}`,
+        projectId: "project-a",
+        videoProjectId: "video-a",
+        payload: { context: currentContext() },
+        ...item.job
+      };
+      item.mutate(job);
+      seed.db.jobs.push(job);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("finalize checks every durable M3 output identity before accepting history", async (t) => {
+  const oldContext = () => ({
+    projectId: "project-a",
+    videoProjectId: "video-a",
+    scriptVersionId: "script-old",
+    storyboardId: "storyboard-a",
+    storyboardRevision: 2,
+    shotVersionIds: [
+      { shotId: "shot-a", shotVersionId: "shot-old-a" },
+      { shotId: "shot-b", shotVersionId: "shot-old-b" }
+    ]
+  });
+  const cases = [
+    {
+      name: "failed result references current script",
+      status: "FAILED",
+      result: { scriptVersionId: "script-v1" },
+      expected: 409
+    },
+    {
+      name: "cancelled result references current shot version",
+      status: "CANCELLED",
+      result: { shotId: "shot-a", shotVersionId: "shot-v1" },
+      expected: 409
+    },
+    {
+      name: "failed result references exact current storyboard revision",
+      status: "FAILED",
+      result: { storyboardId: "storyboard-a", storyboardRevision: 3 },
+      expected: 409
+    },
+    {
+      name: "failed checkpoint domain result references current script",
+      status: "FAILED",
+      checkpoints: [{
+        nodeType: "video_script", currentShotId: "", invocationId: "invocation-current-script",
+        state: "APPLIED", domainResult: { scriptVersionId: "script-v1" }
+      }],
+      expected: 409
+    },
+    {
+      name: "failed checkpoint nested result references current script",
+      status: "FAILED",
+      checkpoints: [{
+        nodeType: "video_script", currentShotId: "", invocationId: "invocation-current-script",
+        state: "APPLIED", result: { scriptVersionId: "script-v1" }
+      }],
+      expected: 409
+    },
+    {
+      name: "failed legacy payload identity conflicts with historical context",
+      status: "FAILED",
+      mutate: (job) => { job.payload.scriptVersionId = "script-v1"; },
+      expected: 409
+    },
+    {
+      name: "failed checkpoint result conflicts across old and current identities",
+      status: "FAILED",
+      result: { scriptVersionId: "script-old" },
+      checkpoints: [{
+        nodeType: "shot_prompt_generate", currentShotId: "shot-a", invocationId: "invocation-current-shot",
+        state: "APPLIED", domainResult: { shotId: "shot-a", shotVersionId: "shot-v1" }
+      }],
+      expected: 409
+    },
+    {
+      name: "failed job owns the current script through persisted execution",
+      status: "FAILED",
+      setup: (db, job) => {
+        db.scriptVersions[0].producerInvocationId = "invocation-current-script";
+        db.aiExecutionLogs.push({
+          id: "execution-current-script", invocationId: "invocation-current-script",
+          workflowRunId: job.id, projectId: "project-a", status: "success"
+        });
+      },
+      expected: 409
+    },
+    {
+      name: "failed job owns a current shot through persisted execution",
+      status: "FAILED",
+      setup: (db, job) => {
+        db.shotVersions[0].metadata = { producerInvocationId: "invocation-current-shot" };
+        db.aiExecutionLogs.push({
+          id: "execution-current-shot", invocationId: "invocation-current-shot",
+          workflowRunId: job.id, projectId: "project-a", status: "success"
+        });
+      },
+      expected: 409
+    },
+    {
+      name: "failed job owns the current script through persisted usage association",
+      status: "FAILED",
+      setup: (db, job) => {
+        db.scriptVersions[0].producerInvocationId = "invocation-current-script-usage";
+        db.characterUsageLogs.push({
+          id: "usage-current-script", invocationId: "invocation-current-script-usage",
+          workflowRunId: job.id, consumerProjectId: "project-a"
+        });
+      },
+      expected: 409
+    },
+    {
+      name: "complete consistent older job remains historical",
+      status: "FAILED",
+      result: { scriptVersionId: "script-old", shotId: "shot-a", shotVersionId: "shot-old-a" },
+      expected: 200
+    },
+    {
+      name: "complete older durable output proves history without a snapshot",
+      status: "FAILED",
+      result: { scriptVersionId: "script-old", shotId: "shot-a", shotVersionId: "shot-old-a" },
+      mutate: (job) => { delete job.payload; },
+      expected: 200
+    }
+  ];
+
+  for (const item of cases) {
+    await t.test(item.name, async (t) => {
+      const seed = seedDatabase();
+      seed.db.scriptVersions.push({
+        id: "script-old", videoProjectId: "video-a", version: 0,
+        createdAt: "2026-07-29T09:00:00.000Z"
+      });
+      seed.db.shotVersions.push(
+        { id: "shot-old-a", shotId: "shot-a", version: 0 },
+        { id: "shot-old-b", shotId: "shot-b", version: 0 }
+      );
+      const job = {
+        id: `job-durable-${item.name.replace(/\s/g, "-")}`,
+        projectId: "project-a",
+        videoProjectId: "video-a",
+        type: "video.storyboard.review",
+        status: item.status,
+        payload: { context: oldContext() },
+        ...(item.result ? { result: item.result } : {}),
+        ...(item.checkpoints ? { providerResultCheckpoints: item.checkpoints } : {})
+      };
+      item.setup?.(seed.db, job);
+      item.mutate?.(job);
+      seed.db.jobs.push(job);
+      const { baseUrl } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, item.expected);
+    });
   }
 });
