@@ -349,6 +349,7 @@ function confirmScriptVersion(db, context = {}, versionId, expectedCurrentVersio
 
 module.exports = {
   VIDEO_STATUSES,
+  workflowForAccount,
   createVideoProject,
   getVideoProject,
   listVideoProjects,

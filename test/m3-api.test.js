@@ -1328,3 +1328,406 @@ test("finalize checks every durable M3 output identity before accepting history"
     });
   }
 });
+
+test("finalize reconciles missing and conflicting top-level M3 job ownership before exclusion", async (t) => {
+  const cases = [
+    ["missing project identity", (job) => { delete job.projectId; }],
+    ["null project identity", (job) => { job.projectId = null; }],
+    ["conflicting project identity", (job) => { job.projectId = "project-b"; }],
+    ["missing video identity", (job) => { delete job.videoProjectId; }],
+    ["null video identity", (job) => { job.videoProjectId = null; }],
+    ["conflicting video identity", (job) => { job.videoProjectId = "video-foreign"; }]
+  ];
+  for (const [name, mutate] of cases) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      const job = {
+        id: `job-owner-${name.replace(/\s/g, "-")}`,
+        projectId: "project-a",
+        videoProjectId: "video-a",
+        type: "video.storyboard.review",
+        status: "FAILED",
+        payload: { context: {
+          projectId: "project-a",
+          videoProjectId: "video-a",
+          scriptVersionId: "script-v1",
+          storyboardId: "storyboard-a",
+          storyboardRevision: 3,
+          shotVersionIds: [
+            { shotId: "shot-a", shotVersionId: "shot-v1" },
+            { shotId: "shot-b", shotVersionId: "shot-v2" }
+          ]
+        } }
+      };
+      mutate(job);
+      seed.db.jobs.push(job);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("finalize excludes only complete consistent foreign jobs without a current durable association", async (t) => {
+  for (const [name, result, expected, setup] of [
+    ["complete foreign job", undefined, 200],
+    ["foreign job with current durable output", { scriptVersionId: "script-v1" }, 409],
+    ["foreign job with a consistent foreign execution log", undefined, 200, (db, job) => {
+      db.aiExecutionLogs.push({
+        id: "execution-foreign", invocationId: "invocation-foreign",
+        workflowRunId: job.id, projectId: "project-b",
+        outputSnapshot: { scriptVersionId: "script-b" }
+      });
+    }],
+    ["foreign job execution cannot hide a current output", undefined, 409, (db, job) => {
+      db.aiExecutionLogs.push({
+        id: "execution-foreign-current", invocationId: "invocation-foreign-current",
+        workflowRunId: job.id, projectId: "project-b",
+        outputSnapshot: { scriptVersionId: "script-v1" }
+      });
+    }],
+    ["foreign job cannot hide a current execution project", undefined, 409, (db, job) => {
+      db.aiExecutionLogs.push({
+        id: "execution-current-project", invocationId: "invocation-current-project",
+        workflowRunId: job.id, projectId: "project-a"
+      });
+    }],
+    ["foreign job cannot hide a current usage project", undefined, 409, (db, job) => {
+      db.characterUsageLogs.push({
+        id: "usage-current-project", invocationId: "invocation-current-project-usage",
+        workflowRunId: job.id, consumerProjectId: "project-a"
+      });
+    }]
+  ]) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      const job = {
+        id: `job-${name.replace(/\s/g, "-")}`,
+        projectId: "project-b",
+        videoProjectId: "video-b",
+        type: "video.storyboard.review",
+        status: "FAILED",
+        payload: { context: {
+          projectId: "project-b",
+          videoProjectId: "video-b",
+          scriptVersionId: "script-b",
+          storyboardId: "storyboard-b",
+          storyboardRevision: 1,
+          shotVersionIds: []
+        } },
+        ...(result ? { result } : {})
+      };
+      setup?.(seed.db, job);
+      seed.db.jobs.push(job);
+      const { baseUrl } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, expected);
+    });
+  }
+});
+
+test("finalize rejects future durable revisions for an authoritative older storyboard", async (t) => {
+  const seed = seedDatabase();
+  seed.db.scriptVersions.push({
+    id: "script-old-board", videoProjectId: "video-a", version: 0,
+    createdAt: "2026-07-29T08:00:00.000Z"
+  });
+  seed.db.storyboards.push({
+    id: "storyboard-old", videoProjectId: "video-a", scriptVersionId: "script-old-board",
+    revision: 1, createdAt: "2026-07-29T08:10:00.000Z"
+  });
+  seed.db.shotVersions.push(
+    { id: "shot-old-board-a", shotId: "shot-a", version: 0 },
+    { id: "shot-old-board-b", shotId: "shot-b", version: 0 }
+  );
+  seed.db.jobs.push({
+    id: "job-old-board-future-result",
+    projectId: "project-a",
+    videoProjectId: "video-a",
+    type: "video.storyboard.review",
+    status: "FAILED",
+    payload: { context: {
+      projectId: "project-a",
+      videoProjectId: "video-a",
+      scriptVersionId: "script-old-board",
+      storyboardId: "storyboard-old",
+      storyboardRevision: 1,
+      shotVersionIds: [
+        { shotId: "shot-a", shotVersionId: "shot-old-board-a" },
+        { shotId: "shot-b", shotVersionId: "shot-old-board-b" }
+      ]
+    } },
+    result: {
+      scriptVersionId: "script-old-board",
+      storyboardId: "storyboard-old",
+      storyboardRevision: 99
+    }
+  });
+  const { baseUrl, temp } = await startServer(t, seed);
+  const response = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  assert.equal(response.status, 409);
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+});
+
+test("finalize rejects future or conflicting historical identities across durable storage shapes", async (t) => {
+  const cases = [
+    ["checkpoint future revision", (db, job) => {
+      job.providerResultCheckpoints = [{
+        invocationId: "invocation-old-future",
+        domainResult: {
+          scriptVersionId: "script-old-board",
+          storyboardId: "storyboard-old",
+          storyboardRevision: 99
+        }
+      }];
+    }],
+    ["execution future revision", (db, job) => {
+      db.aiExecutionLogs.push({
+        id: "execution-old-future",
+        invocationId: "invocation-old-future",
+        workflowRunId: job.id,
+        projectId: "project-a",
+        outputSnapshot: {
+          scriptVersionId: "script-old-board",
+          storyboardId: "storyboard-old",
+          storyboardRevision: 99
+        }
+      });
+    }],
+    ["conflicting historical storyboard outputs", (db, job) => {
+      db.storyboards.push({
+        id: "storyboard-other-old", videoProjectId: "video-a",
+        scriptVersionId: "script-old-board", revision: 1,
+        createdAt: "2026-07-29T08:20:00.000Z"
+      });
+      job.result = {
+        scriptVersionId: "script-old-board",
+        storyboardId: "storyboard-old",
+        storyboardRevision: 1
+      };
+      job.providerResultCheckpoints = [{
+        invocationId: "invocation-conflicting-old",
+        domainResult: {
+          scriptVersionId: "script-old-board",
+          storyboardId: "storyboard-other-old",
+          storyboardRevision: 1
+        }
+      }];
+    }],
+    ["stable old storyboard id is not a complete revision identity", (db, job) => {
+      delete job.payload;
+      job.result = {
+        scriptVersionId: "script-old-board",
+        storyboardId: "storyboard-old"
+      };
+    }]
+  ];
+  for (const [name, arrange] of cases) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      seed.db.scriptVersions.push({
+        id: "script-old-board", videoProjectId: "video-a", version: 0,
+        createdAt: "2026-07-29T08:00:00.000Z"
+      });
+      seed.db.storyboards.push({
+        id: "storyboard-old", videoProjectId: "video-a", scriptVersionId: "script-old-board",
+        revision: 1, createdAt: "2026-07-29T08:10:00.000Z"
+      });
+      seed.db.shotVersions.push(
+        { id: "shot-old-board-a", shotId: "shot-a", version: 0 },
+        { id: "shot-old-board-b", shotId: "shot-b", version: 0 }
+      );
+      const job = {
+        id: `job-${name.replace(/\s/g, "-")}`,
+        projectId: "project-a",
+        videoProjectId: "video-a",
+        type: "video.storyboard.review",
+        status: "FAILED",
+        payload: { context: {
+          projectId: "project-a",
+          videoProjectId: "video-a",
+          scriptVersionId: "script-old-board",
+          storyboardId: "storyboard-old",
+          storyboardRevision: 1,
+          shotVersionIds: [
+            { shotId: "shot-a", shotVersionId: "shot-old-board-a" },
+            { shotId: "shot-b", shotVersionId: "shot-old-board-b" }
+          ]
+        } }
+      };
+      arrange(seed.db, job);
+      seed.db.jobs.push(job);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("requirement-only finalize revalidates every live workflow account and platform binding", async (t) => {
+  const cases = [
+    ["stable empty falls back to conflicting legacy account", (db) => {
+      db.workflows[0].platformAccountIds = [];
+      db.workflows[0].platformAccounts = [{ accountId: "account-foreign", platform: "douyin" }];
+    }],
+    ["target platform drift", (db) => { db.workflows[0].targetPlatforms = ["xiaohongshu"]; }],
+    ["selected legacy platform drift", (db) => {
+      db.workflows[0].platformAccounts = [{ accountId: "account-a", platform: "xiaohongshu" }];
+    }]
+  ];
+  for (const [name, drift] of cases) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      createAssetRequirement(
+        seed.db,
+        { projectId: "project-a", videoProjectId: "video-a", now: NOW },
+        "shot-a",
+        { route: "project_asset", notes: "Generate a controlled project clip." }
+      );
+      seed.db.assetCandidates = [];
+      seed.db.assetConfirmations = [];
+      drift(seed.db);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("ai-auto finalize requires the persisted review decision to be exactly pass", async (t) => {
+  for (const decision of ["approved", "approve", "PASS", " pass "]) {
+    await t.test(decision, async (t) => {
+      const seed = seedDatabase();
+      seed.db.videoProjects[0].reviewPolicySnapshot = "ai_auto";
+      seed.db.storyboardReviewPolicies[0].policy = "ai_auto";
+      seed.db.storyboardReviews = [{
+        id: `review-ai-${decision}`, jobId: `job-ai-${decision}`,
+        projectId: "project-a", videoProjectId: "video-a", storyboardId: "storyboard-a",
+        storyboardRevision: 3, scriptVersionId: "script-v1", reviewType: "ai_auto",
+        decision, issues: [], createdAt: "2026-07-29T10:40:00.000Z"
+      }];
+      seed.db.jobs.push({
+        id: `job-ai-${decision}`, projectId: "project-a", videoProjectId: "video-a",
+        type: "video.storyboard.review", status: "SUCCEEDED",
+        payload: { context: {
+          projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
+          storyboardId: "storyboard-a", storyboardRevision: 3,
+          shotVersionIds: [
+            { shotId: "shot-a", shotVersionId: "shot-v1" },
+            { shotId: "shot-b", shotVersionId: "shot-v2" }
+          ]
+        } },
+        result: { outcome: "pass", reason: "AI storyboard review passed." }
+      });
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("finalize blocks canonical shot reconfirmation state and structured error review issues", async (t) => {
+  for (const [name, mutate] of [
+    ["canonical shot reconfirmation", (db) => { db.shots[0].assetConfirmationStatus = "needs_reconfirmation"; }],
+    ["structured review error", (db) => {
+      db.storyboardReviews[0].issues = [{ severity: "error", code: "SHOT_ERROR", message: "A blocking issue." }];
+    }]
+  ]) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      mutate(seed.db);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW");
+    });
+  }
+});
+
+test("reorder and deactivate responses project nested shot versions through closed DTOs", async (t) => {
+  const seed = seedDatabase();
+  seed.db.shotVersions[0].metadata = {
+    producerInvocationId: "invocation-private",
+    providerTraceId: "trace-private",
+    publicCreativeLabel: "allowed-only-if-explicitly-projected"
+  };
+  const { baseUrl } = await startServer(t, seed);
+  const reordered = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/reorder",
+    "token-operator",
+    { videoProjectId: "video-a", expectedRevision: 3, orderedShotIds: ["shot-b", "shot-a"] }
+  );
+  assert.equal(reordered.status, 200);
+  assert.equal(JSON.stringify(reordered.body).includes("invocation-private"), false);
+  assert.equal(JSON.stringify(reordered.body).includes("trace-private"), false);
+  assert.equal(Object.hasOwn(reordered.body.item.shots[1].currentVersion, "metadata"), false);
+
+  const deactivated = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/shot-a",
+    "token-operator",
+    {
+      videoProjectId: "video-a", status: "INACTIVE", expectedRevision: 4,
+      expectedCurrentVersionId: "shot-v1"
+    }
+  );
+  assert.equal(deactivated.status, 200);
+  assert.equal(JSON.stringify(deactivated.body).includes("invocation-private"), false);
+  assert.equal(JSON.stringify(deactivated.body).includes("trace-private"), false);
+  assert.equal(Object.hasOwn(deactivated.body.item.currentVersion, "metadata"), false);
+});

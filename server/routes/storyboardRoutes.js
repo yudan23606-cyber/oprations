@@ -36,7 +36,8 @@ const {
   getVideoProject,
   listVideoProjects,
   updateVideoProject,
-  confirmScriptVersion
+  confirmScriptVersion,
+  workflowForAccount
 } = require("../videoProjects");
 const { id } = require("../id");
 
@@ -82,14 +83,14 @@ const FORBIDDEN_PUBLIC_KEY = /(prompt|knowledge|secret|token|credential|password
 const SAFE_ID = /^[a-z0-9_-]{1,200}$/i;
 const PASS_DECISIONS = new Set(["pass", "approve", "approved"]);
 const BLOCKING_MARKERS = new Set([
-  "needs_validation", "needs_reconfirmation", "blocking", "blocked", "failed",
+  "needs_validation", "needs_reconfirmation", "blocking", "blocked", "failed", "error",
   "authorization_required", "needs_authorization", "requires_authorization",
   "requires_validation", "requires_reconfirmation", "reconfirmation_required",
   "validation_failed", "reconfirmation_failed", "authorization_failed"
 ]);
 const BLOCKING_STATUS_FIELDS = new Set([
   "status", "validationstatus", "reconfirmationstatus", "authorizationstatus",
-  "confirmationstatus", "compatibilitystate", "severity"
+  "confirmationstatus", "assetconfirmationstatus", "compatibilitystate", "severity"
 ]);
 const BLOCKING_BOOLEAN_FIELDS = new Set([
   "needsvalidation", "needsreconfirmation", "needsauthorization",
@@ -448,8 +449,9 @@ function assertShotMutationConcurrency(db, videoProject, shot, expectedRevision,
 function exactApprovedReview(db, videoProject, board) {
   const reviews = collection(db, "storyboardReviews")
     .filter((review) => review.videoProjectId === videoProject.id
-      && review.storyboardId === board.id && PASS_DECISIONS.has(String(review.decision).toLowerCase()));
+      && review.storyboardId === board.id);
   const manual = reviews.find((review) => review.reviewType === "manual"
+    && PASS_DECISIONS.has(String(review.decision).toLowerCase())
     && review.storyboardRevision === board.revision
     && review.scriptVersionId === videoProject.currentScriptVersionId);
   if (manual) return manual;
@@ -460,6 +462,7 @@ function exactApprovedReview(db, videoProject, board) {
     && job.payload?.context?.scriptVersionId === videoProject.currentScriptVersionId);
   const aiJobIds = new Set(aiJobs.map((job) => job.id));
   const aiReview = reviews.find((review) => review.reviewType === "ai_auto"
+    && review.decision === "pass"
     && review.storyboardRevision === board.revision
     && review.scriptVersionId === videoProject.currentScriptVersionId
     && aiJobIds.has(review.jobId));
@@ -510,6 +513,30 @@ function shotVersionIdentityClassification(db, videoProject, shotVersionId) {
   return current && strictlyEarlierRecord(known.version, current.version) ? "historical" : "invalid";
 }
 
+function storyboardIdentityClassification(
+  db,
+  videoProject,
+  board,
+  storyboardId,
+  hasRevision,
+  revision
+) {
+  const knownBoard = collection(db, "storyboards").find((item) => item.id === storyboardId
+    && item.videoProjectId === videoProject.id);
+  if (!knownBoard || !Number.isSafeInteger(knownBoard.revision) || knownBoard.revision <= 0) return "invalid";
+  const knownBoardIsHistorical = storyboardId !== board.id
+    && (strictlyEarlierRecord(knownBoard, board)
+      || (typeof knownBoard.scriptVersionId === "string"
+        && scriptIdentityClassification(db, videoProject, knownBoard.scriptVersionId) === "historical"));
+  if (!hasRevision) {
+    if (storyboardId === board.id) return "none";
+    return knownBoardIsHistorical ? "historical" : "invalid";
+  }
+  if (!Number.isSafeInteger(revision) || revision <= 0 || revision > knownBoard.revision) return "invalid";
+  if (storyboardId === board.id) return revision === board.revision ? "current" : "historical";
+  return knownBoardIsHistorical ? "historical" : "invalid";
+}
+
 function identityRecordClassification(db, record, videoProject, board) {
   if (!record || typeof record !== "object" || Array.isArray(record)) return "none";
   const states = new Set();
@@ -551,21 +578,11 @@ function identityRecordClassification(db, record, videoProject, board) {
     } else if (typeof storyboardId !== "string" || !storyboardId) {
       invalid = true;
     } else {
-      const knownBoard = collection(db, "storyboards").find((item) => item.id === storyboardId
-        && item.videoProjectId === videoProject.id);
-      if (!knownBoard) {
-        invalid = true;
-      } else if (!hasStoryboardRevision) {
-        if (storyboardId !== board.id) states.add("historical");
-      } else if (storyboardId !== board.id) {
-        states.add("historical");
-      } else if (revision === board.revision) {
-        states.add("current");
-      } else if (revision < board.revision) {
-        states.add("historical");
-      } else {
-        invalid = true;
-      }
+      const classification = storyboardIdentityClassification(
+        db, videoProject, board, storyboardId, hasStoryboardRevision, revision
+      );
+      if (classification === "invalid") invalid = true;
+      else if (classification !== "none") states.add(classification);
     }
   }
 
@@ -657,6 +674,87 @@ function durableJobIdentityRecords(db, job, videoProject) {
   return { records, invalidAssociation };
 }
 
+function durableRecordReferencesVideo(db, record, videoProject, seen = new Set()) {
+  if (!record || typeof record !== "object" || seen.has(record)) return false;
+  seen.add(record);
+  if (Array.isArray(record)) {
+    return record.some((item) => durableRecordReferencesVideo(db, item, videoProject, seen));
+  }
+  if (record.projectId === videoProject.projectId || record.consumerProjectId === videoProject.projectId
+    || record.videoProjectId === videoProject.id) return true;
+  if (typeof record.scriptVersionId === "string" && collection(db, "scriptVersions")
+    .some((item) => item.id === record.scriptVersionId && item.videoProjectId === videoProject.id)) return true;
+  if (typeof record.storyboardId === "string" && collection(db, "storyboards")
+    .some((item) => item.id === record.storyboardId && item.videoProjectId === videoProject.id)) return true;
+  if (typeof record.shotId === "string" && collection(db, "shots")
+    .some((item) => item.id === record.shotId && item.videoProjectId === videoProject.id)) return true;
+  if (typeof record.shotVersionId === "string" && knownShotVersion(db, videoProject, record.shotVersionId)) {
+    return true;
+  }
+  return ["domainResult", "result", "output", "outputSnapshot", "shots"]
+    .some((key) => durableRecordReferencesVideo(db, record[key], videoProject, seen));
+}
+
+function foreignJobAssociationRecords(db, job, videoProject) {
+  const records = [job, job.payload, job.result];
+  const invocationIds = new Set();
+  if (typeof job.invocationId === "string" && job.invocationId) invocationIds.add(job.invocationId);
+  for (const checkpoint of Array.isArray(job.providerResultCheckpoints)
+    ? job.providerResultCheckpoints
+    : []) {
+    records.push(checkpoint, checkpoint?.domainResult, checkpoint?.result, checkpoint?.output);
+    if (typeof checkpoint?.invocationId === "string" && checkpoint.invocationId) {
+      invocationIds.add(checkpoint.invocationId);
+    }
+  }
+  for (const log of collection(db, "aiExecutionLogs").filter((item) => item?.workflowRunId === job.id)) {
+    records.push(log, log.outputSnapshot);
+    if (typeof log.invocationId === "string" && log.invocationId) invocationIds.add(log.invocationId);
+  }
+  for (const usage of collection(db, "characterUsageLogs").filter((item) => item?.workflowRunId === job.id)) {
+    records.push(usage);
+    if (typeof usage.invocationId === "string" && usage.invocationId) invocationIds.add(usage.invocationId);
+  }
+  for (const script of collection(db, "scriptVersions")) {
+    if (script.videoProjectId === videoProject.id && invocationIds.has(script.producerInvocationId)) {
+      records.push({ scriptVersionId: script.id });
+    }
+  }
+  for (const version of collection(db, "shotVersions")) {
+    if (!invocationIds.has(version.metadata?.producerInvocationId)) continue;
+    const known = knownShotVersion(db, videoProject, version.id);
+    if (known) records.push({ shotId: known.shot.id, shotVersionId: version.id });
+  }
+  for (const review of collection(db, "storyboardReviews")) {
+    if (review.videoProjectId === videoProject.id
+      && (review.jobId === job.id || invocationIds.has(review.invocationId))) {
+      records.push({
+        scriptVersionId: review.scriptVersionId,
+        storyboardId: review.storyboardId,
+        storyboardRevision: review.storyboardRevision
+      });
+    }
+  }
+  for (const candidate of collection(db, "assetCandidates")) {
+    if (candidate.videoProjectId === videoProject.id && invocationIds.has(candidate.rankedByInvocationId)) {
+      records.push({ shotId: candidate.shotId, shotVersionId: candidate.shotVersionId });
+    }
+  }
+  return records;
+}
+
+function authoritativelyForeignJob(db, job, videoProject) {
+  const snapshot = job.payload?.context;
+  const completeId = (value) => typeof value === "string" && Boolean(value.trim());
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
+    || !completeId(job.projectId) || !completeId(job.videoProjectId)
+    || !completeId(snapshot.projectId) || !completeId(snapshot.videoProjectId)) return false;
+  if (job.projectId !== snapshot.projectId || job.videoProjectId !== snapshot.videoProjectId) return false;
+  if (job.projectId === videoProject.projectId || job.videoProjectId === videoProject.id) return false;
+  return !foreignJobAssociationRecords(db, job, videoProject)
+    .some((record) => durableRecordReferencesVideo(db, record, videoProject));
+}
+
 function completeHistoricalDurableIdentity(db, records, videoProject, board) {
   let hasHistoricalScript = false;
   let hasHistoricalBoardOrShot = false;
@@ -666,11 +764,16 @@ function completeHistoricalDurableIdentity(db, records, videoProject, board) {
       && scriptIdentityClassification(db, videoProject, record.scriptVersionId) === "historical") {
       hasHistoricalScript = true;
     }
-    if (typeof record.storyboardId === "string" && Number.isSafeInteger(record.storyboardRevision)
-      && record.storyboardRevision > 0
-      && ((record.storyboardId === board.id && record.storyboardRevision < board.revision)
-        || collection(db, "storyboards").some((item) => item.id === record.storyboardId
-          && item.videoProjectId === videoProject.id && item.id !== board.id))) {
+    if (typeof record.storyboardId === "string"
+      && Object.hasOwn(record, "storyboardRevision")
+      && storyboardIdentityClassification(
+        db,
+        videoProject,
+        board,
+        record.storyboardId,
+        Object.hasOwn(record, "storyboardRevision"),
+        record.storyboardRevision
+      ) === "historical") {
       hasHistoricalBoardOrShot = true;
     }
     if (typeof record.shotVersionId === "string"
@@ -683,9 +786,59 @@ function completeHistoricalDurableIdentity(db, records, videoProject, board) {
   return hasHistoricalScript && hasHistoricalBoardOrShot;
 }
 
+function durableIdentityConflict(db, records, videoProject) {
+  const scriptIds = new Set();
+  const storyboardIds = new Set();
+  const revisionsByStoryboard = new Map();
+  const versionsByShot = new Map();
+  const inspect = (record) => {
+    if (!record || typeof record !== "object") return;
+    if (Array.isArray(record)) {
+      record.forEach(inspect);
+      return;
+    }
+    if (typeof record.scriptVersionId === "string" && record.scriptVersionId) {
+      scriptIds.add(record.scriptVersionId);
+    }
+    if (typeof record.storyboardId === "string" && record.storyboardId) {
+      storyboardIds.add(record.storyboardId);
+      if (Number.isSafeInteger(record.storyboardRevision)) {
+        const revisions = revisionsByStoryboard.get(record.storyboardId) || new Set();
+        revisions.add(record.storyboardRevision);
+        revisionsByStoryboard.set(record.storyboardId, revisions);
+      }
+    }
+    if (typeof record.shotVersionId === "string" && record.shotVersionId) {
+      const known = knownShotVersion(db, videoProject, record.shotVersionId);
+      const shotId = typeof record.shotId === "string" && record.shotId
+        ? record.shotId
+        : known?.shot.id;
+      if (shotId) {
+        const versions = versionsByShot.get(shotId) || new Set();
+        versions.add(record.shotVersionId);
+        versionsByShot.set(shotId, versions);
+      }
+    }
+    if (Array.isArray(record.shots)) record.shots.forEach(inspect);
+  };
+  records.forEach(inspect);
+  if (scriptIds.size > 1 || storyboardIds.size > 1
+    || [...revisionsByStoryboard.values()].some((revisions) => revisions.size > 1)
+    || [...versionsByShot.values()].some((versions) => versions.size > 1)) return true;
+  if (scriptIds.size === 1 && storyboardIds.size === 1) {
+    const storyboardId = [...storyboardIds][0];
+    const knownBoard = collection(db, "storyboards").find((item) => item.id === storyboardId
+      && item.videoProjectId === videoProject.id);
+    if (knownBoard?.scriptVersionId && knownBoard.scriptVersionId !== [...scriptIds][0]) return true;
+  }
+  return false;
+}
+
 function classifyDurableJobIdentity(db, job, videoProject, board) {
   const { records, invalidAssociation } = durableJobIdentityRecords(db, job, videoProject);
-  if (invalidAssociation) return { classification: "invalid", completeHistorical: false };
+  if (invalidAssociation || durableIdentityConflict(db, records, videoProject)) {
+    return { classification: "invalid", completeHistorical: false };
+  }
   const states = new Set(records.map((record) => (
     identityRecordClassification(db, record, videoProject, board)
   )).filter((state) => state !== "none"));
@@ -960,10 +1113,19 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
     throw routeError("Consumer account authorization is no longer current", 409);
   }
   if (videoProject.workflowId) {
-    const workflow = collection(db, "workflows").find((item) => item.id === videoProject.workflowId
-      && item.projectId === projectId && isEnabledStatus(item.status, { missingIsEnabled: true }));
-    const accountIds = workflow?.platformAccountIds || workflow?.platformAccounts?.map((item) => item.accountId) || [];
-    if (!workflow || (accountIds.length && !accountIds.includes(account.id))) {
+    let workflow;
+    try {
+      workflow = workflowForAccount(
+        db,
+        projectId,
+        videoProject.workflowId,
+        account.id,
+        account.platform
+      );
+    } catch {
+      throw routeError("Video workflow binding is no longer current", 409);
+    }
+    if (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true })) {
       throw routeError("Video workflow binding is no longer current", 409);
     }
   }
@@ -993,7 +1155,8 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   const review = exactApprovedReview(db, videoProject, board);
   if (blockingValue(review)) throw routeError("Current storyboard review is blocking", 409);
   const classifiedJobs = collection(db, "jobs")
-    .filter((job) => job.videoProjectId === videoProject.id && STORYBOARD_JOB_TYPE_SET.has(job.type))
+    .filter((job) => STORYBOARD_JOB_TYPE_SET.has(job.type)
+      && !authoritativelyForeignJob(db, job, videoProject))
     .map((job) => ({ job, classification: classifyJobAuthority(db, job, videoProject, board) }));
   if (classifiedJobs.some(({ classification }) => classification === "invalid")) {
     throw routeError("Storyboard job identity or snapshot is invalid", 409);
@@ -1018,7 +1181,9 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   const now = validationNow;
   let totalDurationSeconds = 0;
   const manifestShots = shots.map((shot) => {
-    if (shot.status === "AUTHORIZATION_REQUIRED" || blockingValue(shot)) {
+    if (shot.status === "AUTHORIZATION_REQUIRED"
+      || normalizedStateMarker(shot.assetConfirmationStatus) === "needs_reconfirmation"
+      || blockingValue(shot)) {
       throw routeError("Shot authorization or asset confirmation is blocking", 409);
     }
     const version = collection(db, "shotVersions")
@@ -1346,16 +1511,16 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
       const videoProject = rawVideoProject(nextDb, projectId, requiredText(body.videoProjectId, "videoProjectId"));
       const actor = liveOperator(nextDb, user, videoProject);
       assertStoryboardMutable(videoProject);
-      const reordered = reorderShots(
+      reorderShots(
         nextDb, context(projectId, videoProject.id), body.orderedShotIds, body.expectedRevision, actor
       );
       invalidateStoryboardDownstream(nextDb, videoProject, actor);
-      return reordered;
+      return storyboardDto(nextDb, videoProject);
     });
     auditMutation(req, user, "reorder", "storyboard", item.id, projectId, {
       videoProjectId: body.videoProjectId, storyboardId: item.id, storyboardRevision: item.revision
     });
-    sendJson(res, 200, { item: safeValue(item) }, cors);
+    sendJson(res, 200, { item }, cors);
     return true;
   }
 
@@ -1376,7 +1541,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
           nextDb, context(projectId, scope.videoProject.id), scope.shot.id, actor
         );
         invalidateStoryboardDownstream(nextDb, scope.videoProject, actor);
-        return deactivated;
+        return shotDto(nextDb, deactivated);
       }
       assertShotMutationConcurrency(
         nextDb,
@@ -1400,7 +1565,7 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
       videoProjectId: body.videoProjectId, shotId: shotItem[2], shotVersionId: item.id || item.currentVersionId,
       version: item.version
     });
-    sendJson(res, 200, { item: item.visualType ? shotVersionDto(item) : safeValue(item) }, cors);
+    sendJson(res, 200, { item: body.status === "INACTIVE" ? item : shotVersionDto(item) }, cors);
     return true;
   }
 
