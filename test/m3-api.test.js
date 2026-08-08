@@ -816,7 +816,11 @@ test("finalize accepts a durable exact current SUCCEEDED ai_auto review", async 
     type: "video.storyboard.review", status: "SUCCEEDED",
     payload: { context: {
       projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
-      storyboardId: "storyboard-a", storyboardRevision: 3
+      storyboardId: "storyboard-a", storyboardRevision: 3,
+      shotVersionIds: [
+        { shotId: "shot-a", shotVersionId: "shot-v1" },
+        { shotId: "shot-b", shotVersionId: "shot-v2" }
+      ]
     } },
     result: { outcome: "pass", reason: "AI storyboard review passed." },
     providerResultCheckpoints: []
@@ -831,4 +835,205 @@ test("finalize accepts a durable exact current SUCCEEDED ai_auto review", async 
   );
   assert.equal(response.status, 200);
   assert.equal(response.body.item.storyboard.reviewId, "review-ai-current");
+});
+
+test("finalize never interprets authored free text as control state", async (t) => {
+  for (const [name, mutate] of [
+    ["video title", (db) => { db.videoProjects[0].title = "Failed"; }],
+    ["script narration", (db) => { db.scriptVersions[0].narration = "failed"; }],
+    ["storyboard note", (db) => { db.storyboards[0].note = "blocked"; }],
+    ["review summary", (db) => { db.storyboardReviews[0].summary = "blocking"; }],
+    ["shot description", (db) => { db.shotVersions[0].description = "failed"; }],
+    ["shot dialogue", (db) => { db.shotVersions[0].dialogue = "blocked"; }],
+    ["nested scene status", (db) => { db.scriptVersions[0].scenes = [{ status: "failed" }]; }],
+    ["creative metadata status", (db) => { db.shotVersions[0].metadata = { status: "failed" }; }]
+  ]) {
+    const seed = seedDatabase();
+    mutate(seed.db);
+    const { baseUrl } = await startServer(t, seed);
+    const response = await request(
+      baseUrl,
+      "POST",
+      "/api/projects/project-a/video-projects/video-a/finalize",
+      "token-admin",
+      { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+    );
+    assert.equal(response.status, 200, name);
+  }
+});
+
+test("current M3 job ownership conflicts fail closed instead of trusting nested context", async (t) => {
+  for (const [name, mutate] of [
+    ["nested project", (job) => { job.payload.context.projectId = "project-b"; }],
+    ["nested video", (job) => { job.payload.context.videoProjectId = "video-foreign"; }],
+    ["top-level project", (job) => { job.projectId = "project-b"; }],
+    ["successful nested conflict", (job) => {
+      job.status = "SUCCEEDED";
+      job.payload.context.videoProjectId = "video-foreign";
+    }]
+  ]) {
+    const seed = seedDatabase();
+    const job = {
+      id: `job-conflict-${name.replace(/\s/g, "-")}`,
+      projectId: "project-a",
+      videoProjectId: "video-a",
+      type: "video.assets.plan",
+      status: "CANCELLED",
+      payload: { context: {
+        projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
+        storyboardId: "storyboard-a", storyboardRevision: 3,
+        shotVersionIds: [
+          { shotId: "shot-a", shotVersionId: "shot-v1" },
+          { shotId: "shot-b", shotVersionId: "shot-v2" }
+        ]
+      } }
+    };
+    mutate(job);
+    seed.db.jobs.push(job);
+    const { baseUrl, temp } = await startServer(t, seed);
+    const response = await request(
+      baseUrl,
+      "POST",
+      "/api/projects/project-a/video-projects/video-a/finalize",
+      "token-admin",
+      { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+    );
+    assert.equal(response.status, 409, name);
+    const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+    assert.equal(persisted.videoProjects[0].status, "ASSET_REVIEW", name);
+  }
+});
+
+test("finalize classifies M3 jobs by exact current revision and node input snapshots", async (t) => {
+  const cases = [
+    {
+      name: "current failed storyboard job",
+      status: "FAILED",
+      type: "video.storyboard.generate",
+      context: { storyboardRevision: 3 },
+      expected: 409
+    },
+    {
+      name: "future failed storyboard job",
+      status: "FAILED",
+      type: "video.storyboard.generate",
+      context: { storyboardRevision: 4 },
+      expected: 409
+    },
+    {
+      name: "historical failed storyboard job",
+      status: "FAILED",
+      type: "video.storyboard.generate",
+      context: { storyboardRevision: 2 },
+      expected: 200
+    },
+    {
+      name: "historical script version job",
+      status: "FAILED",
+      type: "video.storyboard.review",
+      context: { scriptVersionId: "script-old", storyboardRevision: 3 },
+      setup: (db) => db.scriptVersions.push({
+        id: "script-old", videoProjectId: "video-a", version: 0
+      }),
+      expected: 200
+    },
+    {
+      name: "unknown script version job",
+      status: "FAILED",
+      type: "video.storyboard.review",
+      context: { scriptVersionId: "script-unknown", storyboardRevision: 3 },
+      expected: 409
+    },
+    {
+      name: "historical cancelled storyboard job with stable board result",
+      status: "CANCELLED",
+      type: "video.storyboard.generate",
+      context: { storyboardRevision: 2 },
+      result: { storyboardId: "storyboard-a" },
+      expected: 200
+    },
+    {
+      name: "current cancelled shot job",
+      status: "CANCELLED",
+      type: "video.shot.regenerate",
+      context: { storyboardRevision: 3, shotId: "shot-a", shotVersionId: "shot-v1" },
+      expected: 409
+    },
+    {
+      name: "current review with conflicting shot inputs",
+      status: "FAILED",
+      type: "video.storyboard.review",
+      context: {
+        storyboardRevision: 3,
+        shotVersionIds: [{ shotId: "shot-a", shotVersionId: "shot-old" }]
+      },
+      expected: 409
+    },
+    {
+      name: "historical failed shot job",
+      status: "FAILED",
+      type: "video.shot.regenerate",
+      context: { storyboardRevision: 2, shotId: "shot-a", shotVersionId: "shot-old" },
+      expected: 200
+    },
+    {
+      name: "current cancelled asset-plan inputs",
+      status: "CANCELLED",
+      type: "video.assets.plan",
+      context: {
+        storyboardRevision: 3,
+        shotVersionIds: [
+          { shotId: "shot-a", shotVersionId: "shot-v1" },
+          { shotId: "shot-b", shotVersionId: "shot-v2" }
+        ]
+      },
+      expected: 409
+    },
+    {
+      name: "current revision with conflicting asset-plan inputs",
+      status: "FAILED",
+      type: "video.assets.plan",
+      context: {
+        storyboardRevision: 3,
+        shotVersionIds: [{ shotId: "shot-a", shotVersionId: "shot-old" }]
+      },
+      expected: 409
+    },
+    {
+      name: "historical asset-plan inputs",
+      status: "FAILED",
+      type: "video.assets.plan",
+      context: {
+        storyboardRevision: 2,
+        shotVersionIds: [
+          { shotId: "shot-a", shotVersionId: "shot-v1" },
+          { shotId: "shot-b", shotVersionId: "shot-v2" }
+        ]
+      },
+      expected: 200
+    }
+  ];
+
+  for (const item of cases) {
+    const seed = seedDatabase();
+    item.setup?.(seed.db);
+    seed.db.jobs.push({
+      id: `job-${item.name.replace(/\s/g, "-")}`,
+      projectId: "project-a", videoProjectId: "video-a", type: item.type, status: item.status,
+      payload: { context: {
+        projectId: "project-a", videoProjectId: "video-a", scriptVersionId: "script-v1",
+        storyboardId: "storyboard-a", ...item.context
+      } },
+      ...(item.result ? { result: item.result } : {})
+    });
+    const { baseUrl } = await startServer(t, seed);
+    const response = await request(
+      baseUrl,
+      "POST",
+      "/api/projects/project-a/video-projects/video-a/finalize",
+      "token-admin",
+      { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+    );
+    assert.equal(response.status, item.expected, item.name);
+  }
 });

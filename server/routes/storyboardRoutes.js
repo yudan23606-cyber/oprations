@@ -87,6 +87,16 @@ const BLOCKING_MARKERS = new Set([
   "requires_validation", "requires_reconfirmation", "reconfirmation_required",
   "validation_failed", "reconfirmation_failed", "authorization_failed"
 ]);
+const BLOCKING_STATUS_FIELDS = new Set([
+  "status", "validationstatus", "reconfirmationstatus", "authorizationstatus",
+  "confirmationstatus", "compatibilitystate", "severity"
+]);
+const BLOCKING_BOOLEAN_FIELDS = new Set([
+  "needsvalidation", "needsreconfirmation", "needsauthorization",
+  "requiresvalidation", "requiresreconfirmation", "requiresauthorization",
+  "authorizationrequired", "reconfirmationrequired", "validationfailed",
+  "reconfirmationfailed", "authorizationfailed", "blocking", "blocked", "failed"
+]);
 const SUCCESSFUL_JOB_STATUSES = new Set(["COMPLETED", "SUCCEEDED"]);
 const STORYBOARD_JOB_TYPE_SET = new Set(STORYBOARD_JOB_TYPES);
 const DOWNSTREAM_STORYBOARD_STATUSES = new Set([
@@ -353,20 +363,31 @@ function normalizedStateMarker(value) {
 
 function blockingBooleanKey(key) {
   const normalized = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return [
-    "needsvalidation", "needsreconfirmation", "needsauthorization",
-    "requiresvalidation", "requiresreconfirmation", "requiresauthorization",
-    "authorizationrequired", "reconfirmationrequired", "validationfailed",
-    "reconfirmationfailed", "authorizationfailed", "blocking", "blocked", "failed"
-  ].includes(normalized);
+  return BLOCKING_BOOLEAN_FIELDS.has(normalized);
 }
 
-function blockingValue(value, key = "") {
-  if (typeof value === "string") return BLOCKING_MARKERS.has(normalizedStateMarker(value));
+function blockingControlField(key, value) {
+  const normalizedKey = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
+  if (typeof value === "string") {
+    return BLOCKING_STATUS_FIELDS.has(normalizedKey)
+      && BLOCKING_MARKERS.has(normalizedStateMarker(value));
+  }
   if (typeof value === "boolean") return value && blockingBooleanKey(key);
-  if (Array.isArray(value)) return value.some((item) => blockingValue(item, key));
-  if (!value || typeof value !== "object") return false;
-  return Object.entries(value).some(([nestedKey, nested]) => blockingValue(nested, nestedKey));
+  return false;
+}
+
+function blockingValue(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (Object.entries(value).some(([key, fieldValue]) => blockingControlField(key, fieldValue))) {
+    return true;
+  }
+  if (value.compatibility && typeof value.compatibility === "object"
+    && !Array.isArray(value.compatibility)
+    && Object.entries(value.compatibility)
+      .some(([key, fieldValue]) => blockingControlField(key, fieldValue))) return true;
+  return Array.isArray(value.issues) && value.issues.some((issue) => (
+    issue && typeof issue === "object" && blockingControlField("severity", issue.severity)
+  ));
 }
 
 function invalidateOutdatedStoryboardAssets(db, videoProject) {
@@ -446,38 +467,90 @@ function exactApprovedReview(db, videoProject, board) {
   return aiReview;
 }
 
-function jobReferencesCurrentOutput(db, job, videoProject, board) {
-  if (job.result?.scriptVersionId === videoProject.currentScriptVersionId
-    || job.result?.storyboardId === board.id) return true;
-  const currentVersionIds = new Set(collection(db, "shots")
+function currentShotVersions(db, videoProject, board) {
+  return new Map(collection(db, "shots")
     .filter((shot) => shot.videoProjectId === videoProject.id && shot.storyboardId === board.id
       && shot.status !== "INACTIVE")
-    .map((shot) => shot.currentVersionId));
-  if (currentVersionIds.has(job.result?.shotVersionId)) return true;
-  return (job.providerResultCheckpoints || []).some((checkpoint) => (
-    currentVersionIds.has(checkpoint?.domainResult?.shotVersionId)
+    .map((shot) => [shot.id, shot.currentVersionId]));
+}
+
+function jobReferencesCurrentRevision(db, job, videoProject, board) {
+  const currentVersions = new Set(currentShotVersions(db, videoProject, board).values());
+  const durableResults = [job.result, ...(job.providerResultCheckpoints || [])
+    .map((checkpoint) => checkpoint?.domainResult)]
+    .filter((value) => value && typeof value === "object");
+  return durableResults.some((result) => (
+    (result.storyboardId === board.id && result.storyboardRevision === board.revision)
+    || currentVersions.has(result.shotVersionId)
   ));
 }
 
-function jobTargetsCurrentAuthority(db, job, videoProject, board) {
+function classifyJobShotInputs(db, job, videoProject, board, snapshot, revisionClassification) {
+  const currentVersions = currentShotVersions(db, videoProject, board);
+  if (job.type === "video.shot.regenerate") {
+    if (typeof snapshot.shotId !== "string" || typeof snapshot.shotVersionId !== "string") {
+      return "invalid";
+    }
+    if (!currentVersions.has(snapshot.shotId)) return "historical";
+    if (currentVersions.get(snapshot.shotId) === snapshot.shotVersionId) {
+      return revisionClassification;
+    }
+    return revisionClassification === "current" ? "invalid" : "historical";
+  }
+  if ([
+    "video.storyboard.generate", "video.storyboard.review", "video.assets.plan"
+  ].includes(job.type)) {
+    if (!Array.isArray(snapshot.shotVersionIds) || !snapshot.shotVersionIds.length) return "invalid";
+    const supplied = new Map();
+    for (const item of snapshot.shotVersionIds) {
+      if (!item || typeof item.shotId !== "string" || typeof item.shotVersionId !== "string"
+        || supplied.has(item.shotId)) return "invalid";
+      supplied.set(item.shotId, item.shotVersionId);
+    }
+    const exact = supplied.size === currentVersions.size
+      && [...currentVersions].every(([shotId, versionId]) => supplied.get(shotId) === versionId);
+    if (exact) return revisionClassification;
+    return revisionClassification === "current" ? "invalid" : "historical";
+  }
+  return revisionClassification;
+}
+
+function classifyJobAuthority(db, job, videoProject, board) {
+  if (job.projectId !== videoProject.projectId || job.videoProjectId !== videoProject.id) {
+    return "invalid";
+  }
   const snapshot = job.payload?.context;
-  if (!snapshot || typeof snapshot !== "object") return true;
-  if (snapshot.projectId && snapshot.projectId !== videoProject.projectId) return false;
-  if (snapshot.videoProjectId && snapshot.videoProjectId !== videoProject.id) return false;
-  if (snapshot.scriptVersionId && snapshot.scriptVersionId !== videoProject.currentScriptVersionId) return false;
-  if (snapshot.storyboardId && snapshot.storyboardId !== board.id) return false;
-  if (Number.isInteger(snapshot.storyboardRevision) && snapshot.storyboardRevision !== board.revision) {
-    return jobReferencesCurrentOutput(db, job, videoProject, board);
+  if (!snapshot || typeof snapshot !== "object") return "current";
+  if (snapshot.projectId !== videoProject.projectId || snapshot.videoProjectId !== videoProject.id) {
+    return "invalid";
   }
-  if (snapshot.shotId) {
-    const shot = collection(db, "shots").find((item) => item.id === snapshot.shotId
-      && item.videoProjectId === videoProject.id && item.storyboardId === board.id
-      && item.status !== "INACTIVE");
-    if (!shot) return false;
-    if (snapshot.shotVersionId && snapshot.shotVersionId !== shot.currentVersionId
-      && job.result?.shotVersionId !== shot.currentVersionId) return false;
+  if (snapshot.scriptVersionId !== videoProject.currentScriptVersionId) {
+    if (!snapshot.scriptVersionId) return "historical";
+    const script = collection(db, "scriptVersions").find((item) => item.id === snapshot.scriptVersionId
+      && item.videoProjectId === videoProject.id);
+    return script ? "historical" : "invalid";
   }
-  return true;
+  if (snapshot.storyboardId !== board.id) {
+    if (!snapshot.storyboardId && ["video.script.generate", "video.storyboard.generate"].includes(job.type)) {
+      return "historical";
+    }
+    const snapshotBoard = collection(db, "storyboards").find((item) => item.id === snapshot.storyboardId
+      && item.videoProjectId === videoProject.id);
+    return snapshotBoard ? "historical" : "invalid";
+  }
+  if (!Number.isInteger(snapshot.storyboardRevision)) return "invalid";
+  let revisionClassification = "current";
+  if (snapshot.storyboardRevision > board.revision) revisionClassification = "invalid";
+  if (snapshot.storyboardRevision < board.revision) {
+    revisionClassification = jobReferencesCurrentRevision(db, job, videoProject, board)
+      ? "current"
+      : "historical";
+  }
+  if (revisionClassification === "invalid") return "invalid";
+  if (revisionClassification === "historical") return "historical";
+  return classifyJobShotInputs(
+    db, job, videoProject, board, snapshot, revisionClassification
+  );
 }
 
 function currentFactSourceIds(db, projectId) {
@@ -663,10 +736,14 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   if (blockingValue(board)) throw routeError("Current storyboard needs validation", 409);
   const review = exactApprovedReview(db, videoProject, board);
   if (blockingValue(review)) throw routeError("Current storyboard review is blocking", 409);
-  const relevantJobs = collection(db, "jobs").filter((job) => job.videoProjectId === videoProject.id
-    && STORYBOARD_JOB_TYPE_SET.has(job.type)
-    && jobTargetsCurrentAuthority(db, job, videoProject, board));
-  if (relevantJobs.some((job) => !SUCCESSFUL_JOB_STATUSES.has(job.status))) {
+  const classifiedJobs = collection(db, "jobs")
+    .filter((job) => job.videoProjectId === videoProject.id && STORYBOARD_JOB_TYPE_SET.has(job.type))
+    .map((job) => ({ job, classification: classifyJobAuthority(db, job, videoProject, board) }));
+  if (classifiedJobs.some(({ classification }) => classification === "invalid")) {
+    throw routeError("Storyboard job identity or snapshot is invalid", 409);
+  }
+  if (classifiedJobs.some(({ job, classification }) => classification === "current"
+    && !SUCCESSFUL_JOB_STATUSES.has(job.status))) {
     throw routeError("An incomplete storyboard job blocks finalization", 409);
   }
 
