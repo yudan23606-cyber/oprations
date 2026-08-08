@@ -205,6 +205,45 @@ function seedDatabase({ compatibilityState = "validated", replaceAsset = false, 
   return { db, users };
 }
 
+function addSiblingVideo(db, { projectId = "project-a", videoProjectId = "video-b" } = {}) {
+  const scriptVersionId = "script-b";
+  const storyboardId = "storyboard-b";
+  const shotId = "shot-c";
+  const shotVersionId = "shot-v3";
+  db.videoProjects.push({
+    id: videoProjectId,
+    projectId,
+    platformAccountId: projectId === "project-a" ? "account-a" : "account-b",
+    platform: "douyin",
+    workflowId: projectId === "project-a" ? "workflow-a" : "workflow-b",
+    title: "Sibling video",
+    topic: "A separate production",
+    aspectRatio: "9:16",
+    targetDurationSeconds: 15,
+    primaryCharacterId: projectId === "project-a" ? "character-a" : "character-b",
+    status: "ASSET_REVIEW",
+    currentScriptVersionId: scriptVersionId,
+    storyboardId,
+    reviewPolicySnapshot: "manual",
+    createdAt: "2026-07-29T09:00:00.000Z",
+    updatedAt: "2026-07-29T09:30:00.000Z"
+  });
+  db.scriptVersions.push({
+    id: scriptVersionId, videoProjectId, version: 1,
+    createdAt: "2026-07-29T09:10:00.000Z"
+  });
+  db.storyboards.push({
+    id: storyboardId, videoProjectId, scriptVersionId, revision: 1,
+    createdAt: "2026-07-29T09:20:00.000Z"
+  });
+  db.shots.push({
+    id: shotId, videoProjectId, storyboardId, sequence: 1,
+    status: "ACTIVE", currentVersionId: shotVersionId
+  });
+  db.shotVersions.push({ id: shotVersionId, shotId, version: 1 });
+  return { projectId, videoProjectId, scriptVersionId, storyboardId, shotId, shotVersionId };
+}
+
 async function startServer(t, seed) {
   const temp = createTempDataDir();
   fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(seed.db));
@@ -1440,6 +1479,134 @@ test("finalize excludes only complete consistent foreign jobs without a current 
   }
 });
 
+test("finalize ignores a complete succeeded job owned by another real video in the same project", async (t) => {
+  const seed = seedDatabase();
+  const sibling = addSiblingVideo(seed.db);
+  seed.db.jobs.push({
+    id: "job-sibling-video",
+    projectId: sibling.projectId,
+    videoProjectId: sibling.videoProjectId,
+    type: "video.storyboard.review",
+    status: "SUCCEEDED",
+    payload: { context: {
+      projectId: sibling.projectId,
+      videoProjectId: sibling.videoProjectId,
+      scriptVersionId: sibling.scriptVersionId,
+      storyboardId: sibling.storyboardId,
+      storyboardRevision: 1,
+      shotVersionIds: [{ shotId: sibling.shotId, shotVersionId: sibling.shotVersionId }]
+    } },
+    result: {
+      scriptVersionId: sibling.scriptVersionId,
+      storyboardId: sibling.storyboardId,
+      storyboardRevision: 1,
+      shots: [{ shotId: sibling.shotId, shotVersionId: sibling.shotVersionId }]
+    }
+  });
+  const { baseUrl } = await startServer(t, seed);
+  const response = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  assert.equal(response.status, 200);
+});
+
+test("finalize recursively reconciles controlled foreign-job identities without treating free text as identity", async (t) => {
+  const currentIdentity = {
+    scriptVersionId: "script-v1",
+    storyboardId: "storyboard-a",
+    storyboardRevision: 3,
+    shotId: "shot-a",
+    shotVersionId: "shot-v1"
+  };
+  const cases = [
+    ["payload", (db, job) => { job.payload.deep = { association: currentIdentity }; }],
+    ["context", (db, job) => { job.payload.context.deep = { association: currentIdentity }; }],
+    ["result", (db, job) => { job.result = { deep: { association: currentIdentity } }; }],
+    ["checkpoint", (db, job) => {
+      job.providerResultCheckpoints = [{ deep: { association: currentIdentity } }];
+    }],
+    ["execution", (db, job) => {
+      db.aiExecutionLogs.push({
+        id: "execution-sibling-current",
+        invocationId: "invocation-sibling-current",
+        workflowRunId: job.id,
+        projectId: "project-a",
+        outputSnapshot: { deep: { association: currentIdentity } }
+      });
+    }]
+  ];
+  for (const [name, addCurrentReference] of cases) {
+    await t.test(name, async (t) => {
+      const seed = seedDatabase();
+      const sibling = addSiblingVideo(seed.db);
+      const job = {
+        id: `job-sibling-${name}`,
+        projectId: sibling.projectId,
+        videoProjectId: sibling.videoProjectId,
+        type: "video.storyboard.review",
+        status: "SUCCEEDED",
+        payload: { context: {
+          projectId: sibling.projectId,
+          videoProjectId: sibling.videoProjectId,
+          scriptVersionId: sibling.scriptVersionId,
+          storyboardId: sibling.storyboardId,
+          storyboardRevision: 1,
+          shotVersionIds: [{ shotId: sibling.shotId, shotVersionId: sibling.shotVersionId }]
+        } }
+      };
+      addCurrentReference(seed.db, job);
+      seed.db.jobs.push(job);
+      const { baseUrl, temp } = await startServer(t, seed);
+      const response = await request(
+        baseUrl,
+        "POST",
+        "/api/projects/project-a/video-projects/video-a/finalize",
+        "token-admin",
+        { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+      );
+      assert.equal(response.status, 409);
+      const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+      assert.equal(persisted.videoProjects.find((item) => item.id === "video-a").status, "ASSET_REVIEW");
+    });
+  }
+
+  await t.test("free text", async (t) => {
+    const seed = seedDatabase();
+    const sibling = addSiblingVideo(seed.db);
+    seed.db.jobs.push({
+      id: "job-sibling-free-text",
+      projectId: sibling.projectId,
+      videoProjectId: sibling.videoProjectId,
+      type: "video.storyboard.review",
+      status: "SUCCEEDED",
+      payload: {
+        context: {
+          projectId: sibling.projectId,
+          videoProjectId: sibling.videoProjectId,
+          scriptVersionId: sibling.scriptVersionId,
+          storyboardId: sibling.storyboardId,
+          storyboardRevision: 1,
+          shotVersionIds: [{ shotId: sibling.shotId, shotVersionId: sibling.shotVersionId }]
+        },
+        notes: "script-v1 storyboard-a shot-a shot-v1 are examples in ordinary authored text"
+      }
+    });
+    const { baseUrl } = await startServer(t, seed);
+    const response = await request(
+      baseUrl,
+      "POST",
+      "/api/projects/project-a/video-projects/video-a/finalize",
+      "token-admin",
+      { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+    );
+    assert.equal(response.status, 200);
+  });
+});
+
 test("finalize rejects future durable revisions for an authoritative older storyboard", async (t) => {
   const seed = seedDatabase();
   seed.db.scriptVersions.push({
@@ -1730,4 +1897,68 @@ test("reorder and deactivate responses project nested shot versions through clos
   assert.equal(JSON.stringify(deactivated.body).includes("invocation-private"), false);
   assert.equal(JSON.stringify(deactivated.body).includes("trace-private"), false);
   assert.equal(Object.hasOwn(deactivated.body.item.currentVersion, "metadata"), false);
+});
+
+test("all nested M3 DTOs redact internal correlation keys while preserving business fields", async (t) => {
+  const seed = seedDatabase();
+  seed.db.scriptVersions[0].scenes = [{
+    label: "Gallery entrance",
+    producerInvocationId: "scene-invocation-private",
+    nested: { publicNote: "Keep this scene note", providerTraceId: "scene-trace-private" }
+  }];
+  seed.db.scriptVersions[0].segments = [{
+    purpose: "hook",
+    nested: { producerInvocationId: "segment-invocation-private" }
+  }];
+  seed.db.storyboardReviews[0].issues = [{
+    severity: "info",
+    message: "Business review note",
+    diagnostics: { providerTraceId: "issue-trace-private" }
+  }];
+  seed.db.shotVersions[0].chartSpec = {
+    type: "bar",
+    data: [{ label: "Visitors", value: 42, producerInvocationId: "chart-invocation-private" }]
+  };
+  seed.db.shotVersions[0].screenRecording = {
+    steps: [{ label: "Open exhibit", providerTraceId: "screen-trace-private" }]
+  };
+  seed.db.shotVersions[0].uiDemo = {
+    target: "exhibit detail",
+    producerInvocationId: "ui-invocation-private"
+  };
+  seed.db.assetCandidates[0].compatibility = {
+    validationStatus: "validated",
+    aspectRatio: "9:16",
+    diagnostics: { providerTraceId: "candidate-trace-private" },
+    producerInvocationId: "candidate-invocation-private"
+  };
+  const { baseUrl } = await startServer(t, seed);
+  const responses = [
+    await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/scripts", "token-operator"),
+    await request(baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "token-operator"),
+    await request(baseUrl, "GET", "/api/projects/project-a/shots/shot-a/versions?videoProjectId=video-a", "token-operator"),
+    await request(baseUrl, "GET", "/api/projects/project-a/shots/shot-a/asset-candidates?videoProjectId=video-a", "token-operator"),
+    await request(baseUrl, "PATCH", "/api/projects/project-a/shots/reorder", "token-operator", {
+      videoProjectId: "video-a", expectedRevision: 3, orderedShotIds: ["shot-b", "shot-a"]
+    }),
+    await request(baseUrl, "PATCH", "/api/projects/project-a/shots/shot-a", "token-operator", {
+      videoProjectId: "video-a", status: "INACTIVE", expectedRevision: 4,
+      expectedCurrentVersionId: "shot-v1"
+    })
+  ];
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    const serialized = JSON.stringify(response.body);
+    assert.equal(serialized.includes("InvocationId"), false);
+    assert.equal(serialized.includes("providerTraceId"), false);
+    assert.equal(serialized.includes("-private"), false);
+  }
+  assert.equal(responses[0].body.items[0].scenes[0].label, "Gallery entrance");
+  assert.equal(responses[0].body.items[0].scenes[0].nested.publicNote, "Keep this scene note");
+  assert.equal(responses[1].body.item.reviews[0].issues[0].message, "Business review note");
+  assert.equal(responses[2].body.items[0].chartSpec.type, "bar");
+  assert.equal(responses[2].body.items[0].screenRecording.steps[0].label, "Open exhibit");
+  assert.equal(responses[3].body.items[0].compatibility.aspectRatio, "9:16");
+  assert.equal(responses[4].body.item.shots[1].currentVersion.chartSpec.type, "bar");
+  assert.equal(responses[5].body.item.currentVersion.uiDemo.target, "exhibit detail");
 });

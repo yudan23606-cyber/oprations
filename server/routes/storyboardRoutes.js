@@ -79,7 +79,7 @@ const REVIEW_FIELDS = Object.freeze([
   "id", "projectId", "videoProjectId", "storyboardId", "storyboardRevision", "scriptVersionId",
   "reviewType", "decision", "summary", "issues", "modelId", "providerId", "createdBy", "createdAt"
 ]);
-const FORBIDDEN_PUBLIC_KEY = /(prompt|knowledge|secret|token|credential|password|authorization|grant|path|bytes|buffer|payload|checkpoint|lease|rawerror|stack)/i;
+const FORBIDDEN_PUBLIC_KEY = /(prompt|knowledge|secret|token|credential|password|authorization|grant|path|bytes|buffer|payload|checkpoint|lease|rawerror|stack|invocationid|traceid|correlationid)/i;
 const SAFE_ID = /^[a-z0-9_-]{1,200}$/i;
 const PASS_DECISIONS = new Set(["pass", "approve", "approved"]);
 const BLOCKING_MARKERS = new Set([
@@ -680,8 +680,7 @@ function durableRecordReferencesVideo(db, record, videoProject, seen = new Set()
   if (Array.isArray(record)) {
     return record.some((item) => durableRecordReferencesVideo(db, item, videoProject, seen));
   }
-  if (record.projectId === videoProject.projectId || record.consumerProjectId === videoProject.projectId
-    || record.videoProjectId === videoProject.id) return true;
+  if (record.videoProjectId === videoProject.id) return true;
   if (typeof record.scriptVersionId === "string" && collection(db, "scriptVersions")
     .some((item) => item.id === record.scriptVersionId && item.videoProjectId === videoProject.id)) return true;
   if (typeof record.storyboardId === "string" && collection(db, "storyboards")
@@ -691,8 +690,46 @@ function durableRecordReferencesVideo(db, record, videoProject, seen = new Set()
   if (typeof record.shotVersionId === "string" && knownShotVersion(db, videoProject, record.shotVersionId)) {
     return true;
   }
-  return ["domainResult", "result", "output", "outputSnapshot", "shots"]
-    .some((key) => durableRecordReferencesVideo(db, record[key], videoProject, seen));
+  return Object.values(record)
+    .some((nested) => durableRecordReferencesVideo(db, nested, videoProject, seen));
+}
+
+function foreignJobOwnershipConflict(db, records, job, seen = new Set()) {
+  const artifactVideoProjectId = (key, value) => {
+    if (typeof value !== "string" || !value) return null;
+    if (key === "scriptVersionId") {
+      return collection(db, "scriptVersions").find((item) => item.id === value)?.videoProjectId || null;
+    }
+    if (key === "storyboardId") {
+      return collection(db, "storyboards").find((item) => item.id === value)?.videoProjectId || null;
+    }
+    if (key === "shotId") {
+      return collection(db, "shots").find((item) => item.id === value)?.videoProjectId || null;
+    }
+    if (key === "shotVersionId") {
+      const version = collection(db, "shotVersions").find((item) => item.id === value);
+      return version
+        ? collection(db, "shots").find((item) => item.id === version.shotId)?.videoProjectId || null
+        : null;
+    }
+    return null;
+  };
+  const inspect = (record) => {
+    if (!record || typeof record !== "object" || seen.has(record)) return false;
+    seen.add(record);
+    if (Array.isArray(record)) return record.some(inspect);
+    for (const [key, value] of Object.entries(record)) {
+      if ((key === "projectId" || key === "consumerProjectId")
+        && typeof value === "string" && value && value !== job.projectId) return true;
+      if (key === "videoProjectId"
+        && typeof value === "string" && value && value !== job.videoProjectId) return true;
+      const artifactOwner = artifactVideoProjectId(key, value);
+      if (artifactOwner && artifactOwner !== job.videoProjectId) return true;
+      if (value && typeof value === "object" && inspect(value)) return true;
+    }
+    return false;
+  };
+  return records.some(inspect);
 }
 
 function foreignJobAssociationRecords(db, job, videoProject) {
@@ -750,9 +787,14 @@ function authoritativelyForeignJob(db, job, videoProject) {
     || !completeId(job.projectId) || !completeId(job.videoProjectId)
     || !completeId(snapshot.projectId) || !completeId(snapshot.videoProjectId)) return false;
   if (job.projectId !== snapshot.projectId || job.videoProjectId !== snapshot.videoProjectId) return false;
-  if (job.projectId === videoProject.projectId || job.videoProjectId === videoProject.id) return false;
-  return !foreignJobAssociationRecords(db, job, videoProject)
-    .some((record) => durableRecordReferencesVideo(db, record, videoProject));
+  if (job.videoProjectId === videoProject.id) return false;
+  const authoritativeVideo = collection(db, "videoProjects")
+    .find((item) => item.id === job.videoProjectId);
+  if (authoritativeVideo && authoritativeVideo.projectId !== job.projectId) return false;
+  if (!authoritativeVideo && job.projectId === videoProject.projectId) return false;
+  const records = foreignJobAssociationRecords(db, job, videoProject);
+  if (foreignJobOwnershipConflict(db, records, job)) return false;
+  return !records.some((record) => durableRecordReferencesVideo(db, record, videoProject));
 }
 
 function completeHistoricalDurableIdentity(db, records, videoProject, board) {
