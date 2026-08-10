@@ -36,7 +36,7 @@ function assetStateLabel(status) {
   return ASSET_LABELS[String(status || "").toLowerCase()] || ["素材待规划", "blue"];
 }
 
-function shotCard(shot, index, count, characterNames, canEdit) {
+function shotCard(shot, index, count, characterNames, canEdit, canRegenerate) {
   const version = shot.currentVersion || {};
   const [assetLabel, assetClass] = assetStateLabel(shot.assetConfirmationStatus);
   const characters = (version.characterIds || []).map((id) => characterNames.get(id) || "角色暂不可用");
@@ -58,14 +58,16 @@ function shotCard(shot, index, count, characterNames, canEdit) {
         <button class="ghost small" type="button" data-move-shot="up" data-shot-id="${esc(shot.id)}" ${index === 0 ? "disabled" : ""}>上移</button>
         <button class="ghost small" type="button" data-move-shot="down" data-shot-id="${esc(shot.id)}" ${index === count - 1 ? "disabled" : ""}>下移</button>
         <button class="secondary small" type="button" data-edit-shot="${esc(shot.id)}">编辑与素材</button>
-        <button class="secondary small" type="button" data-regenerate-shot="${esc(shot.id)}">重新策划此镜头</button>
+        ${canRegenerate ? `<button class="secondary small" type="button" data-regenerate-shot="${esc(shot.id)}">重新策划此镜头</button>` : ""}
         <button class="danger small" type="button" data-deactivate-shot="${esc(shot.id)}">停用镜头</button>
       </div>` : ""}
     </div>
   </article>`;
 }
 
-export function storyboardTimelineMarkup({ storyboard, characterNames = new Map(), canEdit = false } = {}) {
+export function storyboardTimelineMarkup({
+  storyboard, characterNames = new Map(), canEdit = false, canRegenerate = canEdit
+} = {}) {
   const shots = (storyboard?.shots || []).filter((shot) => shot.status !== "INACTIVE");
   const duration = shots.reduce((total, shot) => total + Number(shot.currentVersion?.durationSeconds || 0), 0);
   const latestReview = (storyboard?.reviews || [])
@@ -78,7 +80,7 @@ export function storyboardTimelineMarkup({ storyboard, characterNames = new Map(
       <div class="button-row"><span class="tag ${reviewClass}">${reviewLabel}</span>${canEdit ? `<button class="secondary small" type="button" data-create-shot>新增镜头</button>` : ""}</div>
     </div>
     <div class="timeline-list">
-      ${shots.length ? shots.map((shot, index) => shotCard(shot, index, shots.length, characterNames, canEdit)).join("") : `<div class="empty">还没有分镜。确认剧本后，可以先生成分镜草案。</div>`}
+      ${shots.length ? shots.map((shot, index) => shotCard(shot, index, shots.length, characterNames, canEdit, canRegenerate)).join("") : `<div class="empty">还没有分镜。确认剧本后，可以先生成分镜草案。</div>`}
     </div>
   </section>`;
 }

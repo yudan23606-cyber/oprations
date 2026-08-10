@@ -225,6 +225,12 @@ function shotDto(db, value) {
   return item;
 }
 
+function consumerFactSourceDtos(db, projectId) {
+  return collection(db, "consumerFactSources")
+    .filter((item) => item.projectId === projectId && isEnabledStatus(item.status, { missingIsEnabled: true }))
+    .map((item) => pick(item, ["id", "title", "name", "label"]));
+}
+
 function storyboardDto(db, videoProject) {
   const board = collection(db, "storyboards")
     .find((item) => item.id === videoProject.storyboardId && item.videoProjectId === videoProject.id);
@@ -238,7 +244,8 @@ function storyboardDto(db, videoProject) {
   return structuredClone({
     ...pick(board, ["id", "videoProjectId", "scriptVersionId", "revision", "createdBy", "createdAt", "updatedBy", "updatedAt"]),
     shots: shots.map((shot) => shotDto(db, shot)),
-    reviews
+    reviews,
+    consumerFactSources: consumerFactSourceDtos(db, videoProject.projectId)
   });
 }
 

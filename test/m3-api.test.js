@@ -180,7 +180,10 @@ function seedDatabase({ compatibilityState = "validated", replaceAsset = false, 
   db.assetCandidates = [];
   db.assetConfirmations = [];
   db.assetRequirements = [];
-  db.consumerFactSources = [];
+  db.consumerFactSources = [
+    { id: "fact-live", projectId: "project-a", status: "active", title: "Published visitor totals", privateBody: "never expose" },
+    { id: "fact-retired", projectId: "project-a", status: "inactive", title: "Retired totals" }
+  ];
   db.storyboardReviews = [{
     id: "review-a", projectId: "project-a", videoProjectId: "video-a", storyboardId: "storyboard-a",
     storyboardRevision: 3, scriptVersionId: "script-v1", decision: "pass", reviewType: "manual",
@@ -335,6 +338,7 @@ test("M3 API enforces project-first and operator/admin permissions with closed e
   assert.equal(board.status, 200);
   assert.deepEqual(Object.keys(board.body), ["item"]);
   const serializedBoard = JSON.stringify(board.body);
+  assert.deepEqual(board.body.item.consumerFactSources, [{ id: "fact-live", title: "Published visitor totals" }]);
   for (const forbidden of ["private prompt", "storagePath", "private/video.mp4", "sk-secret"]) {
     assert.equal(serializedBoard.includes(forbidden), false, forbidden);
   }

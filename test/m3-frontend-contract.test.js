@@ -215,6 +215,145 @@ test("shot editor supports authorized multi-role versions, rollback, safe assets
   assert.doesNotMatch(markup, /角色授权|修改角色|撤销授权|Prompt版本/);
 });
 
+function shotFormData(visualType, characterIds = ["character-primary"]) {
+  const data = new FormData();
+  for (const [key, value] of Object.entries({
+    visualType,
+    durationSeconds: "6",
+    transition: "cut",
+    description: "本镜头说明",
+    scene: "本镜头场景",
+    action: "本镜头动作",
+    dialogue: "本镜头台词",
+    voiceover: "本镜头旁白",
+    onScreenText: "本镜头屏幕文字",
+    shotSize: "medium",
+    movement: "static",
+    angle: "eye_level"
+  })) data.set(key, value);
+  for (const characterId of characterIds) data.append("characterIds", characterId);
+  return data;
+}
+
+test("shot payload requires the primary and gives three characters stable unique roles", async () => {
+  const { shotEditorPayload } = await importBrowserModule("src/views/shotEditor.js");
+  const options = {
+    videoProjectId: "video-one",
+    primaryCharacterId: "character-primary",
+    expectedRevision: 3,
+    expectedCurrentVersionId: "version-one",
+    currentVersion: { visualType: "image" }
+  };
+  const first = shotEditorPayload(
+    shotFormData("image", ["character-primary", "character-peer-b", "character-peer-a"]),
+    options
+  );
+  const second = shotEditorPayload(
+    shotFormData("image", ["character-peer-a", "character-primary", "character-peer-b"]),
+    options
+  );
+  assert.equal(first.characterBindings.filter((item) => item.role === "primary").length, 1);
+  assert.equal(new Set(first.characterBindings.map((item) => item.role)).size, 3);
+  assert.deepEqual(
+    Object.fromEntries(first.characterBindings.map((item) => [item.characterId, item.role])),
+    Object.fromEntries(second.characterBindings.map((item) => [item.characterId, item.role]))
+  );
+  assert.throws(
+    () => shotEditorPayload(shotFormData("image", ["character-peer-a"]), options),
+    /主角色/
+  );
+});
+
+test("shot editor round-trips every visual route and preserves closed structured fields", async () => {
+  const { shotEditorPayload, shotEditorMarkup } = await importBrowserModule("src/views/shotEditor.js");
+  const structured = {
+    setting: "天台",
+    subject: "讲解者",
+    composition: { layout: "thirds" },
+    title: "安全标题",
+    narration: "生成旁白",
+    text: "确定文字",
+    caption: { position: "bottom" },
+    overlay: { kind: "label" },
+    style: { palette: "warm" },
+    lighting: { key: "soft" },
+    screenRecording: { flow: ["首页", "详情"] },
+    uiDemo: { state: "empty" },
+    contentKind: "editorial",
+    requiresProductUi: false,
+    chartSpec: { type: "bar", series: [3, 8] },
+    consumerFactSourceId: "fact-live"
+  };
+  for (const visualType of [
+    "ai_video", "project_asset", "screen_recording", "image",
+    "ui_demo", "text_animation", "chart", "avatar"
+  ]) {
+    const form = shotFormData(visualType);
+    if (visualType === "chart") {
+      form.set("consumerFactSourceId", "fact-live");
+      form.set("chartSpec", JSON.stringify(structured.chartSpec));
+    }
+    const payload = shotEditorPayload(form, {
+      videoProjectId: "video-one",
+      primaryCharacterId: "character-primary",
+      expectedRevision: 3,
+      expectedCurrentVersionId: "version-one",
+      currentVersion: { ...structured, visualType }
+    });
+    assert.equal(payload.visualType, visualType);
+    for (const field of Object.keys(structured)) {
+      if (visualType !== "chart" && ["chartSpec", "consumerFactSourceId"].includes(field)) continue;
+      assert.deepEqual(payload[field], structured[field], `${visualType} preserves ${field}`);
+    }
+  }
+
+  const chartMarkup = shotEditorMarkup({
+    shot: { currentVersionId: "version-one", currentVersion: {
+      ...structured,
+      id: "version-one",
+      version: 1,
+      visualType: "chart",
+      durationSeconds: 6,
+      scene: "数据变化",
+      description: "展示事实数据",
+      characterIds: ["character-primary"]
+    } },
+    storyboardRevision: 3,
+    primaryCharacterId: "character-primary",
+    characters: [{ character: { id: "character-primary", name: "讲解者" } }],
+    consumerFactSources: [{ id: "fact-live", title: "本项目事实表" }],
+    canEdit: true
+  });
+  assert.match(chartMarkup, /name="consumerFactSourceId"/);
+  assert.match(chartMarkup, /本项目事实表/);
+  assert.match(chartMarkup, /name="chartSpec"/);
+  assert.doesNotMatch(visibleText(chartMarkup), /fact-live/);
+});
+
+test("confirmed and reconfirmation asset candidates have terminal and explicit actions", async () => {
+  const { shotEditorMarkup } = await importBrowserModule("src/views/shotEditor.js");
+  const base = {
+    shot: { currentVersion: { visualType: "image", durationSeconds: 3, characterIds: ["primary"] } },
+    primaryCharacterId: "primary",
+    characters: [{ character: { id: "primary", name: "主角" } }],
+    canEdit: true
+  };
+  const confirmed = shotEditorMarkup({ ...base, candidates: [{
+    id: "confirmed-one", title: "已选素材", confirmationStatus: "confirmed",
+    compatibility: { validationStatus: "validated" }
+  }] });
+  assert.match(confirmed, /素材已确认/);
+  assert.doesNotMatch(confirmed, /data-confirm-candidate="confirmed-one"/);
+
+  const reconfirm = shotEditorMarkup({ ...base, candidates: [{
+    id: "reconfirm-one", title: "待重确认素材", confirmationStatus: "needs_reconfirmation",
+    compatibility: { validationStatus: "validated" }
+  }] });
+  assert.match(reconfirm, /需要重新确认/);
+  assert.match(reconfirm, /data-confirm-candidate="reconfirm-one"/);
+  assert.match(reconfirm, /重新确认素材/);
+});
+
 test("review panel distinguishes exact outcomes and only admins receive policy controls", async () => {
   const { reviewPanelMarkup } = await importBrowserModule("src/views/videoProjectDetail.js");
   const { reviewDecisionLabel } = await importBrowserModule("src/views/storyboardTimeline.js");
@@ -281,6 +420,171 @@ test("video caches deduplicate in-flight force loads and reject old project or l
   releaseLogout();
   await pending;
   assert.equal(store.state.videoProjectsByProject["project-a"], undefined);
+});
+
+test("mutation invalidation retires old in-flight scope while ordinary concurrent reads deduplicate", async () => {
+  const store = await importBrowserModule("src/store.js");
+  store.state.projects = [{ id: "project-epoch" }];
+  store.setCurrentProject("project-epoch");
+  let releaseOld;
+  const oldGate = new Promise((resolve) => { releaseOld = resolve; });
+  const old = store.loadVideoProjectDetail("project-epoch", "video-epoch", {
+    get: async () => {
+      await oldGate;
+      return { item: { id: "video-epoch", title: "OLD" } };
+    }
+  });
+  await Promise.resolve();
+  store.invalidateVideoPlanningScope({ projectId: "project-epoch", videoProjectId: "video-epoch" });
+  let freshCalls = 0;
+  const freshGetter = async () => {
+    freshCalls += 1;
+    return { item: { id: "video-epoch", title: "NEW" } };
+  };
+  const fresh = store.loadVideoProjectDetail("project-epoch", "video-epoch", { get: freshGetter, force: true });
+  const duplicateFresh = store.loadVideoProjectDetail("project-epoch", "video-epoch", { get: freshGetter, force: true });
+  assert.notEqual(old, fresh);
+  assert.equal(fresh, duplicateFresh);
+  assert.equal((await fresh).title, "NEW");
+  assert.equal(freshCalls, 1);
+  releaseOld();
+  assert.equal((await old).title, "OLD");
+  assert.equal(store.state.videoProjectDetails[JSON.stringify(["project-epoch", "video-epoch"])].title, "NEW");
+});
+
+test("review-policy invalidation retires a stale in-flight policy response", async () => {
+  const store = await importBrowserModule("src/store.js");
+  store.state.projects = [{ id: "project-policy" }];
+  store.setCurrentProject("project-policy");
+  let releaseOld;
+  const old = store.loadStoryboardReviewPolicy("project-policy", "account-policy", {
+    get: () => new Promise((resolve) => { releaseOld = () => resolve({ item: { policy: "manual" } }); })
+  });
+  await Promise.resolve();
+  store.invalidateStoryboardReviewPolicy("project-policy", "account-policy");
+  const fresh = store.loadStoryboardReviewPolicy("project-policy", "account-policy", {
+    force: true,
+    get: async () => ({ item: { policy: "ai_auto" } })
+  });
+  assert.equal((await fresh).policy, "ai_auto");
+  releaseOld();
+  await old;
+  const key = store.getStoryboardPolicyCacheKey("project-policy", "account-policy");
+  assert.equal(store.state.storyboardReviewPoliciesByAccount[key].policy, "ai_auto");
+});
+
+test("latest-shot loader prevents slow success and error from replacing the selected shot", async () => {
+  const { createLatestShotWorkspaceLoader } = await importBrowserModule("src/views/videoProjectDetail.js");
+  const releases = new Map();
+  const successes = [];
+  const errors = [];
+  const open = createLatestShotWorkspaceLoader({
+    load: (shotId) => new Promise((resolve, reject) => releases.set(shotId, { resolve, reject })),
+    onSuccess: (shotId, workspace) => successes.push([shotId, workspace]),
+    onError: (shotId, error) => errors.push([shotId, error.message])
+  });
+  const slowA = open("shot-a");
+  const fastB = open("shot-b");
+  releases.get("shot-b").resolve({ title: "B" });
+  await fastB;
+  releases.get("shot-a").resolve({ title: "A" });
+  await slowA;
+  assert.deepEqual(successes, [["shot-b", { title: "B" }]]);
+
+  const staleError = open("shot-c");
+  const currentError = open("shot-d");
+  releases.get("shot-d").reject(new Error("D failed"));
+  await currentError;
+  releases.get("shot-c").reject(new Error("C failed"));
+  await staleError;
+  assert.deepEqual(errors, [["shot-d", "D failed"]]);
+});
+
+test("every script version exposes escaped full preview and confirms that exact preview", async () => {
+  const { scriptPanelMarkup } = await importBrowserModule("src/views/videoProjectDetail.js");
+  const markup = scriptPanelMarkup({
+    videoProject: { status: "SCRIPT_READY", currentScriptVersionId: null },
+    scripts: [
+      {
+        id: "script-one", version: 1, narration: "第一版完整旁白 <script>alert(1)</script>",
+        scenes: [{ action: "第一版场景中的完整动作", beats: [{ voiceover: "嵌套段落旁白" }] }]
+      },
+      { id: "script-two", version: 2, dialogue: "第二版完整台词" }
+    ],
+    canEdit: true
+  });
+  assert.match(markup, /第一版完整旁白/);
+  assert.match(markup, /第二版完整台词/);
+  assert.match(markup, /第一版场景中的完整动作/);
+  assert.match(markup, /嵌套段落旁白/);
+  assert.doesNotMatch(markup, /<script>alert/);
+  for (const id of ["script-one", "script-two"]) {
+    const cardStart = markup.indexOf(`data-script-version="${id}"`);
+    const nextCard = markup.indexOf("data-script-version=", cardStart + 1);
+    const card = markup.slice(cardStart, nextCard < 0 ? undefined : nextCard);
+    assert.match(card, new RegExp(`data-confirm-script="${id}"`));
+  }
+});
+
+test("planning actions follow the server phase matrix and never repeat an in-flight action", async () => {
+  const { planningActionsForStatus, videoProjectDetailMarkup, createSingleFlightAction } = await importBrowserModule("src/views/videoProjectDetail.js");
+  assert.deepEqual(planningActionsForStatus("DRAFT"), ["script"]);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY"), ["script", "storyboard"]);
+  assert.deepEqual(planningActionsForStatus("STORYBOARD_REVIEW"), ["storyboard", "review"]);
+  assert.deepEqual(planningActionsForStatus("STORYBOARD_APPROVED"), ["assets"]);
+  for (const status of ["SCRIPT_GENERATING", "STORYBOARD_GENERATING", "ASSET_PLANNING"]) {
+    assert.deepEqual(planningActionsForStatus(status), []);
+  }
+  const draft = videoProjectDetailMarkup({
+    project: { name: "项目" },
+    videoProject: { status: "DRAFT", targetDurationSeconds: 30 },
+    account: {},
+    canAdmin: true,
+    canEdit: true
+  });
+  assert.match(draft, /data-generate-script/);
+  assert.doesNotMatch(draft, /data-generate-storyboard|data-plan-assets|data-review-decision/);
+
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const run = createSingleFlightAction(async () => { calls += 1; await gate; });
+  const first = run();
+  const duplicate = run();
+  assert.equal(calls, 1);
+  assert.equal(duplicate, undefined);
+  release();
+  await first;
+});
+
+test("creation wizard excludes accounts the current member cannot operate while the list stays readable", async () => {
+  const { operableVideoAccounts, videoProjectWizardMarkup, videoProjectListMarkup } = await importBrowserModule("src/views/videoProjects.js");
+  const store = await importBrowserModule("src/store.js");
+  store.state.user = { id: "reader", role: "运营人员" };
+  store.state.projectMembers = [{ projectId: "project-one", userId: "reader", role: "运营人员", permissions: [] }];
+  const project = { id: "project-one", ownerId: "owner" };
+  const accounts = [{
+    id: "account-hidden", projectId: "project-one", status: "active",
+    accountName: "只读可见账号", operatorUserIds: ["someone-else"]
+  }];
+  const access = {
+    user: { id: "reader", role: "运营人员" },
+    projectMembers: [{ projectId: "project-one", userId: "reader", role: "运营人员", permissions: [] }]
+  };
+  const usable = operableVideoAccounts(project, accounts, access);
+  assert.deepEqual(usable, []);
+  assert.equal(operableVideoAccounts(project, [{
+    ...accounts[0], id: "account-allowed", operatorUserIds: ["reader"]
+  }], access).length, 1);
+  const wizard = videoProjectWizardMarkup({ accounts: usable, canCreate: false });
+  assert.doesNotMatch(wizard, /只读可见账号/);
+  assert.match(wizard, /type="submit" disabled/);
+  const list = videoProjectListMarkup({
+    accounts,
+    items: [{ id: "video-one", platformAccountId: "account-hidden", status: "DRAFT", title: "仍可阅读" }]
+  });
+  assert.match(list, /只读可见账号/);
+  assert.match(list, /仍可阅读/);
 });
 
 test("shot workspace uses one in-flight request per shot and scoped invalidation preserves siblings", async () => {
@@ -360,8 +664,7 @@ test("M3 planning views never expose media generation, rendering, or publishing 
     canAdmin: false,
     canEdit: true
   });
-  assert.match(markup, /生成剧本/);
   assert.match(markup, /生成分镜/);
-  assert.match(markup, /规划素材/);
+  assert.doesNotMatch(markup, /data-generate-script|data-plan-assets/);
   assert.doesNotMatch(visibleText(markup), /Seedance|FFmpeg|生成视频|生成图片|生成语音|渲染|成片|发布/);
 });

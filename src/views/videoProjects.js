@@ -54,7 +54,9 @@ function roleOptions(characters, selectedId = "") {
   }).join("");
 }
 
-export function videoProjectWizardMarkup({ accounts = [], selectedAccountId = "", characters = [] } = {}) {
+export function videoProjectWizardMarkup({
+  accounts = [], selectedAccountId = "", characters = [], canCreate = session.connected
+} = {}) {
   const usableAccounts = activeAccounts(accounts);
   const account = usableAccounts.find((item) => item.id === selectedAccountId);
   return `<section class="form-card stack video-project-wizard">
@@ -67,7 +69,7 @@ export function videoProjectWizardMarkup({ accounts = [], selectedAccountId = ""
       <label>目标时长（秒）<input name="targetDurationSeconds" type="number" min="15" max="180" step="1" required value="60" /></label>
       <label class="wide">本次选题<textarea name="topic" required maxlength="2000" placeholder="填写本次真正要讲的主题；场景、动作和台词会据此策划"></textarea></label>
       <label>画面比例<div class="locked-field">9:16（竖屏）</div><input type="hidden" name="aspectRatio" value="9:16" /></label>
-      <button class="primary wide" type="submit" ${session.connected ? "" : "disabled"}>创建视频策划</button>
+      <button class="primary wide" type="submit" ${canCreate ? "" : "disabled"}>创建视频策划</button>
     </form>
     <div id="videoProjectFormMessage" class="small muted" role="status"></div>
   </section>`;
@@ -150,14 +152,21 @@ export function videoProjectListMarkup({ items = [], accounts = [], characterNam
   </section>`;
 }
 
-function canOperateAccount(project, account) {
-  if (!state.user || !project || !account || !ACTIVE.has(String(account.status || "").trim().toLowerCase())) return false;
-  if (state.user.role === "超级管理员") return true;
-  const membership = state.projectMembers.find((item) => item.projectId === project.id && item.userId === state.user.id);
+export function canOperateAccount(project, account, {
+  user = state.user,
+  projectMembers = state.projectMembers
+} = {}) {
+  if (!user || !project || !account || !ACTIVE.has(String(account.status || "").trim().toLowerCase())) return false;
+  if (user.role === "超级管理员") return true;
+  const membership = projectMembers.find((item) => item.projectId === project.id && item.userId === user.id);
   if (!membership) return false;
-  if (project.ownerId === state.user.id || membership.role === "项目负责人" || (membership.permissions || []).includes("project:admin")) return true;
+  if (project.ownerId === user.id || membership.role === "项目负责人" || (membership.permissions || []).includes("project:admin")) return true;
   const explicit = [account.operatorUserIds, account.allowedOperatorIds, account.memberUserIds].find(Array.isArray);
-  return !explicit || explicit.includes(state.user.id);
+  return !explicit || explicit.includes(user.id);
+}
+
+export function operableVideoAccounts(project, accounts = [], access = undefined) {
+  return activeAccounts(accounts).filter((account) => canOperateAccount(project, account, access));
 }
 
 function formPayload(form) {
@@ -194,11 +203,15 @@ export async function renderVideoProjects(root, project, { force = false } = {})
   }
   if (!stillCurrent()) return;
   const accounts = state.platformAccounts.filter((item) => item.projectId === project.id);
+  const operableAccounts = operableVideoAccounts(project, accounts);
   const characterNames = new Map();
   for (const value of Object.values(state.workflowCharactersBySelection)) {
     for (const access of value || []) characterNames.set(access.character?.id, access.character?.name);
   }
-  root.innerHTML = `<div class="video-planning-grid">${videoProjectWizardMarkup({ accounts })}${videoProjectListMarkup({ items, accounts, characterNames })}</div>`;
+  root.innerHTML = `<div class="video-planning-grid">${videoProjectWizardMarkup({
+    accounts: operableAccounts,
+    canCreate: session.connected && operableAccounts.length > 0
+  })}${videoProjectListMarkup({ items, accounts, characterNames })}</div>`;
 
   const accountSelect = root.querySelector("#videoAccountSelect");
   const roleSelect = root.querySelector("#videoPrimaryCharacterSelect");
@@ -209,14 +222,14 @@ export async function renderVideoProjects(root, project, { force = false } = {})
     platformOutput: root.querySelector("#videoPlatformOutput"),
     status: root.querySelector("#videoCharacterStatus"),
     retry: root.querySelector("#retryVideoCharacterLoad"),
-    accounts
+    accounts: operableAccounts
   });
 
   root.querySelector("#videoProjectForm")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const message = root.querySelector("#videoProjectFormMessage");
-    const account = accounts.find((item) => item.id === accountSelect.value);
+    const account = operableAccounts.find((item) => item.id === accountSelect.value);
     if (!canOperateAccount(project, account)) {
       message.textContent = "你没有使用该账号创建策划的权限，或账号已停用。";
       return;

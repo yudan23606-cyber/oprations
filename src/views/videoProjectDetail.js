@@ -21,6 +21,65 @@ import { platformLabel } from "./videoProjects.js";
 
 const DETAIL_RENDER_TOKENS = new WeakMap();
 
+const PLANNING_ACTIONS = Object.freeze({
+  DRAFT: Object.freeze(["script"]),
+  SCRIPT_READY: Object.freeze(["script", "storyboard"]),
+  STORYBOARD_REVIEW: Object.freeze(["storyboard", "review"]),
+  STORYBOARD_APPROVED: Object.freeze(["assets"]),
+  ASSET_REVIEW: Object.freeze(["assets"])
+});
+
+const IN_FLIGHT_STATUSES = new Set(["SCRIPT_GENERATING", "STORYBOARD_GENERATING", "ASSET_PLANNING"]);
+const SHOT_REGEN_STATUSES = new Set(["STORYBOARD_REVIEW", "STORYBOARD_APPROVED", "ASSET_REVIEW"]);
+
+export function planningActionsForStatus(status) {
+  return [...(PLANNING_ACTIONS[status] || [])];
+}
+
+export function createSingleFlightAction(action, { onBusyChange = () => {} } = {}) {
+  let active = false;
+  return (...args) => {
+    if (active) return undefined;
+    active = true;
+    onBusyChange(true);
+    let result;
+    try {
+      result = action(...args);
+    } catch (error) {
+      active = false;
+      onBusyChange(false);
+      throw error;
+    }
+    return Promise.resolve(result).finally(() => {
+      active = false;
+      onBusyChange(false);
+    });
+  };
+}
+
+export function createLatestShotWorkspaceLoader({
+  load,
+  onStart = () => {},
+  onSuccess = () => {},
+  onError = () => {},
+  isActive = () => true
+}) {
+  let selectionGeneration = 0;
+  return async (shotId) => {
+    selectionGeneration += 1;
+    const generation = selectionGeneration;
+    onStart(shotId);
+    try {
+      const workspace = await load(shotId);
+      if (generation === selectionGeneration && isActive(shotId)) onSuccess(shotId, workspace);
+      return workspace;
+    } catch (error) {
+      if (generation === selectionGeneration && isActive(shotId)) onError(shotId, error);
+      return undefined;
+    }
+  };
+}
+
 function beginDetailRender(root) {
   const token = Symbol("video-project-detail-render");
   DETAIL_RENDER_TOKENS.set(root, token);
@@ -61,23 +120,30 @@ function canEditProjectAccount(project, account) {
 
 function scriptText(script) {
   const lines = [script.summary, script.narration, script.dialogue];
-  for (const section of [...(script.scenes || []), ...(script.segments || [])]) {
-    if (typeof section === "string") lines.push(section);
-    else if (section && typeof section === "object") {
-      for (const key of ["title", "summary", "narration", "dialogue", "description", "text"]) {
-        if (typeof section[key] === "string") lines.push(section[key]);
-      }
+  const skipKey = (key) => key === "id" || key.endsWith("Id") || key === "version"
+    || key.startsWith("created") || key === "modelId" || key === "providerId";
+  const collect = (value, key = "") => {
+    if (skipKey(key)) return;
+    if (typeof value === "string" && value.trim()) lines.push(value);
+    else if (Array.isArray(value)) value.forEach((item) => collect(item));
+    else if (value && typeof value === "object") {
+      for (const [nestedKey, nested] of Object.entries(value)) collect(nested, nestedKey);
     }
-  }
-  return lines.filter((line) => typeof line === "string" && line.trim()).join("\n\n");
+  };
+  collect(script.scenes || []);
+  collect(script.segments || []);
+  return [...new Set(lines.filter((line) => typeof line === "string" && line.trim()))].join("\n\n");
 }
 
 export function scriptPanelMarkup({ videoProject, scripts = [], canEdit = false } = {}) {
   const current = scripts.find((item) => item.id === videoProject?.currentScriptVersionId);
+  const actions = planningActionsForStatus(videoProject?.status);
+  const mayGenerate = canEdit && actions.includes("script");
+  const mayConfirm = canEdit && videoProject?.status === "SCRIPT_READY";
   return `<section class="card stack script-panel">
-    <div class="row"><div><p class="eyebrow">剧本</p><h2>${current ? `当前版本 ${esc(current.version)}` : "等待生成并确认"}</h2><p class="small muted">每次生成都会保留独立版本；确认旧版也不会覆盖历史。</p></div>${canEdit ? `<button class="secondary" type="button" data-generate-script>生成剧本</button>` : ""}</div>
+    <div class="row"><div><p class="eyebrow">剧本</p><h2>${current ? `当前版本 ${esc(current.version)}` : "等待生成并确认"}</h2><p class="small muted">每次生成都会保留独立版本；确认旧版也不会覆盖历史。</p></div>${mayGenerate ? `<button class="secondary" type="button" data-generate-script>生成剧本</button>` : ""}</div>
     ${current ? `<div class="script-current prewrap">${esc(scriptText(current) || "当前剧本没有可显示的正文")}</div>` : `<div class="empty">尚未确认剧本。请先根据本次选题生成草案。</div>`}
-    <div class="script-version-list">${scripts.length ? scripts.map((item) => `<article class="history-item"><div class="item-top"><strong>版本 ${esc(item.version || "-")}</strong><span class="tag ${item.id === videoProject?.currentScriptVersionId ? "green" : ""}">${item.id === videoProject?.currentScriptVersionId ? "已确认" : "待选择"}</span></div><p class="small muted">${esc(item.title || item.summary || `创建于 ${formatDateTime(item.createdAt)}`)}</p>${canEdit && item.id !== videoProject?.currentScriptVersionId ? `<div class="button-row"><button class="ghost small" type="button" data-confirm-script="${esc(item.id)}">确认此版本</button></div>` : ""}</article>`).join("") : ""}</div>
+    <div class="script-version-list">${scripts.length ? scripts.map((item) => `<article class="history-item" data-script-version="${esc(item.id)}"><div class="item-top"><strong>版本 ${esc(item.version || "-")}</strong><span class="tag ${item.id === videoProject?.currentScriptVersionId ? "green" : ""}">${item.id === videoProject?.currentScriptVersionId ? "已确认" : "待选择"}</span></div><details ${item.id === videoProject?.currentScriptVersionId ? "open" : ""}><summary>${esc(item.title || item.summary || `创建于 ${formatDateTime(item.createdAt)}`)}</summary><div class="script-version-preview prewrap">${esc(scriptText(item) || "此版本没有可显示的正文")}</div>${mayConfirm && item.id !== videoProject?.currentScriptVersionId ? `<div class="button-row"><button class="ghost small" type="button" data-confirm-script="${esc(item.id)}">确认正在预览的此版本</button></div>` : ""}</details></article>`).join("") : ""}</div>
   </section>`;
 }
 
@@ -85,12 +151,15 @@ function reviewTypeLabel(type) {
   return String(type || "").toLowerCase().startsWith("ai") ? "AI 审核" : "人工审核";
 }
 
-export function reviewPanelMarkup({ policy, reviews = [], canAdmin = false, accountName = "当前账号", storyboardRevision } = {}) {
+export function reviewPanelMarkup({
+  policy, reviews = [], canAdmin = false, allowDecision = false,
+  accountName = "当前账号", storyboardRevision
+} = {}) {
   const currentPolicy = policy?.policy === "ai_auto" ? "ai_auto" : "manual";
   return `<section class="card stack review-panel">
     <div><p class="eyebrow">审核与继续方式</p><h2>${esc(accountName)}</h2><p class="small muted">${currentPolicy === "ai_auto" ? "AI 通过后自动继续；拒绝、不确定或失败时转人工。" : "人工审核后继续。"}</p></div>
     ${canAdmin ? `<form class="form-grid" id="storyboardPolicyForm"><label class="wide">账号默认方式<select name="policy"><option value="manual" ${currentPolicy === "manual" ? "selected" : ""}>人工审核后继续</option><option value="ai_auto" ${currentPolicy === "ai_auto" ? "selected" : ""}>AI 通过后自动继续</option></select></label><button class="secondary wide" type="submit">保存账号审核方式</button></form>` : ""}
-    ${canAdmin && Number.isSafeInteger(storyboardRevision) ? `<div class="button-row"><button class="primary" type="button" data-review-decision="pass">通过本版分镜</button><button class="danger" type="button" data-review-decision="reject">退回修改</button></div>` : ""}
+    ${canAdmin && allowDecision && Number.isSafeInteger(storyboardRevision) ? `<div class="button-row"><button class="primary" type="button" data-review-decision="pass">通过本版分镜</button><button class="danger" type="button" data-review-decision="reject">退回修改</button></div>` : ""}
     <div class="review-history">${reviews.length ? reviews.map((review) => {
       const [label, className] = reviewDecisionLabel(review.decision);
       const issues = (review.issues || []).map((issue) => typeof issue === "string" ? issue : issue?.message).filter(Boolean);
@@ -127,6 +196,10 @@ export function videoProjectDetailMarkup({
   canEdit = false,
   message = ""
 } = {}) {
+  const actions = planningActionsForStatus(videoProject?.status);
+  const inFlight = IN_FLIGHT_STATUSES.has(videoProject?.status);
+  const canEditStoryboard = canEdit && Boolean(storyboard) && !inFlight;
+  const canRegenerateShot = canEditStoryboard && SHOT_REGEN_STATUSES.has(videoProject?.status);
   return `<div class="video-project-detail stack">
     <div class="detail-toolbar row"><button class="ghost" type="button" data-back-video-projects>返回策划列表</button><button class="secondary" type="button" data-refresh-video-project>刷新状态</button></div>
     <section class="card stack video-project-summary">
@@ -136,9 +209,9 @@ export function videoProjectDetailMarkup({
       <div id="videoProjectMessage" class="small muted" role="status">${esc(message)}</div>
     </section>
     ${scriptPanelMarkup({ videoProject, scripts, canEdit })}
-    <section class="card stack planning-actions"><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${canEdit ? `<div class="button-row"><button class="secondary" type="button" data-generate-storyboard>生成分镜</button><button class="secondary" type="button" data-plan-assets>规划素材</button></div>` : ""}</section>
-    <div id="storyboardTimelineRoot">${storyboardTimelineMarkup({ storyboard: storyboard || { shots: [], reviews: [] }, characterNames, canEdit })}</div>
-    <div class="two-col video-review-grid">${reviewPanelMarkup({ policy, reviews: storyboard?.reviews || [], canAdmin, accountName: account?.accountName, storyboardRevision: storyboard?.revision })}<section class="card stack"><div><p class="eyebrow">镜头编辑</p><h2>选择一个镜头继续</h2><p class="small muted">可查看版本、选择多个已授权角色、确认素材或创建需求单。</p></div><div id="shotEditorRoot" class="empty">请从时间轴打开一个镜头。</div></section></div>
+    <section class="card stack planning-actions" ${inFlight ? 'aria-busy="true"' : ""}><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${inFlight ? `<div class="small muted" role="status">任务处理中，请等待状态更新后继续。</div>` : canEdit ? `<div class="button-row">${actions.includes("storyboard") ? `<button class="secondary" type="button" data-generate-storyboard>生成分镜</button>` : ""}${actions.includes("assets") ? `<button class="secondary" type="button" data-plan-assets>规划素材</button>` : ""}</div>` : ""}</section>
+    <div id="storyboardTimelineRoot">${storyboardTimelineMarkup({ storyboard: storyboard || { shots: [], reviews: [] }, characterNames, canEdit: canEditStoryboard, canRegenerate: canRegenerateShot })}</div>
+    <div class="two-col video-review-grid">${reviewPanelMarkup({ policy, reviews: storyboard?.reviews || [], canAdmin, allowDecision: actions.includes("review"), accountName: account?.accountName, storyboardRevision: storyboard?.revision })}<section class="card stack"><div><p class="eyebrow">镜头编辑</p><h2>选择一个镜头继续</h2><p class="small muted">可查看版本、选择多个已授权角色、确认素材或创建需求单。</p></div><div id="shotEditorRoot" class="empty">请从时间轴打开一个镜头。</div></section></div>
   </div>`;
 }
 
@@ -177,6 +250,8 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
     const characterNames = roleNameMap(roles);
     const canAdmin = canAdminister(project);
     const canEdit = canEditProjectAccount(project, account) && videoProject.status !== "CANCELLED";
+    const canEditStoryboard = canEdit && Boolean(storyboard) && !IN_FLIGHT_STATUSES.has(videoProject.status);
+    const canRegenerateShot = canEditStoryboard && SHOT_REGEN_STATUSES.has(videoProject.status);
     root.innerHTML = videoProjectDetailMarkup({
       project,
       videoProject,
@@ -194,7 +269,9 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
     const reload = ({ message = "", openShotId = "", refreshScripts = false } = {}) => renderVideoProjectDetail(root, project, videoProject, {
       ...options, force: true, forceScripts: refreshScripts, message, openShotId
     });
-    const mutate = async (request, { shotId = "", success = "操作已提交", invalidate = {} } = {}) => {
+    const mutate = createSingleFlightAction(async (request, {
+      shotId = "", success = "操作已提交", invalidate = {}
+    } = {}) => {
       const messageRoot = root.querySelector("#videoProjectMessage");
       try {
         await request();
@@ -202,13 +279,28 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
         await reload({ message: success, openShotId: shotId });
       } catch (error) {
         if (isConflictError(error)) {
-          messageRoot.innerHTML = `内容已被其他成员更新。<button class="secondary small" type="button" data-reload-detail-conflict>重新加载</button>`;
-          messageRoot.querySelector("[data-reload-detail-conflict]")?.addEventListener("click", () => reload({ openShotId: shotId }));
-        } else {
+          if (messageRoot) {
+            messageRoot.innerHTML = `内容已被其他成员更新。<button class="secondary small" type="button" data-reload-detail-conflict>重新加载</button>`;
+            messageRoot.querySelector("[data-reload-detail-conflict]")?.addEventListener("click", () => reload({ openShotId: shotId }));
+          }
+        } else if (messageRoot) {
           messageRoot.textContent = `操作失败：${error.message}`;
         }
       }
-    };
+    }, {
+      onBusyChange: (busy) => {
+        root.setAttribute?.("aria-busy", busy ? "true" : "false");
+        $all("button, input, textarea, select", root).forEach((control) => {
+          if (busy) {
+            control.dataset.m3BusyDisabled = control.disabled ? "already" : "added";
+            control.disabled = true;
+          } else if (control.dataset.m3BusyDisabled === "added") {
+            control.disabled = false;
+            delete control.dataset.m3BusyDisabled;
+          }
+        });
+      }
+    });
 
     root.querySelector("[data-back-video-projects]")?.addEventListener("click", () => {
       invalidateVideoProjectDetailRender(root);
@@ -253,15 +345,27 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
       { success: button.dataset.reviewDecision === "pass" ? "本版分镜已通过。" : "本版分镜已退回修改。" }
     )));
 
-    const openShot = async (shotId) => {
-      const currentBoard = state.storyboardsByVideo[getVideoProjectCacheKey(project.id, videoProjectId)] || storyboard;
-      const shot = currentBoard?.shots?.find((item) => item.id === shotId);
-      const editorRoot = root.querySelector("#shotEditorRoot");
-      if (!shot || !editorRoot) return;
-      editorRoot.innerHTML = `<div class="loading">正在加载镜头版本和素材…</div>`;
-      try {
+    let openShot;
+    openShot = createLatestShotWorkspaceLoader({
+      onStart: () => {
+        const editorRoot = root.querySelector("#shotEditorRoot");
+        if (editorRoot) editorRoot.innerHTML = `<div class="loading">正在加载镜头版本和素材…</div>`;
+      },
+      load: async (shotId) => {
+        const currentBoard = state.storyboardsByVideo[getVideoProjectCacheKey(project.id, videoProjectId)] || storyboard;
+        const shot = currentBoard?.shots?.find((item) => item.id === shotId);
+        if (!shot) throw new Error("镜头已不存在，请刷新后重试");
         const workspace = await loadShotWorkspace(project.id, videoProjectId, shotId, { force });
-        if (!isCurrentDetailRender(root, token, project.id, renderGeneration) || !editorRoot.isConnected) return;
+        return { currentBoard, shot, workspace };
+      },
+      isActive: () => {
+        const editorRoot = root.querySelector("#shotEditorRoot");
+        return isCurrentDetailRender(root, token, project.id, renderGeneration)
+          && Boolean(editorRoot?.isConnected);
+      },
+      onSuccess: (shotId, { currentBoard, shot, workspace }) => {
+        const editorRoot = root.querySelector("#shotEditorRoot");
+        if (!editorRoot) return;
         renderShotEditor(editorRoot, {
           shot,
           videoProjectId,
@@ -271,6 +375,7 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
           versions: workspace.versions,
           candidates: workspace.candidates,
           requirements: workspace.requirements,
+          consumerFactSources: currentBoard.consumerFactSources || [],
           canEdit,
           onReload: () => reload({ openShotId: shotId }),
           onSave: (payload) => mutate(
@@ -297,11 +402,14 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
             { shotId, success: "素材需求单已创建。" }
           )
         });
-      } catch (error) {
-        if (isCurrentDetailRender(root, token, project.id, renderGeneration)) editorRoot.innerHTML = `<div class="empty">镜头资料加载失败：${esc(error.message)} <button class="secondary small" type="button" data-retry-shot>重试</button></div>`;
+      },
+      onError: (shotId, error) => {
+        const editorRoot = root.querySelector("#shotEditorRoot");
+        if (!editorRoot) return;
+        editorRoot.innerHTML = `<div class="empty">镜头资料加载失败：${esc(error.message)} <button class="secondary small" type="button" data-retry-shot>重试</button></div>`;
         editorRoot.querySelector("[data-retry-shot]")?.addEventListener("click", () => openShot(shotId));
       }
-    };
+    });
 
     const createShot = () => {
       const editorRoot = root.querySelector("#shotEditorRoot");
@@ -319,6 +427,7 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
         storyboardRevision: storyboard.revision,
         primaryCharacterId: videoProject.primaryCharacterId,
         characters: roles,
+        consumerFactSources: storyboard.consumerFactSources || [],
         versions: [], candidates: [], requirements: [], canEdit,
         onSave: (payload) => {
           const { expectedCurrentVersionId, ...createPayload } = payload;
@@ -333,7 +442,8 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
     renderStoryboardTimeline(root.querySelector("#storyboardTimelineRoot"), {
       storyboard: storyboard || { shots: [], reviews: [] },
       characterNames,
-      canEdit,
+      canEdit: canEditStoryboard,
+      canRegenerate: canRegenerateShot,
       onCreate: createShot,
       onEdit: openShot,
       onRegenerate: (shotId) => {

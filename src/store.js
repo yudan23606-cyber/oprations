@@ -250,6 +250,12 @@ export const videoScriptLoads = new Map();
 export const storyboardLoads = new Map();
 export const shotWorkspaceLoads = new Map();
 export const storyboardPolicyLoads = new Map();
+const videoProjectListEpochs = new Map();
+const videoProjectDetailEpochs = new Map();
+const videoScriptEpochs = new Map();
+const storyboardEpochs = new Map();
+const shotWorkspaceEpochs = new Map();
+const storyboardPolicyEpochs = new Map();
 let videoSessionGeneration = 0;
 let videoProjectGeneration = 0;
 
@@ -302,18 +308,42 @@ function resetVideoPlanningSessionData() {
   storyboardLoads.clear();
   shotWorkspaceLoads.clear();
   storyboardPolicyLoads.clear();
+  videoProjectListEpochs.clear();
+  videoProjectDetailEpochs.clear();
+  videoScriptEpochs.clear();
+  storyboardEpochs.clear();
+  shotWorkspaceEpochs.clear();
+  storyboardPolicyEpochs.clear();
 }
 
-function scopedLoad({ cache, inFlight, key, projectId, force, load, commit }) {
+function currentScopeEpoch(epochs, key) {
+  return epochs.get(key) || 0;
+}
+
+function retireScope(inFlight, epochs, key) {
+  epochs.set(key, currentScopeEpoch(epochs, key) + 1);
+  inFlight.delete(key);
+}
+
+function retireMatchingScopes(inFlight, epochs, matches) {
+  const keys = new Set([...inFlight.keys(), ...epochs.keys()]);
+  for (const key of keys) if (matches(key)) retireScope(inFlight, epochs, key);
+}
+
+function scopedLoad({ cache, inFlight, epochs, key, projectId, force, load, commit }) {
+  const epoch = currentScopeEpoch(epochs, key);
   const current = inFlight.get(key);
   if (current?.generation.session === videoSessionGeneration
-    && current.generation.project === videoProjectGeneration) return current.promise;
+    && current.generation.project === videoProjectGeneration
+    && current.epoch === epoch) return current.promise;
   if (!force && Object.hasOwn(cache, key)) return Promise.resolve(cache[key]);
 
   const generation = currentVideoGeneration(projectId);
-  const entry = { generation, promise: null };
+  const entry = { generation, epoch, promise: null };
   const promise = Promise.resolve().then(load).then((value) => {
-    if (isCurrentVideoGeneration(generation) && inFlight.get(key) === entry) commit(value);
+    if (isCurrentVideoGeneration(generation)
+      && currentScopeEpoch(epochs, key) === epoch
+      && inFlight.get(key) === entry) commit(value);
     return value;
   }).finally(() => {
     if (inFlight.get(key) === entry) inFlight.delete(key);
@@ -328,6 +358,7 @@ export function loadVideoProjects(projectId, { get = api.get, force = false } = 
   return scopedLoad({
     cache: state.videoProjectsByProject,
     inFlight: videoProjectListLoads,
+    epochs: videoProjectListEpochs,
     key: projectId,
     projectId,
     force,
@@ -342,6 +373,7 @@ export function loadVideoProjectDetail(projectId, videoProjectId, { get = api.ge
   return scopedLoad({
     cache: state.videoProjectDetails,
     inFlight: videoProjectDetailLoads,
+    epochs: videoProjectDetailEpochs,
     key,
     projectId,
     force,
@@ -356,6 +388,7 @@ export function loadVideoScripts(projectId, videoProjectId, { get = api.get, for
   return scopedLoad({
     cache: state.scriptsByVideo,
     inFlight: videoScriptLoads,
+    epochs: videoScriptEpochs,
     key,
     projectId,
     force,
@@ -370,6 +403,7 @@ export function loadStoryboard(projectId, videoProjectId, { get = api.get, force
   return scopedLoad({
     cache: state.storyboardsByVideo,
     inFlight: storyboardLoads,
+    epochs: storyboardEpochs,
     key,
     projectId,
     force,
@@ -387,6 +421,7 @@ export function loadShotWorkspace(projectId, videoProjectId, shotId, { get = api
   return scopedLoad({
     cache: state.shotWorkspaces,
     inFlight: shotWorkspaceLoads,
+    epochs: shotWorkspaceEpochs,
     key,
     projectId,
     force,
@@ -413,6 +448,7 @@ export function loadStoryboardReviewPolicy(projectId, accountId, { get = api.get
   return scopedLoad({
     cache: state.storyboardReviewPoliciesByAccount,
     inFlight: storyboardPolicyLoads,
+    epochs: storyboardPolicyEpochs,
     key,
     projectId,
     force,
@@ -432,7 +468,10 @@ export function invalidateVideoPlanningScope({
   list = true
 }) {
   if (!projectId) return;
-  if (list) delete state.videoProjectsByProject[projectId];
+  if (list) {
+    delete state.videoProjectsByProject[projectId];
+    retireScope(videoProjectListLoads, videoProjectListEpochs, projectId);
+  }
   if (!videoProjectId) {
     for (const key of Object.keys(state.videoProjectDetails)) {
       if (JSON.parse(key)[0] === projectId) delete state.videoProjectDetails[key];
@@ -440,13 +479,31 @@ export function invalidateVideoPlanningScope({
     for (const bucket of [state.scriptsByVideo, state.storyboardsByVideo, state.shotWorkspaces]) {
       for (const key of Object.keys(bucket)) if (JSON.parse(key)[0] === projectId) delete bucket[key];
     }
+    const belongsToProject = (key) => JSON.parse(key)[0] === projectId;
+    retireMatchingScopes(videoProjectDetailLoads, videoProjectDetailEpochs, belongsToProject);
+    retireMatchingScopes(videoScriptLoads, videoScriptEpochs, belongsToProject);
+    retireMatchingScopes(storyboardLoads, storyboardEpochs, belongsToProject);
+    retireMatchingScopes(shotWorkspaceLoads, shotWorkspaceEpochs, belongsToProject);
     return;
   }
   const key = videoKey(projectId, videoProjectId);
-  if (detail) delete state.videoProjectDetails[key];
-  if (scripts) delete state.scriptsByVideo[key];
-  if (storyboard) delete state.storyboardsByVideo[key];
-  if (shotId) delete state.shotWorkspaces[shotKey(projectId, videoProjectId, shotId)];
+  if (detail) {
+    delete state.videoProjectDetails[key];
+    retireScope(videoProjectDetailLoads, videoProjectDetailEpochs, key);
+  }
+  if (scripts) {
+    delete state.scriptsByVideo[key];
+    retireScope(videoScriptLoads, videoScriptEpochs, key);
+  }
+  if (storyboard) {
+    delete state.storyboardsByVideo[key];
+    retireScope(storyboardLoads, storyboardEpochs, key);
+  }
+  if (shotId) {
+    const workspaceKey = shotKey(projectId, videoProjectId, shotId);
+    delete state.shotWorkspaces[workspaceKey];
+    retireScope(shotWorkspaceLoads, shotWorkspaceEpochs, workspaceKey);
+  }
   else if (allShots) {
     for (const workspaceKey of Object.keys(state.shotWorkspaces)) {
       const [candidateProjectId, candidateVideoProjectId] = JSON.parse(workspaceKey);
@@ -454,11 +511,17 @@ export function invalidateVideoPlanningScope({
         delete state.shotWorkspaces[workspaceKey];
       }
     }
+    retireMatchingScopes(shotWorkspaceLoads, shotWorkspaceEpochs, (workspaceKey) => {
+      const [candidateProjectId, candidateVideoProjectId] = JSON.parse(workspaceKey);
+      return candidateProjectId === projectId && candidateVideoProjectId === videoProjectId;
+    });
   }
 }
 
 export function invalidateStoryboardReviewPolicy(projectId, accountId) {
-  delete state.storyboardReviewPoliciesByAccount[accountKey(projectId, accountId)];
+  const key = accountKey(projectId, accountId);
+  delete state.storyboardReviewPoliciesByAccount[key];
+  retireScope(storyboardPolicyLoads, storyboardPolicyEpochs, key);
 }
 
 export function getVideoProjectCacheKey(projectId, videoProjectId) {

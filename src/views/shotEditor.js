@@ -22,6 +22,12 @@ const TRANSITION_LABELS = Object.freeze({
   none: "无转场", cut: "直接切换", fade: "淡入淡出", dissolve: "叠化", wipe: "擦除", match_cut: "匹配切换"
 });
 
+const PRESERVED_VERSION_FIELDS = Object.freeze([
+  "setting", "subject", "composition", "title", "narration", "text", "caption", "overlay",
+  "style", "lighting", "chartSpec", "screenRecording", "uiDemo", "contentKind",
+  "requiresProductUi", "consumerFactSourceId", "modelId", "providerId"
+]);
+
 function selected(value, current) {
   return value === current ? "selected" : "";
 }
@@ -32,35 +38,39 @@ function optionsFor(labels, current) {
 
 function characterChoice(access, selectedIds, primaryCharacterId) {
   const character = access.character || access;
-  const checked = selectedIds.includes(character.id) ? "checked" : "";
+  const isPrimary = character.id === primaryCharacterId;
+  const checked = selectedIds.includes(character.id) || isPrimary ? "checked" : "";
   const source = access.source === "granted" || character.accessSource === "granted" ? "获授权" : "本项目";
   const primary = character.id === primaryCharacterId ? " · 主角色" : "";
-  return `<label class="checkline"><input type="checkbox" name="characterIds" value="${esc(character.id)}" ${checked} /> <span>${esc(character.name || "角色名称不可用")}<small>${source}${primary}</small></span></label>`;
+  return `<label class="checkline"><input type="checkbox" name="characterIds" value="${esc(character.id)}" ${checked} ${isPrimary ? "required data-primary-character" : ""} /> <span>${esc(character.name || "角色名称不可用")}<small>${source}${primary}</small></span></label>`;
 }
 
 function compatibilityState(candidate) {
-  return String(candidate?.compatibility?.validationStatus || candidate?.compatibility?.state
-    || candidate?.compatibility?.compatibilityState || candidate?.compatibilityState
-    || candidate?.confirmationStatus || "").toLowerCase();
+  return String(candidate?.confirmationStatus || candidate?.compatibility?.validationStatus
+    || candidate?.compatibility?.state || candidate?.compatibility?.compatibilityState
+    || candidate?.compatibilityState || "").toLowerCase();
 }
 
 function candidateBlocked(candidate) {
   const state = compatibilityState(candidate);
-  return state === "needs_validation" || state === "needs_reconfirmation" || state === "incompatible";
+  return state === "needs_validation" || state === "incompatible";
 }
 
 function candidateCard(candidate, canEdit) {
+  const state = compatibilityState(candidate);
+  const confirmed = state === "confirmed";
+  const reconfirm = state === "needs_reconfirmation";
   const blocked = candidateBlocked(candidate);
   const score = Number(candidate.score);
   const scoreLabel = Number.isFinite(score) ? `${Math.round(score * 100)}%` : "待评分";
-  const compatibility = blocked
-    ? (compatibilityState(candidate) === "needs_reconfirmation" ? "需要重新确认" : "待验证")
-    : "可确认";
+  const compatibility = confirmed ? "素材已确认"
+    : reconfirm ? "需要重新确认"
+      : blocked ? "待验证" : "可确认";
   return `<article class="asset-candidate">
     <div class="item-top"><div><h3>${esc(candidate.title || "候选素材")}</h3><p class="small muted">匹配度 ${esc(scoreLabel)}</p></div><span class="tag ${blocked ? "gold" : "green"}">${compatibility}</span></div>
     <p class="muted">${esc(candidate.reason || "暂无推荐说明")}</p>
     <p class="small muted">比例 ${esc(candidate.compatibility?.aspectRatio || "待确认")} · ${esc(candidate.assetType || "素材")}</p>
-    ${canEdit ? `<div class="button-row"><button class="secondary small" type="button" data-confirm-candidate="${esc(candidate.id)}" ${blocked ? "disabled" : ""}>确认使用</button></div>` : ""}
+    ${canEdit && !confirmed ? `<div class="button-row"><button class="secondary small" type="button" data-confirm-candidate="${esc(candidate.id)}" ${blocked ? "disabled" : ""}>${reconfirm ? "重新确认素材" : "确认使用"}</button></div>` : ""}
   </article>`;
 }
 
@@ -77,13 +87,41 @@ export function conflictMarkup(message = "内容已被其他成员更新") {
   return `<div class="conflict-notice" role="alert"><span>${esc(message)}</span><button class="secondary small" type="button" data-reload-conflict>重新加载</button></div>`;
 }
 
-export function shotEditorPayload(formData, { videoProjectId, primaryCharacterId, expectedRevision, expectedCurrentVersionId }) {
+function clonedPreservedFields(currentVersion = {}) {
+  return Object.fromEntries(PRESERVED_VERSION_FIELDS.flatMap((field) => Object.hasOwn(currentVersion, field)
+    ? [[field, structuredClone(currentVersion[field])]]
+    : []));
+}
+
+function chartSpecValue(formData, currentVersion) {
+  if (!formData.has("chartSpec")) return currentVersion?.chartSpec;
+  const raw = String(formData.get("chartSpec") || "").trim();
+  if (!raw) return undefined;
+  try {
+    const value = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid");
+    return value;
+  } catch {
+    throw new Error("图表配置必须是有效的 JSON 对象");
+  }
+}
+
+export function shotEditorPayload(formData, {
+  videoProjectId,
+  primaryCharacterId,
+  expectedRevision,
+  expectedCurrentVersionId,
+  currentVersion = {}
+}) {
   const characterIds = [...new Set(formData.getAll("characterIds").map(String).filter(Boolean))];
-  return {
+  if (!characterIds.includes(primaryCharacterId)) throw new Error("主角色为必选角色");
+  const visualType = String(formData.get("visualType") || "");
+  const payload = {
+    ...clonedPreservedFields(currentVersion),
     videoProjectId,
     expectedRevision,
     expectedCurrentVersionId,
-    visualType: String(formData.get("visualType") || ""),
+    visualType,
     durationSeconds: Number(formData.get("durationSeconds")),
     transition: String(formData.get("transition") || "cut"),
     description: String(formData.get("description") || "").trim(),
@@ -99,9 +137,18 @@ export function shotEditorPayload(formData, { videoProjectId, primaryCharacterId
     },
     characterBindings: characterIds.map((characterId) => ({
       characterId,
-      role: characterId === primaryCharacterId ? "primary" : "supporting"
+      role: characterId === primaryCharacterId ? "primary" : `supporting_${characterId}`
     }))
   };
+  if (visualType === "chart") {
+    payload.consumerFactSourceId = String(formData.get("consumerFactSourceId") || currentVersion.consumerFactSourceId || "").trim();
+    const chartSpec = chartSpecValue(formData, currentVersion);
+    if (chartSpec !== undefined) payload.chartSpec = chartSpec;
+  } else {
+    delete payload.consumerFactSourceId;
+    delete payload.chartSpec;
+  }
+  return payload;
 }
 
 export function shotEditorMarkup({
@@ -111,12 +158,17 @@ export function shotEditorMarkup({
   versions = [],
   candidates = [],
   requirements = [],
+  consumerFactSources = [],
   primaryCharacterId = "",
   canEdit = false,
   conflict = ""
 } = {}) {
   const version = shot?.currentVersion || {};
-  const selectedCharacters = version.characterIds || [];
+  const selectedCharacters = [...new Set([...(version.characterIds || []), primaryCharacterId].filter(Boolean))];
+  const chartSources = consumerFactSources || [];
+  const chartSpec = version.chartSpec && typeof version.chartSpec === "object"
+    ? JSON.stringify(version.chartSpec, null, 2)
+    : "";
   return `<div class="shot-editor stack">
     <div class="row"><div><p class="eyebrow">镜头工作台</p><h2>${esc(version.scene || version.title || `镜头 ${shot?.sequence || ""}`)}</h2><p class="small muted">保存修改、重新策划和恢复旧版都会生成新的不可变版本。</p></div><span class="tag blue">版本 ${esc(version.version || "-")}</span></div>
     ${conflict ? conflictMarkup(conflict) : `<div id="shotEditorMessage" class="small muted" role="status"></div>`}
@@ -133,6 +185,10 @@ export function shotEditorMarkup({
       <label class="wide">台词<textarea name="dialogue">${esc(version.dialogue || "")}</textarea></label>
       <label class="wide">旁白<textarea name="voiceover">${esc(version.voiceover || "")}</textarea></label>
       <label class="wide">屏幕文字<textarea name="onScreenText">${esc(version.onScreenText || "")}</textarea></label>
+      <fieldset class="field-group wide" data-chart-fields ${version.visualType === "chart" ? "" : "hidden"}><legend>图表事实来源</legend>
+        <label>事实来源<select name="consumerFactSourceId" ${version.visualType === "chart" ? "required" : ""}><option value="">请选择本项目有效事实来源</option>${chartSources.map((source) => `<option value="${esc(source.id)}" ${selected(source.id, version.consumerFactSourceId)}>${esc(source.title || source.name || source.label || "未命名事实来源")}</option>`).join("")}</select></label>
+        <label class="wide">图表配置（JSON）<textarea name="chartSpec">${esc(chartSpec)}</textarea></label>
+      </fieldset>
       <fieldset class="field-group wide"><legend>本镜头角色（仅显示当前账号已授权角色）</legend><div class="character-choice-grid">${characters.length ? characters.map((access) => characterChoice(access, selectedCharacters, primaryCharacterId)).join("") : `<div class="empty">当前账号没有可用角色，请先检查角色授权。</div>`}</div></fieldset>
       ${canEdit ? `<button class="primary wide" type="submit">保存为新版本</button>` : ""}
     </form>
@@ -157,14 +213,32 @@ export function shotEditorMarkup({
 
 export function renderShotEditor(root, options = {}) {
   root.innerHTML = shotEditorMarkup(options);
+  const primaryChoice = root.querySelector("[data-primary-character]");
+  primaryChoice?.addEventListener("change", () => { primaryChoice.checked = true; });
+  const visualType = root.querySelector('[name="visualType"]');
+  const chartFields = root.querySelector("[data-chart-fields]");
+  const chartSource = root.querySelector('[name="consumerFactSourceId"]');
+  const syncChartFields = () => {
+    const active = visualType?.value === "chart";
+    if (chartFields) chartFields.hidden = !active;
+    if (chartSource) chartSource.required = active;
+  };
+  visualType?.addEventListener("change", syncChartFields);
+  syncChartFields();
   root.querySelector("#shotEditForm")?.addEventListener("submit", (event) => {
     event.preventDefault();
-    options.onSave?.(shotEditorPayload(new FormData(event.currentTarget), {
-      videoProjectId: options.videoProjectId,
-      primaryCharacterId: options.primaryCharacterId,
-      expectedRevision: options.storyboardRevision,
-      expectedCurrentVersionId: options.shot?.currentVersionId
-    }));
+    try {
+      options.onSave?.(shotEditorPayload(new FormData(event.currentTarget), {
+        videoProjectId: options.videoProjectId,
+        primaryCharacterId: options.primaryCharacterId,
+        expectedRevision: options.storyboardRevision,
+        expectedCurrentVersionId: options.shot?.currentVersionId,
+        currentVersion: options.shot?.currentVersion || {}
+      }));
+    } catch (error) {
+      const message = root.querySelector("#shotEditorMessage");
+      if (message) message.textContent = error.message;
+    }
   });
   $all("[data-rollback-shot-version]", root).forEach((button) => button.addEventListener("click", () => options.onRollback?.(button.dataset.rollbackShotVersion)));
   $all("[data-confirm-candidate]", root).forEach((button) => button.addEventListener("click", () => options.onConfirmCandidate?.(button.dataset.confirmCandidate)));
