@@ -3,6 +3,7 @@ import { api, currentProject, getCharacterSessionGeneration, isSuperAdmin, loadP
 import { renderProjectAccounts } from "./projectAccounts.js";
 import { renderProjectAiConfig } from "./projectAiConfig.js";
 import { renderProjectCharacters } from "./projectCharacters.js";
+import { renderVideoProjects } from "./videoProjects.js";
 
 const TABS = [
   ["overview", "概览"],
@@ -13,6 +14,7 @@ const TABS = [
   ["characters", "角色中心"],
   ["accounts", "平台账号"],
   ["ai-config", "AI配置"],
+  ["video-planning", "视频策划"],
   ["ingest", "数据接口"]
 ];
 
@@ -21,6 +23,10 @@ let editingTopicId = null;
 let editingKnowledgeId = null;
 const projectAiLoads = new Map();
 const projectCharacterLoads = new Map();
+
+export function projectTabDefinitions({ superAdmin = isSuperAdmin() } = {}) {
+  return TABS.filter(([id]) => id !== "ingest" || superAdmin).map((item) => [...item]);
+}
 
 export function ensureProjectAiData(projectId, loader = loadProjectAiData) {
   if (state.projectAiConfigs[projectId]) return Promise.resolve(state.projectAiConfigs[projectId]);
@@ -105,7 +111,7 @@ export function renderProjectSpace(root, { projectAiLoader = loadProjectAiData, 
   }
 
   // 数据接口 tab 只给超级管理员（密钥管理属于配置动作）。
-  const tabs = TABS.filter(([id]) => id !== "ingest" || isSuperAdmin());
+  const tabs = projectTabDefinitions();
   if (!tabs.some(([id]) => id === activeTab)) activeTab = "overview";
 
   root.innerHTML = `
@@ -121,15 +127,15 @@ export function renderProjectSpace(root, { projectAiLoader = loadProjectAiData, 
   }));
 
   const tabRoot = root.querySelector("#projectTabRoot");
-  if (["accounts", "ai-config"].includes(activeTab) && !state.projectAiConfigs[project.id]) {
+  if (["accounts", "ai-config", "video-planning"].includes(activeTab) && !state.projectAiConfigs[project.id]) {
     const entry = projectAiLoads.get(project.id);
     if (!entry || entry.status === "loaded") {
       ensureProjectAiData(project.id, projectAiLoader)
         .then(() => {
-          if (currentProject()?.id === project.id && ["accounts", "ai-config"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
+          if (currentProject()?.id === project.id && ["accounts", "ai-config", "video-planning"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
         })
         .catch(() => {
-          if (currentProject()?.id === project.id && ["accounts", "ai-config"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
+          if (currentProject()?.id === project.id && ["accounts", "ai-config", "video-planning"].includes(activeTab)) renderProjectSpace(root, { projectAiLoader });
         });
     }
     renderProjectAiLoading(tabRoot, project, projectAiLoader);
@@ -157,6 +163,7 @@ export function renderProjectSpace(root, { projectAiLoader = loadProjectAiData, 
   else if (activeTab === "characters") renderProjectCharacters(tabRoot, project);
   else if (activeTab === "accounts") renderProjectAccounts(tabRoot, project);
   else if (activeTab === "ai-config") renderProjectAiConfig(tabRoot, project);
+  else if (activeTab === "video-planning") renderVideoProjects(tabRoot, project);
   else if (activeTab === "ingest") renderIngest(tabRoot, project);
 }
 
