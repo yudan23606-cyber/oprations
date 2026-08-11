@@ -5,6 +5,7 @@ const VISUAL_IDENTITY_FIELDS = [
   "personalityStyle", "visualStyle", "defaultSceneStyle"
 ];
 const VOICE_CONFIG_FIELDS = ["provider", "voiceId", "style", "speed", "pitch", "emotion"];
+const MIN_SENSITIVE_PRIMITIVE_LENGTH = 4;
 
 function normalizedKey(key) {
   return String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -24,13 +25,28 @@ function unsafeString(value) {
 function sensitiveField(key) {
   const normalized = normalizedKey(key);
   return isSensitiveKey(key) || normalized.includes("credential") || normalized.includes("token")
-    || normalized.includes("path") || normalized.includes("bytes") || normalized === "data";
+    || normalized.includes("path") || normalized.includes("bytes") || normalized === "data"
+    || normalized === "pin" || normalized.endsWith("pincode")
+    || normalized === "otp" || normalized.endsWith("otpcode");
+}
+
+function collectSensitivePrimitive(value, collected) {
+  let text;
+  if (typeof value === "string") text = value;
+  else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
+  else if (typeof value === "bigint" || typeof value === "boolean") text = String(value);
+  else return false;
+  const trimmed = text.trim();
+  if (trimmed.length < MIN_SENSITIVE_PRIMITIVE_LENGTH) return true;
+  collected.add(trimmed);
+  if (text !== trimmed) collected.add(text);
+  return true;
 }
 
 function collectSensitiveStrings(value, key = "", collected = new Set(), underSensitiveKey = false) {
   const sensitive = underSensitiveKey || sensitiveField(key);
-  if (typeof value === "string") {
-    if (sensitive && value) collected.add(value);
+  if (["string", "number", "bigint", "boolean"].includes(typeof value)) {
+    if (sensitive) collectSensitivePrimitive(value, collected);
     return collected;
   }
   if (!value || typeof value !== "object" || Buffer.isBuffer(value)
@@ -55,7 +71,8 @@ function sanitizeSnapshotString(value, sensitiveStrings) {
     .replace(/\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/gi, "[redacted]")
     .replace(/\bbearer\s+\S+/gi, "[redacted]")
     .replace(/\b[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/gi, "[redacted]")
-    .replace(/(?:[a-z]:[\\/]|[/\\]{1,2})[^\s"'<>]+/gi, "[redacted]")
+    .replace(/\b[a-z]:[\\/][^\s"'<>]+/gi, "[redacted]")
+    .replace(/(^|[^a-z0-9])[/\\]{1,2}[^\s"'<>]+/gi, "$1[redacted]")
     .replace(/\b[^\s"'<>:]+[\\/][^\s"'<>]+\.[a-z0-9]{1,8}\b/gi, "[redacted]");
   return unsafeString(text) ? undefined : text;
 }

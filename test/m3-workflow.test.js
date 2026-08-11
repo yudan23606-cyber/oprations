@@ -356,6 +356,30 @@ test("workflow instruction projection removes sensitive field values wherever th
   assert.ok(projected.instructions.constraints.every((item) => item.length <= 500));
 });
 
+test("workflow instruction projection removes sensitive primitive representations without erasing short ordinary numbers", () => {
+  const projected = sanitizeStoryboardJobInput("video.script.generate", {
+    instructions: {
+      note: "Plan for 2026 in 60 seconds; keep modes 1/0; hide 123456789, 987654321, 24682468, true, 6.02214076e+23 and 00123456",
+      constraints: ["Never expose 123456789", "Never expose 987654321", "Keep the year 2026"],
+      keywords: ["2026", "123456789", "00123456"],
+      pin: "00123456",
+      otp: 24682468,
+      accountSecret: 6.02214076e23,
+      featureSecret: true,
+      credentials: {
+        tokens: [123456789, 987654321n],
+        shortCodes: [1, 0]
+      }
+    }
+  });
+
+  const serialized = JSON.stringify(projected);
+  assert.match(serialized, /2026/);
+  assert.match(serialized, /60 seconds/);
+  assert.match(serialized, /modes 1\/0/);
+  assert.doesNotMatch(serialized, /123456789|987654321|24682468|\btrue\b|6\.02214076e\+23|00123456/);
+});
+
 test("legacy and scheduler deliveries preserve their queue-time execution intent", () => {
   const legacyDb = fixtureDb();
   delete legacyDb.workflows[0].m3;
@@ -650,10 +674,11 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
 
   const run = await request(baseUrl, "POST", `/api/workflows/${created.body.item.id}/run`, seed.token, {
     instructions: {
-      note: "Keep the approved exhibition angle and omit LEAKED-API-KEY",
-      constraints: ["Keep claims grounded", "Omit LEAKED-TOKEN"],
+      note: "Keep the approved exhibition angle for 2026 and omit LEAKED-API-KEY plus 123456789",
+      constraints: ["Keep claims grounded for 60 seconds", "Omit LEAKED-TOKEN and 123456789"],
+      keywords: ["2026", "123456789"],
       apiKey: "LEAKED-API-KEY",
-      nested: { token: "LEAKED-TOKEN" }
+      nested: { token: "LEAKED-TOKEN", credentials: { otp: 123456789 } }
     }
   });
   assert.equal(run.status, 202);
@@ -667,11 +692,14 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.match(wrapper.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
   assert.deepEqual(wrapper.payload.storyboardInput, {
     instructions: {
-      note: "Keep the approved exhibition angle and omit [redacted]",
-      constraints: ["Keep claims grounded", "Omit [redacted]"]
+      note: "Keep the approved exhibition angle for 2026 and omit [redacted] plus [redacted]",
+      constraints: ["Keep claims grounded for 60 seconds", "Omit [redacted] and [redacted]"],
+      keywords: ["2026", "[redacted]"]
     }
   });
-  assert.doesNotMatch(JSON.stringify(wrapper), /LEAKED-API-KEY|LEAKED-TOKEN/);
+  assert.match(JSON.stringify(wrapper), /2026/);
+  assert.match(JSON.stringify(wrapper), /60 seconds/);
+  assert.doesNotMatch(JSON.stringify(wrapper), /LEAKED-API-KEY|LEAKED-TOKEN|123456789/);
   const publicJob = await request(baseUrl, "GET", `/api/jobs/${run.body.jobId}`, seed.token);
   assert.equal(publicJob.status, 200);
   assert.equal(Object.hasOwn(publicJob.body.job, "payload"), false);

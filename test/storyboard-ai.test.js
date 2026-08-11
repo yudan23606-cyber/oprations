@@ -760,6 +760,44 @@ test("provider prompts remove sensitive instruction values repeated inside allow
   assert.doesNotMatch(JSON.stringify(db.aiExecutionLogs), /LEAKED-INSTRUCTION/);
 });
 
+test("provider prompts remove numeric, bigint, boolean, scientific, and leading-zero secrets without erasing ordinary numbers", async () => {
+  const db = executionDb();
+  let request;
+  await executeStoryboardNode(
+    db,
+    executionContext(db),
+    "video_script",
+    {
+      instructions: {
+        note: "Plan for 2026 in 60 seconds; keep modes 1/0; hide 123456789, 987654321, 24682468, true, 6.02214076e+23 and 00123456",
+        constraints: ["Never expose 123456789", "Never expose true", "Keep 2026 factual"],
+        keywords: ["museum", "987654321", "00123456"],
+        pin: "00123456",
+        otp: 24682468,
+        accountSecret: 6.02214076e23,
+        featureSecret: true,
+        credentials: {
+          tokens: [123456789, 987654321n],
+          shortCodes: [1, 0]
+        }
+      }
+    },
+    async (_model, providerRequest) => {
+      request = structuredClone(providerRequest);
+      return { output: industryOutput("video_script") };
+    }
+  );
+
+  const serialized = request.userPrompt;
+  assert.match(serialized, /2026/);
+  assert.match(serialized, /60 seconds/);
+  assert.match(serialized, /modes 1\/0/);
+  assert.doesNotMatch(serialized, /123456789|987654321|24682468|\btrue\b|6\.02214076e\+23|00123456/);
+  const serializedLogs = JSON.stringify(db.aiExecutionLogs);
+  assert.doesNotMatch(serializedLogs, /123456789|987654321|24682468|6\.02214076e\+23|00123456/);
+  assert.doesNotMatch(serializedLogs, /Never expose true|hide [^"\\]*\btrue\b/i);
+});
+
 test("rejects a node-selected model with the wrong capability before provider invocation", async () => {
   const db = executionDb();
   db.workflows[0].nodeAiConfig.storyboard_review = {
