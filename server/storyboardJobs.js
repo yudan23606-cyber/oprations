@@ -3,6 +3,7 @@ const crypto = require("node:crypto");
 const { id } = require("./id");
 const { listAvailableCharacters, resolveCharacterAccess } = require("./characterAccess");
 const { listCharacterReferences } = require("./characterReferences");
+const { sanitizeSnapshotValue } = require("./characterSnapshot");
 const { isEnabledStatus } = require("./lifecycle");
 const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
 const {
@@ -199,12 +200,15 @@ function safeInstructions(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const safe = {};
   for (const field of INSTRUCTION_STRING_FIELDS) {
-    if (typeof value[field] === "string") safe[field] = value[field].slice(0, 2000);
+    if (typeof value[field] !== "string") continue;
+    const sanitized = sanitizeSnapshotValue(value[field].slice(0, 2000));
+    if (typeof sanitized === "string") safe[field] = sanitized;
   }
   for (const field of INSTRUCTION_LIST_FIELDS) {
     if (!Array.isArray(value[field])) continue;
     safe[field] = value[field].filter((item) => typeof item === "string").slice(0, 20)
-      .map((item) => item.slice(0, 500));
+      .map((item) => sanitizeSnapshotValue(item.slice(0, 500)))
+      .filter((item) => typeof item === "string");
   }
   return safe;
 }
@@ -1461,6 +1465,7 @@ module.exports = {
   STORYBOARD_JOB_TYPES,
   ALLOWED_STATUS_TRANSITIONS,
   transitionVideoProjectStatus,
+  sanitizeStoryboardJobInput: safeJobInput,
   queueStoryboardJob,
   processStoryboardJob,
   registerStoryboardJobHandlers,

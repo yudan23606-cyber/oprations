@@ -24,10 +24,12 @@ const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
 const { handleCharacterRoutes } = require("./routes/characterRoutes");
 const { handleStoryboardRoutes } = require("./routes/storyboardRoutes");
 const {
+  M3_WORKFLOW_RUN_JOB_TYPE,
   M3_WORKFLOW_NODES,
+  buildWorkflowRunDelivery,
+  executeM3WorkflowDelivery,
   executeWorkflowNode,
   normalizeM3WorkflowConfiguration,
-  queueM3WorkflowRun,
   resolveWorkflowAccounts,
   validateM3WorkflowActorAccount,
   validateM3WorkflowRuntime,
@@ -412,7 +414,7 @@ async function route(req, res, cors) {
       return;
     }
     sendJson(res, 200, {
-      job: STORYBOARD_JOB_TYPES.includes(job.type) ? storyboardJobDto(job) : job
+      job: STORYBOARD_JOB_TYPES.includes(job.type) ? storyboardJobDto(job) : jobs.workflowJobDto(job)
     }, cors);
     return;
   }
@@ -991,6 +993,9 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
     if (collection === "workflows") {
       const workflowDb = readDatabase();
       const existing = workflowDb.workflows.find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
+      if (existing?.m3?.enabled === true) {
+        validateM3WorkflowActorAccount(workflowDb, existing, user);
+      }
       const requestedCharacterUpdate = Object.hasOwn(body, "characterId");
       delete body.characterSnapshot;
       delete body.promptSnapshot;
@@ -1036,6 +1041,9 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
       let commitBody = body;
       if (collection === "workflows") {
         commitBody = structuredClone(body);
+        if (row.m3?.enabled === true) {
+          validateM3WorkflowActorAccount(db, row, user);
+        }
         if (Array.isArray(commitBody.platformAccountIds)) {
           const resolved = resolveWorkflowAccounts(db, projectId, commitBody.platformAccountIds);
           commitBody.platformAccountIds = resolved.platformAccountIds;
@@ -1119,19 +1127,15 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
     );
   }
 
-  const job = jobs.createJob({
-    type: isM3Workflow ? "workflow.run" : workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
-    projectId: workflow.projectId,
-    payload: {
-      workflowId,
-      platforms: body.platforms,
-      userId: user.id,
-      reviewerName: user.name,
-      ...(isM3Workflow && body.videoProjectId ? { videoProjectId: body.videoProjectId } : {}),
-      ...(isM3Workflow && body.jobType ? { storyboardJobType: body.jobType } : {}),
-      ...(isM3Workflow && body.instructions ? { storyboardInstructions: body.instructions } : {})
-    }
-  });
+  const job = jobs.createJob(buildWorkflowRunDelivery(db, workflow, {
+    platforms: body.platforms,
+    userId: user.id,
+    reviewerName: user.name,
+    videoProjectId: body.videoProjectId,
+    jobType: body.jobType,
+    shotId: body.shotId,
+    instructions: body.instructions
+  }, user));
 
   if (!isM3Workflow) transaction((nextDb) => {
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
@@ -1147,22 +1151,15 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
 }
 
 jobs.registerHandler("workflow.run", async (job, reportProgress) => {
+  if (job.payload?.executionMode && job.payload.executionMode !== "legacy") {
+    throw new Error("Queued workflow delivery intent is invalid");
+  }
   const { workflowId } = job.payload;
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
-  if (workflow.m3?.enabled === true) {
-    return transaction((nextDb) => {
-      const liveWorkflow = nextDb.workflows.find((item) => item.id === workflowId
-        && item.projectId === workflow.projectId);
-      if (!liveWorkflow) throw new Error("工作流不存在");
-      return queueM3WorkflowRun(nextDb, liveWorkflow, {
-        workflowRunId: job.id,
-        videoProjectId: job.payload.videoProjectId || undefined,
-        jobType: job.payload.storyboardJobType || "video.script.generate",
-        instructions: job.payload.storyboardInstructions || undefined
-      }, { id: job.payload.userId });
-    });
+  if (!job.payload?.executionMode && workflow.m3?.enabled === true) {
+    throw new Error("Queued workflow delivery intent is ambiguous");
   }
   validateWorkflowExecutionAccounts(db, workflow);
   validateWorkflowExecutionCharacter(
@@ -1378,6 +1375,10 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
 
   return { generatedContentIds, failures, runId: run.id };
 });
+
+jobs.registerHandler(M3_WORKFLOW_RUN_JOB_TYPE, async (job) => transaction((db) => (
+  executeM3WorkflowDelivery(db, job)
+)));
 
 registerStoryboardJobHandlers(jobs);
 

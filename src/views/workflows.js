@@ -32,11 +32,19 @@ export function selectableWorkflowAccounts(project, accounts = [], access = unde
     && canOperateAccount(project, account, access));
 }
 
-function nodeModelSelector(nodeKey, label, capability) {
-  const models = state.aiModels.filter((model) => {
-    const enabled = model.status == null || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
-    return enabled && Array.isArray(model.capabilities) && model.capabilities.includes(capability);
+export function compatibleM3Models(models, capability) {
+  return models.filter((model) => {
+    const enabled = model.status == null
+      || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
+    const compatible = Array.isArray(model.capabilities)
+      ? model.capabilities.includes(capability)
+      : model.capabilities?.[capability] === true;
+    return enabled && compatible;
   });
+}
+
+function nodeModelSelector(nodeKey, label, capability) {
+  const models = compatibleM3Models(state.aiModels, capability);
   return `<label>${label}<select name="${nodeKey}ModelId" data-capability="${capability}">
     <option value="">继承账号/项目默认模型</option>
     ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.displayName || model.modelName || model.id)}</option>`).join("")}
@@ -44,10 +52,7 @@ function nodeModelSelector(nodeKey, label, capability) {
 }
 
 function m3NodeModelSelector(nodeKey, spec, config = {}) {
-  const models = state.aiModels.filter((model) => {
-    const enabled = model.status == null || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
-    return enabled && Array.isArray(model.capabilities) && model.capabilities.includes(spec.capability);
-  });
+  const models = compatibleM3Models(state.aiModels, spec.capability);
   const options = (selectedId) => [
     '<option value="">继承账号、项目或系统默认模型</option>',
     ...models.map((model) => `<option value="${esc(model.id)}" ${model.id === selectedId ? "selected" : ""}>${esc(model.displayName || model.modelName || model.id)}</option>`)

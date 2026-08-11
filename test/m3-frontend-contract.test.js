@@ -875,3 +875,15 @@ test("workflow M3 account choices exclude accounts the current member cannot ope
 
   assert.deepEqual(selected.map((item) => item.id), ["allowed"]);
 });
+
+test("workflow M3 selectors accept both array and legacy capability-object models", async () => {
+  const { compatibleM3Models } = await importBrowserModule("src/views/workflows.js");
+  const models = [
+    { id: "array", status: "active", capabilities: ["review"] },
+    { id: "legacy", status: "enabled", capabilities: { review: true } },
+    { id: "wrong", status: "active", capabilities: { text_generation: true } },
+    { id: "disabled", status: "disabled", capabilities: { review: true } }
+  ];
+
+  assert.deepEqual(compatibleM3Models(models, "review").map((item) => item.id), ["array", "legacy"]);
+});

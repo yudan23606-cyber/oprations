@@ -6,11 +6,16 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const {
+  M3_WORKFLOW_RUN_JOB_TYPE,
   M3_WORKFLOW_NODES,
+  buildWorkflowRunDelivery,
+  executeM3WorkflowDelivery,
   normalizeM3WorkflowConfiguration,
   queueM3WorkflowRun,
   validateM3WorkflowRuntime
 } = require("../server/workflowAi");
+const { workflowJobDto } = require("../server/jobs");
+const { checkSchedules } = require("../server/scheduler");
 const { processStoryboardJob, queueStoryboardJob } = require("../server/storyboardJobs");
 const { ROLES } = require("../server/permissions");
 const { createTempDataDir } = require("./helpers/temp-db");
@@ -186,15 +191,26 @@ function httpSeed() {
   const now = "2026-08-11T00:00:00.000Z";
   const token = "m3-workflow-token";
   const enabled = db.users[0].status;
+  const memberToken = "m3-workflow-member-token";
   db.users = [{
     id: actor.id, name: "Operator", phone: "m3-workflow", passwordHash: hashPassword("password"),
     role: actor.role, status: enabled, createdAt: now
+  }, {
+    id: "member-without-account", name: "Member", phone: "m3-workflow-member",
+    passwordHash: hashPassword("password"), role: actor.role, status: enabled, createdAt: now
   }];
-  db.sessions = [{ id: "session-m3-workflow", token, userId: actor.id, expiresAt: "2999-01-01T00:00:00.000Z" }];
+  db.sessions = [
+    { id: "session-m3-workflow", token, userId: actor.id, expiresAt: "2999-01-01T00:00:00.000Z" },
+    { id: "session-m3-workflow-member", token: memberToken, userId: "member-without-account", expiresAt: "2999-01-01T00:00:00.000Z" }
+  ];
   db.projects = [{ id: "project-a", ownerId: actor.id, name: "Culture project", status: "active" }];
-  db.projectMembers = [{ projectId: "project-a", userId: actor.id, role: "operator", permissions: [] }];
+  db.projectMembers = [
+    { projectId: "project-a", userId: actor.id, role: "operator", permissions: [] },
+    { projectId: "project-a", userId: "member-without-account", role: "operator", permissions: [] }
+  ];
   db.platformAccounts = [{
-    id: "account-a", projectId: "project-a", platform: "douyin", accountName: "Culture account", status: "active"
+    id: "account-a", projectId: "project-a", platform: "douyin", accountName: "Culture account",
+    status: "active", operatorUserIds: [actor.id]
   }];
   db.characters = [{
     id: "character-primary", projectId: "project-a", ownerAccountId: "account-a", name: "Culture host",
@@ -210,7 +226,7 @@ function httpSeed() {
     model(`${nodeType}-primary`, capability), model(`${nodeType}-fallback`, capability)
   ]);
   db.topics = [{ id: "topic-a", projectId: "project-a", title: "Summer exhibition guide", status: "active" }];
-  return { db, token };
+  return { db, token, memberToken };
 }
 
 test("legacy workflows without M3 fields remain byte-compatible", () => {
@@ -272,6 +288,99 @@ test("validates primary and fallback models for all six stable M3 node IDs", () 
     () => normalizeM3WorkflowConfiguration(db, db.workflows[0]),
     /capability|support/i
   );
+});
+
+test("queued M3 delivery keeps an immutable mode and snapshot and fails closed after disable", () => {
+  const db = fixtureDb();
+  const descriptor = buildWorkflowRunDelivery(db, db.workflows[0], {
+    userId: actor.id,
+    reviewerName: "Operator",
+    instructions: { note: "Use the approved angle", apiKey: "must-not-persist" }
+  }, actor);
+  assert.equal(descriptor.type, M3_WORKFLOW_RUN_JOB_TYPE);
+  assert.equal(descriptor.payload.executionMode, "m3");
+  assert.match(descriptor.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
+  assert.deepEqual(descriptor.payload.storyboardInput, {
+    instructions: { note: "Use the approved angle" }
+  });
+  assert.equal(JSON.stringify(descriptor).includes("must-not-persist"), false);
+
+  db.workflows[0].m3.enabled = false;
+  assert.throws(
+    () => executeM3WorkflowDelivery(db, {
+      id: "queued-m3-wrapper",
+      projectId: "project-a",
+      ...descriptor
+    }),
+    /disabled|enabled|snapshot|M3/i
+  );
+  assert.equal(db.videoProjects.length, 0);
+  assert.equal(db.materialPacks?.length || 0, 0);
+  assert.equal(db.jobs.length, 0);
+  assert.equal(db.aiExecutionLogs.length, 0);
+});
+
+test("legacy and scheduler deliveries preserve their queue-time execution intent", () => {
+  const legacyDb = fixtureDb();
+  delete legacyDb.workflows[0].m3;
+  const legacy = buildWorkflowRunDelivery(legacyDb, legacyDb.workflows[0], {
+    userId: actor.id,
+    reviewerName: "Operator"
+  }, actor);
+  assert.equal(legacy.type, "workflow.run");
+  assert.equal(legacy.payload.executionMode, "legacy");
+  assert.equal(Object.hasOwn(legacy.payload, "m3SnapshotId"), false);
+
+  const scheduledDb = fixtureDb();
+  scheduledDb.workflows[0].trigger = "* * * * *";
+  scheduledDb.workflows[0].ownerId = actor.id;
+  const scheduled = checkSchedules(new Date("2026-08-11T08:30:00.000Z"), {
+    readDatabase: () => scheduledDb,
+    transaction: (mutator) => mutator(scheduledDb),
+    createJob: (job) => job,
+    logFailure: () => { throw new Error("M3 schedule must not fail"); }
+  });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].type, M3_WORKFLOW_RUN_JOB_TYPE);
+  assert.equal(scheduled[0].payload.executionMode, "m3");
+  assert.match(scheduled[0].payload.m3SnapshotId, /^[a-f0-9]{64}$/);
+});
+
+test("generic workflow job DTO is closed and recursively hides payloads, prompts, paths, instructions, and raw errors", () => {
+  const dto = workflowJobDto({
+    id: "job-safe",
+    type: "m3.workflow.run",
+    projectId: "project-a",
+    payload: {
+      workflowId: "workflow-a",
+      instructions: { note: "private", nested: { token: "LEAKED-TOKEN" } },
+      prompt: "private prompt",
+      sourcePath: "C:\\secret\\input.txt"
+    },
+    status: "FAILED",
+    progress: { done: 1, total: 2, prompt: "private" },
+    error: "raw provider failure at C:\\secret\\input.txt",
+    result: {
+      workflowRunId: "run-safe",
+      videoProjectIds: ["video-safe"],
+      prompt: "private result prompt",
+      nested: { token: "LEAKED-TOKEN" }
+    },
+    createdAt: "2026-08-11T00:00:00.000Z",
+    updatedAt: "2026-08-11T00:00:01.000Z"
+  });
+  assert.deepEqual(dto, {
+    id: "job-safe",
+    type: "m3.workflow.run",
+    projectId: "project-a",
+    status: "FAILED",
+    progress: { done: 1, total: 2 },
+    result: { workflowRunId: "run-safe", videoProjectIds: ["video-safe"] },
+    error: "Workflow job failed safely.",
+    createdAt: "2026-08-11T00:00:00.000Z",
+    updatedAt: "2026-08-11T00:00:01.000Z"
+  });
+  assert.doesNotMatch(JSON.stringify(dto), /LEAKED|prompt|instructions|secret|input\.txt|raw provider/i);
 });
 
 test("rejects malformed account, platform, role, duration, and review-policy relationships", () => {
@@ -503,15 +612,73 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   const afterMalformed = JSON.parse(fs.readFileSync(dataFile, "utf8"));
   assert.deepEqual(afterMalformed.workflows.find((item) => item.id === created.body.item.id).targetPlatforms, ["douyin"]);
 
-  const run = await request(baseUrl, "POST", `/api/workflows/${created.body.item.id}/run`, seed.token, {});
+  const run = await request(baseUrl, "POST", `/api/workflows/${created.body.item.id}/run`, seed.token, {
+    instructions: {
+      note: "Keep the approved exhibition angle",
+      apiKey: "LEAKED-API-KEY",
+      nested: { token: "LEAKED-TOKEN" }
+    }
+  });
   assert.equal(run.status, 202);
   const persisted = await waitForPersisted(dataFile, (db) => db.videoProjects.length === 1
     && db.jobs.some((item) => item.type === "video.script.generate"));
+  const wrapper = persisted.jobs.find((item) => item.id === run.body.jobId);
   const video = persisted.videoProjects[0];
   const storyboardJob = persisted.jobs.find((item) => item.type === "video.script.generate");
+  assert.equal(wrapper.type, M3_WORKFLOW_RUN_JOB_TYPE);
+  assert.equal(wrapper.payload.executionMode, "m3");
+  assert.match(wrapper.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
+  assert.deepEqual(wrapper.payload.storyboardInput, {
+    instructions: { note: "Keep the approved exhibition angle" }
+  });
+  assert.doesNotMatch(JSON.stringify(wrapper), /LEAKED-API-KEY|LEAKED-TOKEN/);
+  const publicJob = await request(baseUrl, "GET", `/api/jobs/${run.body.jobId}`, seed.token);
+  assert.equal(publicJob.status, 200);
+  assert.equal(Object.hasOwn(publicJob.body.job, "payload"), false);
+  assert.doesNotMatch(
+    JSON.stringify(publicJob.body.job),
+    /LEAKED|prompt|instructions|sourcePath|raw provider/i
+  );
   assert.equal(video.workflowId, created.body.item.id);
   assert.equal(video.platformAccountId, "account-a");
   assert.equal(video.primaryCharacterId, "character-primary");
   assert.equal(storyboardJob.videoProjectId, video.id);
   assert.equal(persisted.contentItems.length, 0);
+});
+
+test("HTTP workflow PATCH requires authority over the currently bound M3 account before disable", async (t) => {
+  const temp = createTempDataDir();
+  const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
+  const seed = httpSeed();
+  seed.db.workflows = [{ ...fixtureDb().workflows[0], ownerId: actor.id }];
+  fs.writeFileSync(dataFile, JSON.stringify(seed.db));
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.resolve(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    temp.cleanup();
+  });
+  await waitForServer(baseUrl, child).catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
+
+  const denied = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/workflows/workflow-a",
+    seed.memberToken,
+    { m3: { enabled: false } }
+  );
+  assert.equal(denied.status, 403);
+  const persisted = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+  assert.equal(persisted.workflows.find((item) => item.id === "workflow-a").m3.enabled, true);
 });

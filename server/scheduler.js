@@ -1,6 +1,10 @@
 const { readDatabase, transaction } = require("./db");
 const jobs = require("./jobs");
-const { validateWorkflowExecutionAccounts } = require("./workflowAi");
+const {
+  buildWorkflowRunDelivery,
+  validateM3WorkflowRuntime,
+  validateWorkflowExecutionAccounts
+} = require("./workflowAi");
 const { validateWorkflowExecutionCharacter } = require("./characterPrompt");
 const {
   STORYBOARD_JOB_TYPES,
@@ -80,16 +84,24 @@ function checkSchedules(now = new Date(), dependencies = {}) {
         const nextWorkflow = nextDb.workflows.find((item) => item?.id === workflow.id);
         if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
       });
-      created.push(createJob({
-        type: "workflow.run",
-        projectId: workflow.projectId,
-        payload: {
-          workflowId: workflow.id,
-          platforms: workflow.targetPlatforms,
-          userId: workflow.ownerId || "",
-          reviewerName: "定时任务"
-        }
-      }));
+      const delivery = workflow.m3?.enabled === true
+        ? buildWorkflowRunDelivery(db, workflow, {
+            platforms: workflow.targetPlatforms,
+            userId: workflow.ownerId || "",
+            reviewerName: "定时任务"
+          }, { id: workflow.ownerId || "" })
+        : {
+            type: "workflow.run",
+            projectId: workflow.projectId,
+            payload: {
+              executionMode: "legacy",
+              workflowId: workflow.id,
+              platforms: workflow.targetPlatforms,
+              userId: workflow.ownerId || "",
+              reviewerName: "定时任务"
+            }
+          };
+      created.push(createJob(delivery));
     } catch {
       try {
         logFailure({ scheduleId: safeScheduleId(workflow?.id), error: "scheduled workflow failed" });
@@ -155,6 +167,9 @@ async function checkStoryboardJobs(dependencies = {}) {
 }
 
 function validateScheduledWorkflow(db, workflow) {
+  if (workflow.m3?.enabled === true) {
+    return validateM3WorkflowRuntime(db, workflow, { id: workflow.ownerId || "" });
+  }
   validateWorkflowExecutionAccounts(db, workflow);
   return validateWorkflowExecutionCharacter(db, workflow, workflow.platformAccountIds?.[0]);
 }

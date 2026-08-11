@@ -1,8 +1,11 @@
+const crypto = require("node:crypto");
+
 const { buildModelResult, providerResponseFromResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
 const { isEnabledStatus, isInactiveStatus, isUsableProject } = require("./lifecycle");
 const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
 const { validateModelSelection } = require("./ai/modelCatalog");
+const { resolveModelConfig } = require("./ai/modelResolver");
 const { getStoryboardReviewPolicy } = require("./storyboardPolicy");
 const {
   characterUsageLog,
@@ -21,6 +24,7 @@ const M3_WORKFLOW_NODE_SPECS = Object.freeze({
   storyboard_review: "review"
 });
 const M3_WORKFLOW_NODES = Object.freeze(Object.keys(M3_WORKFLOW_NODE_SPECS));
+const M3_WORKFLOW_RUN_JOB_TYPE = "m3.workflow.run";
 const M3_JOB_TYPES = new Set([
   "video.script.generate",
   "video.storyboard.generate",
@@ -175,6 +179,132 @@ function normalizeM3WorkflowConfiguration(db, workflow) {
   };
 }
 
+function safeM3Identifier(value, field) {
+  const normalized = requiredM3Text(value, field);
+  if (!/^[a-z0-9_-]{1,200}$/i.test(normalized)) {
+    throw invalidM3(`${field} is not a safe stable ID`);
+  }
+  return normalized;
+}
+
+function m3WorkflowSnapshotId(db, workflow) {
+  const normalized = normalizeM3WorkflowConfiguration(db, workflow);
+  if (!normalized?.m3?.enabled) throw invalidM3("M3 workflow is not enabled");
+  const projectId = safeM3Identifier(workflow.projectId, "projectId");
+  const accountId = safeM3Identifier(normalized.m3.platformAccountId, "M3 platform account ID");
+  const effectiveReviewPolicy = normalized.m3.reviewPolicyOverride || getStoryboardReviewPolicy(
+    db, projectId, accountId
+  ).policy;
+  const models = M3_WORKFLOW_NODES.map((nodeType) => {
+    const resolution = resolveModelConfig(db, {
+      projectId,
+      accountId,
+      workflowId: safeM3Identifier(workflow.id, "workflowId"),
+      nodeKey: nodeType,
+      taskType: nodeType,
+      capability: M3_WORKFLOW_NODE_SPECS[nodeType],
+      nodeConfig: normalized.nodeAiConfig[nodeType]
+    });
+    return {
+      nodeType,
+      source: resolution.source,
+      primaryModelId: safeM3Identifier(resolution.primaryModel.id, `${nodeType} primary model ID`),
+      fallbackModelId: resolution.fallbackModel
+        ? safeM3Identifier(resolution.fallbackModel.id, `${nodeType} fallback model ID`)
+        : "",
+      parameters: resolution.parameters
+    };
+  });
+  const snapshot = {
+    schemaVersion: 1,
+    workflowId: safeM3Identifier(workflow.id, "workflowId"),
+    projectId,
+    platformAccountId: accountId,
+    platform: requiredM3Text(normalized.platformAccounts[0]?.platform, "M3 platform"),
+    primaryCharacterId: safeM3Identifier(normalized.m3.primaryCharacterId, "M3 primary character ID"),
+    primaryPromptVersionId: safeM3Identifier(
+      normalized.characterSnapshot?.promptVersionId,
+      "M3 primary prompt version ID"
+    ),
+    targetDurationSeconds: normalized.m3.targetDurationSeconds,
+    reviewPolicy: effectiveReviewPolicy,
+    models
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+}
+
+function buildWorkflowRunDelivery(db, workflow, options = {}, actor = {}) {
+  if (!workflow?.id || !workflow?.projectId) throw invalidM3("Workflow identity is required");
+  const workflowId = safeM3Identifier(workflow.id, "workflowId");
+  const projectId = safeM3Identifier(workflow.projectId, "projectId");
+  const userId = safeM3Identifier(options.userId || actor.id, "userId");
+  const reviewerName = typeof options.reviewerName === "string"
+    ? options.reviewerName.slice(0, 200)
+    : "";
+  if (workflow.m3?.enabled === true) {
+    validateM3WorkflowRuntime(db, workflow, { id: userId });
+    const storyboardJobType = options.jobType || "video.script.generate";
+    if (!M3_JOB_TYPES.has(storyboardJobType)) throw invalidM3("M3 workflow job type is invalid");
+    const rawInput = {
+      ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+      ...(options.shotId ? { shotId: options.shotId } : {})
+    };
+    const storyboardInput = require("./storyboardJobs")
+      .sanitizeStoryboardJobInput(storyboardJobType, rawInput);
+    return {
+      type: M3_WORKFLOW_RUN_JOB_TYPE,
+      projectId,
+      payload: {
+        executionMode: "m3",
+        workflowId,
+        userId,
+        reviewerName,
+        m3SnapshotId: m3WorkflowSnapshotId(db, workflow),
+        storyboardJobType,
+        ...(options.videoProjectId
+          ? { videoProjectId: safeM3Identifier(options.videoProjectId, "videoProjectId") }
+          : {}),
+        ...(Object.keys(storyboardInput).length ? { storyboardInput } : {})
+      }
+    };
+  }
+  return {
+    type: workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
+    projectId,
+    payload: {
+      executionMode: "legacy",
+      workflowId,
+      platforms: Array.isArray(options.platforms)
+        ? options.platforms.filter((item) => typeof item === "string").slice(0, 20)
+        : undefined,
+      userId,
+      reviewerName
+    }
+  };
+}
+
+function executeM3WorkflowDelivery(db, job) {
+  if (job?.type !== M3_WORKFLOW_RUN_JOB_TYPE || job?.payload?.executionMode !== "m3") {
+    throw invalidM3("Queued M3 workflow delivery intent is invalid", 409);
+  }
+  const workflowId = safeM3Identifier(job.payload.workflowId, "workflowId");
+  const projectId = safeM3Identifier(job.projectId, "projectId");
+  const queuedSnapshotId = safeM3Identifier(job.payload.m3SnapshotId, "M3 snapshot ID");
+  const workflow = (Array.isArray(db?.workflows) ? db.workflows : [])
+    .find((item) => item?.id === workflowId && item?.projectId === projectId);
+  if (!workflow) throw invalidM3("M3 workflow is not available");
+  validateM3WorkflowRuntime(db, workflow, { id: job.payload.userId });
+  if (m3WorkflowSnapshotId(db, workflow) !== queuedSnapshotId) {
+    throw invalidM3("Queued M3 workflow snapshot no longer matches live configuration", 409);
+  }
+  return queueM3WorkflowRun(db, workflow, {
+    workflowRunId: safeM3Identifier(job.id, "workflowRunId"),
+    videoProjectId: job.payload.videoProjectId || undefined,
+    jobType: job.payload.storyboardJobType || "video.script.generate",
+    storyboardInput: job.payload.storyboardInput || undefined
+  }, { id: job.payload.userId });
+}
+
 function validateM3WorkflowRuntime(db, workflow, actor) {
   if (!workflow?.id || !workflow?.projectId) throw invalidM3("Workflow identity is required");
   const liveWorkflow = (Array.isArray(db?.workflows) ? db.workflows : [])
@@ -285,12 +415,14 @@ function queueM3WorkflowRun(db, workflow, options = {}, actor = {}, dependencies
 
     const jobType = options.jobType || "video.script.generate";
     if (!M3_JOB_TYPES.has(jobType)) throw invalidM3("M3 workflow job type is invalid");
-    const instructions = options.instructions === undefined ? {} : { instructions: options.instructions };
+    const jobInput = options.storyboardInput === undefined
+      ? (options.instructions === undefined ? {} : { instructions: options.instructions })
+      : options.storyboardInput;
     const queued = videos.map((video) => queueStoryboardJob(
       db,
       { projectId: liveWorkflow.projectId, videoProjectId: video.id },
       jobType,
-      instructions,
+      jobInput,
       liveActor
     ));
     return {
@@ -499,9 +631,13 @@ async function executeWorkflowNode({
 }
 
 module.exports = {
+  M3_WORKFLOW_RUN_JOB_TYPE,
   M3_WORKFLOW_NODE_SPECS,
   M3_WORKFLOW_NODES,
+  buildWorkflowRunDelivery,
+  executeM3WorkflowDelivery,
   executeWorkflowNode,
+  m3WorkflowSnapshotId,
   nodeConfigFor,
   normalizeM3WorkflowConfiguration,
   queueM3WorkflowRun,
