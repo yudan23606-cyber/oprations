@@ -729,6 +729,37 @@ test("removes legacy credentials, filesystem paths, binary values, and client ov
   assert.doesNotMatch(JSON.stringify(db.aiExecutionLogs), /script-secret|shot-secret|instruction-secret|private|attacker/i);
 });
 
+test("provider prompts remove sensitive instruction values repeated inside allowed free text", async () => {
+  const db = executionDb();
+  const apiKey = "LEAKED-INSTRUCTION-API-KEY";
+  const nestedToken = "LEAKED-INSTRUCTION-NESTED-TOKEN";
+  let request;
+  await executeStoryboardNode(
+    db,
+    executionContext(db),
+    "video_script",
+    {
+      instructions: {
+        note: `Keep the ordinary restaurant angle and omit ${apiKey} ${"x".repeat(2500)}`,
+        constraints: ["Keep ordinary facts grounded", `Omit ${nestedToken}`, "y".repeat(700)],
+        apiKey,
+        nested: { token: nestedToken }
+      }
+    },
+    async (_model, providerRequest) => {
+      request = structuredClone(providerRequest);
+      return { output: industryOutput("video_script") };
+    }
+  );
+
+  const serialized = JSON.stringify(request);
+  assert.match(serialized, /ordinary restaurant angle/);
+  assert.match(serialized, /ordinary facts grounded/);
+  assert.doesNotMatch(serialized, /LEAKED-INSTRUCTION/);
+  assert.doesNotMatch(serialized, /x{2001}|y{501}/);
+  assert.doesNotMatch(JSON.stringify(db.aiExecutionLogs), /LEAKED-INSTRUCTION/);
+});
+
 test("rejects a node-selected model with the wrong capability before provider invocation", async () => {
   const db = executionDb();
   db.workflows[0].nodeAiConfig.storyboard_review = {

@@ -48,7 +48,7 @@ function collectSensitiveStrings(value, key = "", collected = new Set(), underSe
 function sanitizeSnapshotString(value, sensitiveStrings) {
   let text = String(value);
   if (unsafeString(text)) return undefined;
-  for (const sensitive of sensitiveStrings) {
+  for (const sensitive of [...sensitiveStrings].sort((left, right) => right.length - left.length)) {
     if (sensitive) text = text.split(sensitive).join("[redacted]");
   }
   text = text
@@ -119,6 +119,7 @@ const executionCharacterSnapshot = safeCharacterExecutionSnapshot;
 module.exports = {
   VISUAL_IDENTITY_FIELDS,
   VOICE_CONFIG_FIELDS,
+  collectSensitiveStrings,
   executionCharacterSnapshot,
   safeCharacterExecutionSnapshot,
   sanitizeSnapshotValue

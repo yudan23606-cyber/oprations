@@ -16,7 +16,11 @@ const {
 } = require("../server/workflowAi");
 const { workflowJobDto } = require("../server/jobs");
 const { checkSchedules } = require("../server/scheduler");
-const { processStoryboardJob, queueStoryboardJob } = require("../server/storyboardJobs");
+const {
+  processStoryboardJob,
+  queueStoryboardJob,
+  sanitizeStoryboardJobInput
+} = require("../server/storyboardJobs");
 const { ROLES } = require("../server/permissions");
 const { createTempDataDir } = require("./helpers/temp-db");
 
@@ -320,6 +324,38 @@ test("queued M3 delivery keeps an immutable mode and snapshot and fails closed a
   assert.equal(db.aiExecutionLogs.length, 0);
 });
 
+test("workflow instruction projection removes sensitive field values wherever they are repeated", () => {
+  const apiKey = "LEAKED-API-KEY-VALUE";
+  const nestedToken = `${apiKey}-LONGER-TOKEN`;
+  const nestedPassword = "LEAKED-NESTED-PASSWORD-VALUE";
+  const projected = sanitizeStoryboardJobInput("video.script.generate", {
+    instructions: {
+      note: `Keep the ordinary exhibition angle; never repeat ${apiKey}.`,
+      constraints: [
+        "Keep every ordinary claim sourced",
+        `Never expose ${nestedToken}`,
+        `Never expose ${nestedPassword}`,
+        "Never expose Bearer abcdefghijklmnopqrstuvwxyz"
+      ],
+      keywords: ["museum", apiKey],
+      apiKey,
+      nested: {
+        token: nestedToken,
+        credentials: { password: nestedPassword },
+        paths: ["C:\\private\\instruction.txt"]
+      }
+    }
+  });
+  const serialized = JSON.stringify(projected);
+  assert.match(serialized, /ordinary exhibition angle/);
+  assert.match(serialized, /ordinary claim sourced/);
+  assert.match(serialized, /museum/);
+  assert.doesNotMatch(serialized, /LEAKED-|LONGER-TOKEN|Bearer abcdef|private|instruction\.txt/i);
+  assert.ok(projected.instructions.note.length <= 2000);
+  assert.ok(projected.instructions.constraints.length <= 20);
+  assert.ok(projected.instructions.constraints.every((item) => item.length <= 500));
+});
+
 test("legacy and scheduler deliveries preserve their queue-time execution intent", () => {
   const legacyDb = fixtureDb();
   delete legacyDb.workflows[0].m3;
@@ -614,7 +650,8 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
 
   const run = await request(baseUrl, "POST", `/api/workflows/${created.body.item.id}/run`, seed.token, {
     instructions: {
-      note: "Keep the approved exhibition angle",
+      note: "Keep the approved exhibition angle and omit LEAKED-API-KEY",
+      constraints: ["Keep claims grounded", "Omit LEAKED-TOKEN"],
       apiKey: "LEAKED-API-KEY",
       nested: { token: "LEAKED-TOKEN" }
     }
@@ -629,7 +666,10 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.equal(wrapper.payload.executionMode, "m3");
   assert.match(wrapper.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
   assert.deepEqual(wrapper.payload.storyboardInput, {
-    instructions: { note: "Keep the approved exhibition angle" }
+    instructions: {
+      note: "Keep the approved exhibition angle and omit [redacted]",
+      constraints: ["Keep claims grounded", "Omit [redacted]"]
+    }
   });
   assert.doesNotMatch(JSON.stringify(wrapper), /LEAKED-API-KEY|LEAKED-TOKEN/);
   const publicJob = await request(baseUrl, "GET", `/api/jobs/${run.body.jobId}`, seed.token);
@@ -681,4 +721,66 @@ test("HTTP workflow PATCH requires authority over the currently bound M3 account
   assert.equal(denied.status, 403);
   const persisted = JSON.parse(fs.readFileSync(dataFile, "utf8"));
   assert.equal(persisted.workflows.find((item) => item.id === "workflow-a").m3.enabled, true);
+});
+
+test("restart recovery never reinterprets an unstamped pre-fix M3 wrapper as legacy after disable", async (t) => {
+  const temp = createTempDataDir();
+  const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
+  const seed = httpSeed();
+  const workflow = { ...clone(fixtureDb().workflows[0]), ownerId: actor.id };
+  workflow.m3 = { enabled: false, snapshot: { formerMode: "m3" } };
+  seed.db.workflows = [workflow];
+  seed.db.jobs = [{
+    id: "pre-fix-m3-wrapper",
+    type: "workflow.run",
+    projectId: "project-a",
+    payload: {
+      workflowId: "workflow-a",
+      platforms: ["douyin"],
+      userId: actor.id,
+      reviewerName: "Operator"
+    },
+    status: "执行中",
+    progress: { done: 0, total: 0 },
+    error: "",
+    result: null,
+    createdAt: "2026-08-11T00:00:00.000Z",
+    updatedAt: "2026-08-11T00:00:00.000Z"
+  }];
+  const baseline = {
+    aiExecutionLogs: seed.db.aiExecutionLogs.length,
+    materialPacks: seed.db.materialPacks.length,
+    videoProjects: seed.db.videoProjects.length,
+    jobs: seed.db.jobs.length
+  };
+  fs.writeFileSync(dataFile, JSON.stringify(seed.db));
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.resolve(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    temp.cleanup();
+  });
+  await waitForServer(baseUrl, child).catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
+
+  const persisted = await waitForPersisted(dataFile, (db) => (
+    ["成功", "失败"].includes(db.jobs.find((item) => item.id === "pre-fix-m3-wrapper")?.status)
+  ));
+  const wrapper = persisted.jobs.find((item) => item.id === "pre-fix-m3-wrapper");
+  assert.equal(wrapper.status, "失败");
+  assert.match(wrapper.error, /ambiguous|stale|M3/i);
+  assert.equal(persisted.aiExecutionLogs.length, baseline.aiExecutionLogs);
+  assert.equal(persisted.materialPacks.length, baseline.materialPacks);
+  assert.equal(persisted.videoProjects.length, baseline.videoProjects);
+  assert.equal(persisted.jobs.length, baseline.jobs);
 });

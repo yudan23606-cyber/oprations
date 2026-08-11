@@ -3,7 +3,7 @@ const crypto = require("node:crypto");
 const { id } = require("./id");
 const { listAvailableCharacters, resolveCharacterAccess } = require("./characterAccess");
 const { listCharacterReferences } = require("./characterReferences");
-const { sanitizeSnapshotValue } = require("./characterSnapshot");
+const { collectSensitiveStrings, sanitizeSnapshotValue } = require("./characterSnapshot");
 const { isEnabledStatus } = require("./lifecycle");
 const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
 const {
@@ -198,17 +198,19 @@ function collection(db, name) {
 function safeInstructions(value) {
   if (typeof value === "string") value = { note: value };
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const sensitiveStrings = collectSensitiveStrings(value);
   const safe = {};
   for (const field of INSTRUCTION_STRING_FIELDS) {
     if (typeof value[field] !== "string") continue;
-    const sanitized = sanitizeSnapshotValue(value[field].slice(0, 2000));
-    if (typeof sanitized === "string") safe[field] = sanitized;
+    const sanitized = sanitizeSnapshotValue(value[field], sensitiveStrings);
+    if (typeof sanitized === "string") safe[field] = sanitized.slice(0, 2000);
   }
   for (const field of INSTRUCTION_LIST_FIELDS) {
     if (!Array.isArray(value[field])) continue;
     safe[field] = value[field].filter((item) => typeof item === "string").slice(0, 20)
-      .map((item) => sanitizeSnapshotValue(item.slice(0, 500)))
-      .filter((item) => typeof item === "string");
+      .map((item) => sanitizeSnapshotValue(item, sensitiveStrings))
+      .filter((item) => typeof item === "string")
+      .map((item) => item.slice(0, 500));
   }
   return safe;
 }

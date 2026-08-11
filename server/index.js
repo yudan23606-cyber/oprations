@@ -1158,7 +1158,10 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
-  if (!job.payload?.executionMode && workflow.m3?.enabled === true) {
+  const hasUnstampedM3Evidence = Object.hasOwn(workflow, "m3")
+    || ["m3SnapshotId", "videoProjectId", "storyboardJobType", "storyboardInstructions", "storyboardInput"]
+      .some((field) => Object.hasOwn(job.payload, field));
+  if (!job.payload?.executionMode && hasUnstampedM3Evidence) {
     throw new Error("Queued workflow delivery intent is ambiguous");
   }
   validateWorkflowExecutionAccounts(db, workflow);

@@ -4,6 +4,7 @@ const { validateModelSelection } = require("./ai/modelCatalog");
 const { listAvailableCharacters } = require("./characterAccess");
 const { characterUsageLog } = require("./characterPrompt");
 const {
+  collectSensitiveStrings,
   executionCharacterSnapshot,
   sanitizeSnapshotValue
 } = require("./characterSnapshot");
@@ -46,12 +47,13 @@ function allowedInstructions(value) {
   if (typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Storyboard instructions must be an object");
   }
+  const sensitiveStrings = collectSensitiveStrings(value);
   const projected = {};
   for (const field of STRING_INSTRUCTION_FIELDS) {
     if (!Object.hasOwn(value, field)) continue;
     if (typeof value[field] !== "string") throw new Error(`Instruction ${field} must be a string`);
-    const safe = sanitizeSnapshotValue(value[field]);
-    if (typeof safe === "string") projected[field] = safe;
+    const safe = sanitizeSnapshotValue(value[field], sensitiveStrings);
+    if (typeof safe === "string") projected[field] = safe.slice(0, 2000);
   }
   for (const field of LIST_INSTRUCTION_FIELDS) {
     if (!Object.hasOwn(value, field)) continue;
@@ -59,9 +61,10 @@ function allowedInstructions(value) {
       throw new Error(`Instruction ${field} must contain only strings`);
     }
     projected[field] = value[field]
-      .map((item) => sanitizeSnapshotValue(item))
+      .map((item) => sanitizeSnapshotValue(item, sensitiveStrings))
       .filter((item) => typeof item === "string")
-      .slice(0, 20);
+      .slice(0, 20)
+      .map((item) => item.slice(0, 500));
   }
   return projected;
 }
