@@ -4,7 +4,7 @@ const { id } = require("./id");
 const { listAvailableCharacters, resolveCharacterAccess } = require("./characterAccess");
 const { listCharacterReferences } = require("./characterReferences");
 const { isEnabledStatus } = require("./lifecycle");
-const { canAccessProject } = require("./permissions");
+const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
 const {
   confirmScriptVersion,
   createScriptVersion,
@@ -360,11 +360,17 @@ function validateQueueContext(db, context, actor) {
   const videoProject = getVideoProject(db, projectId, videoProjectId);
   const stored = collection(db, "videoProjects").find((item) => item.id === videoProject.id
     && item.projectId === projectId);
+  if (!canOperatePlatformAccount(liveActor, projectId, stored.platformAccountId, db)) {
+    throw errorWithStatus("Actor platform account authority is required", 403);
+  }
   const workflow = stored.workflowId
     ? collection(db, "workflows").find((item) => item.id === stored.workflowId && item.projectId === projectId)
     : null;
   if (stored.workflowId && (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true }))) {
     throw errorWithStatus("Video workflow is not active", 400);
+  }
+  if (workflow?.m3) {
+    require("./workflowAi").validateM3VideoProjectWorkflowBinding(db, workflow, stored);
   }
   return { videoProject: stored, actor: liveActor };
 }
@@ -870,12 +876,18 @@ function liveJobState(job, dependencies, options = {}) {
   const videoProject = getVideoProject(db, snapshot.projectId, snapshot.videoProjectId);
   const storedProject = collection(db, "videoProjects").find((item) => item.id === videoProject.id
     && item.projectId === snapshot.projectId);
+  if (!canOperatePlatformAccount(actor, storedProject.projectId, storedProject.platformAccountId, db)) {
+    throw errorWithStatus("Actor platform account authority is no longer available", 403);
+  }
   const workflow = storedProject.workflowId
     ? collection(db, "workflows").find((item) => item.id === storedProject.workflowId
       && item.projectId === storedProject.projectId)
     : null;
   if (storedProject.workflowId && (!workflow || !isEnabledStatus(workflow.status, { missingIsEnabled: true }))) {
     throw errorWithStatus("Video workflow is not active", 400);
+  }
+  if (workflow?.m3) {
+    require("./workflowAi").validateM3VideoProjectWorkflowBinding(db, workflow, storedProject);
   }
   const liveCharacterIds = new Set(listAvailableCharacters(
     db, storedProject.projectId, storedProject.platformAccountId

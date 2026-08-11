@@ -1,17 +1,309 @@
 const { buildModelResult, providerResponseFromResult, runModel } = require("./modelGateway");
 const { readDatabase, writeDatabase } = require("./db");
-const { isInactiveStatus } = require("./lifecycle");
+const { isEnabledStatus, isInactiveStatus, isUsableProject } = require("./lifecycle");
+const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
+const { validateModelSelection } = require("./ai/modelCatalog");
+const { getStoryboardReviewPolicy } = require("./storyboardPolicy");
 const {
   characterUsageLog,
   consumerSafeInput,
   contextForExecution,
+  resolveWorkflowCharacterSelection,
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
+
+const M3_WORKFLOW_NODE_SPECS = Object.freeze({
+  video_script: "text_generation",
+  storyboard_generate: "text_generation",
+  shot_prompt_generate: "text_generation",
+  shot_route: "text_generation",
+  asset_rank: "text_generation",
+  storyboard_review: "review"
+});
+const M3_WORKFLOW_NODES = Object.freeze(Object.keys(M3_WORKFLOW_NODE_SPECS));
+const M3_JOB_TYPES = new Set([
+  "video.script.generate",
+  "video.storyboard.generate",
+  "video.storyboard.review",
+  "video.assets.plan",
+  "video.shot.regenerate"
+]);
+const M3_MODEL_PARAMETER_FIELDS = Object.freeze([
+  "temperature", "maxTokens", "timeoutMs", "retryCount"
+]);
 
 function invalidAccount(message) {
   const error = new Error(message);
   error.statusCode = 400;
   return error;
+}
+
+function invalidM3(message, statusCode = 400) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function requiredM3Text(value, field) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  if (!normalized) throw invalidM3(`${field} is required`);
+  return normalized;
+}
+
+function activeM3Actor(db, actor) {
+  const actorId = requiredM3Text(actor?.id, "actorId");
+  const live = (Array.isArray(db?.users) ? db.users : [])
+    .find((item) => item?.id === actorId);
+  if (!live || !isEnabledStatus(live.status)) {
+    throw invalidM3("M3 workflow actor is not active", 403);
+  }
+  return { id: live.id, role: live.role };
+}
+
+function validateM3WorkflowActorAccount(db, workflow, actor) {
+  if (!workflow?.m3?.enabled) return null;
+  const liveActor = activeM3Actor(db, actor);
+  const projectId = requiredM3Text(workflow.projectId, "projectId");
+  const accountId = requiredM3Text(workflow.m3.platformAccountId, "M3 platform account ID");
+  if (!canOperatePlatformAccount(liveActor, projectId, accountId, db)) {
+    throw invalidM3("M3 workflow actor lacks consumer account operator authority", 403);
+  }
+  return liveActor;
+}
+
+function normalizeM3Duration(value) {
+  if (!Number.isInteger(value) || value < 15 || value > 180) {
+    throw invalidM3("M3 target duration must be an integer from 15 through 180 seconds");
+  }
+  return value;
+}
+
+function normalizedM3ModelConfig(db, nodeType, value) {
+  if (value == null) value = {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw invalidM3(`M3 model configuration for ${nodeType} is invalid`);
+  }
+  const capability = M3_WORKFLOW_NODE_SPECS[nodeType];
+  const primaryModelId = value.primaryModelId || value.modelId || "";
+  const fallbackModelId = value.fallbackModelId || "";
+  if (primaryModelId) validateModelSelection(db, primaryModelId, capability);
+  if (fallbackModelId) validateModelSelection(db, fallbackModelId, capability);
+  const normalized = {};
+  if (primaryModelId) normalized.primaryModelId = primaryModelId;
+  if (fallbackModelId) normalized.fallbackModelId = fallbackModelId;
+  for (const field of M3_MODEL_PARAMETER_FIELDS) {
+    if (value[field] !== undefined) normalized[field] = value[field];
+  }
+  return normalized;
+}
+
+function normalizeM3ReviewOverride(db, projectId, accountId, value) {
+  const accountPolicy = getStoryboardReviewPolicy(db, projectId, accountId).policy;
+  if (value === undefined || value === null || value === "") return undefined;
+  const override = requiredM3Text(value, "M3 review policy override");
+  if (!["manual", "ai_auto"].includes(override)) {
+    throw invalidM3("M3 review policy override is invalid");
+  }
+  if (accountPolicy === "manual" && override === "ai_auto") {
+    throw invalidM3("M3 workflow cannot weaken the live account review policy");
+  }
+  return override;
+}
+
+function normalizeM3WorkflowConfiguration(db, workflow) {
+  if (!workflow || typeof workflow !== "object") throw invalidM3("Workflow identity is required");
+  if (!Object.hasOwn(workflow, "m3")) return null;
+  const config = workflow.m3;
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw invalidM3("M3 workflow configuration is invalid");
+  }
+  if (config.enabled !== true) return { m3: { enabled: false } };
+
+  const projectId = requiredM3Text(workflow.projectId, "projectId");
+  const project = (Array.isArray(db?.projects) ? db.projects : [])
+    .find((item) => item?.id === projectId);
+  if (!isUsableProject(project)) throw invalidM3("M3 consumer project is not active");
+  const accountId = requiredM3Text(config.platformAccountId, "M3 platform account ID");
+  const declaredAccountIds = Array.isArray(workflow.platformAccountIds)
+    ? [...new Set(workflow.platformAccountIds.filter(Boolean))]
+    : [];
+  if (declaredAccountIds.length !== 1 || declaredAccountIds[0] !== accountId) {
+    throw invalidM3("M3 workflow requires exactly one matching platform account");
+  }
+  const resolvedAccounts = resolveWorkflowAccounts(db, projectId, [accountId]);
+  const account = resolvedAccounts.platformAccounts[0];
+  const platform = requiredM3Text(account?.platform, "M3 platform account platform");
+  const declaredPlatforms = Array.isArray(workflow.targetPlatforms)
+    ? [...new Set(workflow.targetPlatforms.filter(Boolean))]
+    : [];
+  if (declaredPlatforms.length !== 1 || declaredPlatforms[0] !== platform) {
+    throw invalidM3("M3 workflow target platform must exactly match the live account platform");
+  }
+  const characterId = requiredM3Text(config.primaryCharacterId, "M3 primary character ID");
+  if (workflow.characterId && workflow.characterId !== characterId) {
+    throw invalidM3("M3 primary character does not match the workflow character");
+  }
+  const characterSelection = resolveWorkflowCharacterSelection(db, {
+    id: workflow.id || "m3-workflow",
+    projectId,
+    platformAccountIds: [accountId],
+    targetPlatforms: [platform],
+    characterId
+  });
+  const reviewPolicyOverride = normalizeM3ReviewOverride(
+    db, projectId, accountId, config.reviewPolicyOverride
+  );
+  const nodeAiConfig = { ...(workflow.nodeAiConfig || {}) };
+  for (const nodeType of M3_WORKFLOW_NODES) {
+    nodeAiConfig[nodeType] = normalizedM3ModelConfig(db, nodeType, nodeAiConfig[nodeType]);
+  }
+  const m3 = {
+    enabled: true,
+    platformAccountId: accountId,
+    primaryCharacterId: characterId,
+    targetDurationSeconds: normalizeM3Duration(config.targetDurationSeconds)
+  };
+  if (reviewPolicyOverride !== undefined) m3.reviewPolicyOverride = reviewPolicyOverride;
+  return {
+    m3,
+    platformAccountIds: [accountId],
+    targetPlatforms: [platform],
+    platformAccounts: resolvedAccounts.platformAccounts,
+    characterId,
+    characterSnapshot: characterSelection.characterSnapshot,
+    nodeAiConfig
+  };
+}
+
+function validateM3WorkflowRuntime(db, workflow, actor) {
+  if (!workflow?.id || !workflow?.projectId) throw invalidM3("Workflow identity is required");
+  const liveWorkflow = (Array.isArray(db?.workflows) ? db.workflows : [])
+    .find((item) => item?.id === workflow.id && item?.projectId === workflow.projectId);
+  if (!liveWorkflow) throw invalidM3("M3 workflow is not available");
+  if (!isEnabledStatus(liveWorkflow.status, { missingIsEnabled: true })) {
+    throw invalidM3("M3 workflow is not active");
+  }
+  const liveActor = activeM3Actor(db, actor);
+  if (!canAccessProject(liveActor, liveWorkflow.projectId, db)) {
+    throw invalidM3("M3 workflow actor lacks project authority", 403);
+  }
+  const normalized = normalizeM3WorkflowConfiguration(db, liveWorkflow);
+  if (!normalized?.m3?.enabled) throw invalidM3("M3 workflow is not enabled");
+  validateM3WorkflowActorAccount(db, { ...liveWorkflow, m3: normalized.m3 }, liveActor);
+  return normalized;
+}
+
+function validateM3VideoProjectWorkflowBinding(db, workflow, videoProject) {
+  if (!workflow?.m3) return null;
+  const normalized = normalizeM3WorkflowConfiguration(db, workflow);
+  if (!normalized?.m3?.enabled) throw invalidM3("M3 workflow is no longer enabled");
+  const livePlatform = normalized.platformAccounts[0]?.platform || "";
+  if (videoProject?.workflowId !== workflow.id
+    || videoProject?.projectId !== workflow.projectId
+    || videoProject?.platformAccountId !== normalized.m3.platformAccountId
+    || videoProject?.platform !== livePlatform
+    || videoProject?.primaryCharacterId !== normalized.m3.primaryCharacterId
+    || videoProject?.targetDurationSeconds !== normalized.m3.targetDurationSeconds) {
+    throw invalidM3("M3 video project no longer matches its live workflow configuration", 409);
+  }
+  const accountPolicy = getStoryboardReviewPolicy(
+    db, workflow.projectId, normalized.m3.platformAccountId
+  ).policy;
+  const workflowPolicy = normalized.m3.reviewPolicyOverride || accountPolicy;
+  if (workflowPolicy === "manual" && videoProject.reviewPolicySnapshot !== "manual") {
+    throw invalidM3("M3 video project review policy no longer matches its stricter workflow policy", 409);
+  }
+  return normalized;
+}
+
+function workflowRunTopics(db, workflow, suppliedTopics) {
+  const source = Array.isArray(suppliedTopics)
+    ? suppliedTopics
+    : (Array.isArray(db?.topics) ? db.topics : []).filter((item) => item?.projectId === workflow.projectId
+      && Array.isArray(workflow.topicIds) && workflow.topicIds.includes(item.id));
+  const seen = new Set();
+  return source.map((topic) => {
+    const topicId = requiredM3Text(topic?.id, "M3 topic ID");
+    if (seen.has(topicId)) throw invalidM3("M3 workflow topics must be unique");
+    seen.add(topicId);
+    return { id: topicId, title: requiredM3Text(topic?.title, "M3 topic title") };
+  });
+}
+
+function queueM3WorkflowRun(db, workflow, options = {}, actor = {}, dependencies = {}) {
+  if (!db || typeof db !== "object") throw invalidM3("database is required");
+  const before = structuredClone(db);
+  try {
+    const liveWorkflow = (Array.isArray(db.workflows) ? db.workflows : [])
+      .find((item) => item?.id === workflow?.id && item?.projectId === workflow?.projectId);
+    if (!liveWorkflow) throw invalidM3("M3 workflow is not available");
+    const normalized = validateM3WorkflowRuntime(db, liveWorkflow, actor);
+    const liveActor = activeM3Actor(db, actor);
+    const workflowRunId = requiredM3Text(options.workflowRunId, "workflowRunId");
+    const createVideoProject = dependencies.createVideoProject
+      || require("./videoProjects").createVideoProject;
+    const queueStoryboardJob = dependencies.queueStoryboardJob
+      || require("./storyboardJobs").queueStoryboardJob;
+    const videos = [];
+
+    if (options.videoProjectId) {
+      const videoProjectId = requiredM3Text(options.videoProjectId, "videoProjectId");
+      const existing = (Array.isArray(db.videoProjects) ? db.videoProjects : [])
+        .find((item) => item?.id === videoProjectId && item?.projectId === liveWorkflow.projectId);
+      if (!existing || existing.workflowId !== liveWorkflow.id
+        || existing.platformAccountId !== normalized.m3.platformAccountId
+        || existing.primaryCharacterId !== normalized.m3.primaryCharacterId) {
+        throw invalidM3("M3 video project is not bound to this live workflow");
+      }
+      videos.push(existing);
+    } else {
+      const topics = workflowRunTopics(db, liveWorkflow, options.topics);
+      if (!topics.length) throw invalidM3("M3 workflow requires at least one selected topic");
+      for (const topic of topics) {
+        let video = (Array.isArray(db.videoProjects) ? db.videoProjects : [])
+          .find((item) => item?.workflowId === liveWorkflow.id
+            && item?.workflowRunId === workflowRunId && item?.sourceTopicId === topic.id);
+        if (!video) {
+          const created = createVideoProject(db, {
+            projectId: liveWorkflow.projectId,
+            platformAccountId: normalized.m3.platformAccountId,
+            primaryCharacterId: normalized.m3.primaryCharacterId,
+            workflowId: liveWorkflow.id,
+            title: topic.title,
+            topic: topic.title,
+            aspectRatio: "9:16",
+            targetDurationSeconds: normalized.m3.targetDurationSeconds,
+            reviewPolicyOverride: normalized.m3.reviewPolicyOverride
+          }, liveActor);
+          video = db.videoProjects.find((item) => item.id === created.id);
+          video.workflowRunId = workflowRunId;
+          video.sourceTopicId = topic.id;
+        }
+        videos.push(video);
+      }
+    }
+
+    const jobType = options.jobType || "video.script.generate";
+    if (!M3_JOB_TYPES.has(jobType)) throw invalidM3("M3 workflow job type is invalid");
+    const instructions = options.instructions === undefined ? {} : { instructions: options.instructions };
+    const queued = videos.map((video) => queueStoryboardJob(
+      db,
+      { projectId: liveWorkflow.projectId, videoProjectId: video.id },
+      jobType,
+      instructions,
+      liveActor
+    ));
+    return {
+      workflowId: liveWorkflow.id,
+      workflowRunId,
+      videoProjectIds: videos.map((item) => item.id),
+      jobs: queued
+    };
+  } catch (error) {
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, before);
+    throw error;
+  }
 }
 
 function refreshExecutionDatabase(db, loadDatabase, mergeCollections = [
@@ -207,9 +499,16 @@ async function executeWorkflowNode({
 }
 
 module.exports = {
+  M3_WORKFLOW_NODE_SPECS,
+  M3_WORKFLOW_NODES,
   executeWorkflowNode,
   nodeConfigFor,
+  normalizeM3WorkflowConfiguration,
+  queueM3WorkflowRun,
   refreshExecutionDatabase,
   resolveWorkflowAccounts,
+  validateM3WorkflowActorAccount,
+  validateM3WorkflowRuntime,
+  validateM3VideoProjectWorkflowBinding,
   validateWorkflowExecutionAccounts
 };

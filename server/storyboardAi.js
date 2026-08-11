@@ -443,6 +443,11 @@ function liveStoryboardState(db, context, nodeType, input) {
     ? collection(db, "workflows").find((item) => item.id === videoProject.workflowId && item.projectId === projectId)
     : null;
   if (videoProject.workflowId && !workflow) throw new Error("Video workflow is not available");
+  if (workflow?.m3) {
+    const workflowAi = require("./workflowAi");
+    workflowAi.validateM3VideoProjectWorkflowBinding(db, workflow, videoProject);
+    workflowAi.validateM3WorkflowActorAccount(db, workflow, context.actor);
+  }
   const confirmedScript = videoProject.currentScriptVersionId
     ? collection(db, "scriptVersions").find((item) => item.id === videoProject.currentScriptVersionId
       && item.videoProjectId === videoProject.id)

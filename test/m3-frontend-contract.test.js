@@ -802,3 +802,76 @@ test("M3 planning views never expose media generation, rendering, or publishing 
   assert.doesNotMatch(markup, /data-generate-script|data-plan-assets/);
   assert.doesNotMatch(visibleText(markup), /Seedance|FFmpeg|生成视频|生成图片|生成语音|渲染|成片|发布/);
 });
+
+test("workflow editor serializes optional M3 stable IDs, strict review, duration, and all six model routes", async () => {
+  const {
+    M3_WORKFLOW_NODE_SPECS,
+    workflowM3Defaults,
+    workflowPayloadFromFormData
+  } = await importBrowserModule("src/views/workflows.js");
+  assert.deepEqual(Object.keys(M3_WORKFLOW_NODE_SPECS), [
+    "video_script", "storyboard_generate", "shot_prompt_generate",
+    "shot_route", "asset_rank", "storyboard_review"
+  ]);
+
+  const form = new FormData();
+  form.set("name", "Exhibition storyboard workflow");
+  form.set("m3Enabled", "on");
+  form.set("platformAccountIds", "account-stable");
+  form.set("characterId", "character-stable");
+  form.set("m3TargetDurationSeconds", "75");
+  form.set("m3ReviewPolicyOverride", "manual");
+  for (const [nodeType] of Object.entries(M3_WORKFLOW_NODE_SPECS)) {
+    form.set(`${nodeType}PrimaryModelId`, `${nodeType}-primary`);
+    form.set(`${nodeType}FallbackModelId`, `${nodeType}-fallback`);
+  }
+  const payload = workflowPayloadFromFormData(form);
+  assert.deepEqual(payload.m3, {
+    enabled: true,
+    platformAccountId: "account-stable",
+    primaryCharacterId: "character-stable",
+    targetDurationSeconds: 75,
+    reviewPolicyOverride: "manual"
+  });
+  for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
+    assert.deepEqual(payload.nodeAiConfig[nodeType], {
+      primaryModelId: `${nodeType}-primary`,
+      fallbackModelId: `${nodeType}-fallback`
+    });
+  }
+  assert.equal(Object.hasOwn(payload, "characterSnapshot"), false);
+  assert.equal(Object.hasOwn(payload, "platformAccounts"), false);
+
+  const defaults = workflowM3Defaults({ m3: payload.m3, nodeAiConfig: payload.nodeAiConfig });
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.targetDurationSeconds, 75);
+  assert.equal(defaults.nodeAiConfig.storyboard_review.primaryModelId, "storyboard_review-primary");
+});
+
+test("workflow editor omits M3 from untouched legacy forms and marks an existing M3 workflow as disabled explicitly", async () => {
+  const { workflowPayloadFromFormData } = await importBrowserModule("src/views/workflows.js");
+  const legacy = new FormData();
+  legacy.set("name", "Legacy workflow");
+  assert.equal(Object.hasOwn(workflowPayloadFromFormData(legacy), "m3"), false);
+
+  const disable = new FormData();
+  disable.set("name", "Disable storyboard workflow");
+  disable.set("m3Configured", "true");
+  assert.deepEqual(workflowPayloadFromFormData(disable).m3, { enabled: false });
+});
+
+test("workflow M3 account choices exclude accounts the current member cannot operate", async () => {
+  const { selectableWorkflowAccounts } = await importBrowserModule("src/views/workflows.js");
+  const project = { id: "project-one", ownerId: "owner" };
+  const accounts = [
+    { id: "allowed", projectId: "project-one", status: "active", operatorUserIds: ["operator"] },
+    { id: "denied", projectId: "project-one", status: "active", operatorUserIds: ["someone-else"] },
+    { id: "inactive", projectId: "project-one", status: "inactive", operatorUserIds: ["operator"] }
+  ];
+  const selected = selectableWorkflowAccounts(project, accounts, {
+    user: { id: "operator", role: "operator" },
+    projectMembers: [{ projectId: "project-one", userId: "operator", role: "operator", permissions: [] }]
+  });
+
+  assert.deepEqual(selected.map((item) => item.id), ["allowed"]);
+});
