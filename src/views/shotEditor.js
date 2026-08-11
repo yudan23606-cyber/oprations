@@ -5,6 +5,12 @@ const VISUAL_TYPES = Object.freeze([
   "ai_video", "project_asset", "screen_recording", "image",
   "ui_demo", "text_animation", "chart", "avatar"
 ]);
+const SERVER_FILTERED_ASSET_SOURCES = new Set(["project_asset", "account_asset"]);
+const SERVER_FILTERED_ASSET_TYPES = new Set([
+  "video", "image", "project_asset", "screen_recording", "ui_demo", "screenshot",
+  "text_animation", "template", "chart", "avatar"
+]);
+const MOVING_ASSET_TYPES = new Set(["video", "screen_recording", "ui_demo", "avatar"]);
 
 const CAMERA_SIZE_LABELS = Object.freeze({
   extreme_wide: "大远景", wide: "远景", full: "全景", medium_wide: "中远景",
@@ -51,15 +57,46 @@ function confirmationState(candidate) {
 
 function compatibilityValidationState(candidate) {
   return String(candidate?.compatibility?.validationStatus || candidate?.compatibility?.state
-    || candidate?.compatibility?.compatibilityState || candidate?.compatibilityState || "").toLowerCase();
+    || candidate?.compatibility?.compatibilityState || candidate?.compatibilityState || "").trim().toLowerCase();
+}
+
+function hasKnownCandidateSourceAndType(candidate) {
+  const source = String(candidate?.assetSource || "").trim().toLowerCase();
+  const type = String(candidate?.assetType || "").trim().toLowerCase();
+  if (source === "character_reference") return type === "character_reference";
+  return SERVER_FILTERED_ASSET_SOURCES.has(source) && SERVER_FILTERED_ASSET_TYPES.has(type);
+}
+
+function hasServerFilteredOrdinaryCompatibility(candidate) {
+  const source = String(candidate?.assetSource || "").trim().toLowerCase();
+  const type = String(candidate?.assetType || "").trim().toLowerCase();
+  const compatibility = candidate?.compatibility;
+  if (!SERVER_FILTERED_ASSET_SOURCES.has(source) || !SERVER_FILTERED_ASSET_TYPES.has(type)
+    || !compatibility || typeof compatibility !== "object") return false;
+  const aspectRatio = String(compatibility.aspectRatio ?? "").trim().toLowerCase();
+  const width = Number(compatibility.width);
+  const height = Number(compatibility.height);
+  if (!aspectRatio || aspectRatio === "unknown" || !Number.isFinite(width) || width < 720
+    || !Number.isFinite(height) || height < 1280) return false;
+  if (!MOVING_ASSET_TYPES.has(type)) return true;
+  const duration = Number(compatibility.durationSeconds);
+  return Number.isFinite(duration) && duration > 0;
 }
 
 function candidatePresentation(candidate) {
   const confirmation = confirmationState(candidate);
   const compatibility = compatibilityValidationState(candidate);
-  const validated = compatibility === "validated";
+  const validated = (compatibility === "validated" && hasKnownCandidateSourceAndType(candidate))
+    || (!compatibility && hasServerFilteredOrdinaryCompatibility(candidate));
   if (!validated) {
-    return { blocked: true, terminal: false, reconfirm: false, label: "待验证", action: "待验证后确认" };
+    const incompatible = compatibility === "incompatible";
+    return {
+      blocked: true,
+      terminal: false,
+      reconfirm: false,
+      label: incompatible ? "素材不兼容" : "待验证",
+      action: incompatible ? "素材不兼容" : "待验证后确认"
+    };
   }
   if (confirmation === "confirmed") {
     return { blocked: false, terminal: true, reconfirm: false, label: "素材已确认", action: "" };

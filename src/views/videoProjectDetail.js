@@ -23,7 +23,7 @@ const DETAIL_RENDER_TOKENS = new WeakMap();
 
 const PLANNING_ACTIONS = Object.freeze({
   DRAFT: Object.freeze(["script"]),
-  SCRIPT_READY: Object.freeze(["storyboard"]),
+  SCRIPT_READY: Object.freeze(["script", "storyboard"]),
   STORYBOARD_REVIEW: Object.freeze(["storyboard", "review"]),
   STORYBOARD_APPROVED: Object.freeze(["assets"]),
   ASSET_REVIEW: Object.freeze(["assets"])
@@ -38,7 +38,9 @@ export function planningActionsForStatus(status, {
 } = {}) {
   const actions = [...(PLANNING_ACTIONS[status] || [])];
   if (!hasCurrentScript) return actions.filter((action) => action === "script");
-  if (!storyboardCurrent) return actions.filter((action) => action === "storyboard");
+  if (!storyboardCurrent) {
+    return actions.filter((action) => action === "script" || action === "storyboard");
+  }
   return actions;
 }
 
@@ -176,7 +178,7 @@ export function scriptPanelMarkup({
   const mayGenerate = canEdit && actions.includes("script");
   const mayConfirm = canEdit && videoProject?.status === "SCRIPT_READY";
   return `<section class="card stack script-panel">
-    <div class="row"><div><p class="eyebrow">剧本</p><h2>${current ? `当前版本 ${esc(current.version)}` : "等待生成并确认"}</h2><p class="small muted">每次生成都会保留独立版本；确认旧版也不会覆盖历史。</p></div>${mayGenerate ? `<button class="secondary" type="button" data-generate-script>生成剧本</button>` : ""}</div>
+    <div class="row"><div><p class="eyebrow">剧本</p><h2>${current ? `当前版本 ${esc(current.version)}` : "等待生成并确认"}</h2><p class="small muted">每次生成都会保留独立版本；确认旧版也不会覆盖历史。</p></div>${mayGenerate ? `<button class="secondary" type="button" data-generate-script>${current ? "重新生成剧本" : "生成剧本"}</button>` : ""}</div>
     ${current ? `<div class="script-current prewrap">${esc(scriptText(current, characterNames) || "当前剧本没有可显示的正文")}</div>` : `<div class="empty">尚未确认剧本。请先根据本次选题生成草案。</div>`}
     <div class="script-version-list">${scripts.length ? scripts.map((item) => `<article class="history-item" data-script-version="${esc(item.id)}"><div class="item-top"><strong>版本 ${esc(item.version || "-")}</strong><span class="tag ${item.id === videoProject?.currentScriptVersionId ? "green" : ""}">${item.id === videoProject?.currentScriptVersionId ? "已确认" : "待选择"}</span></div><details ${item.id === videoProject?.currentScriptVersionId ? "open" : ""}><summary>${esc(item.title || item.summary || `创建于 ${formatDateTime(item.createdAt)}`)}</summary><div class="script-version-preview prewrap">${esc(scriptText(item, characterNames) || "此版本没有可显示的正文")}</div>${mayConfirm && item.id !== videoProject?.currentScriptVersionId ? `<div class="button-row"><button class="ghost small" type="button" data-confirm-script="${esc(item.id)}">确认正在预览的此版本</button></div>` : ""}</details></article>`).join("") : ""}</div>
   </section>`;
@@ -247,7 +249,7 @@ export function videoProjectDetailMarkup({
       <div id="videoProjectMessage" class="small muted" role="status">${esc(message)}</div>
     </section>
     ${scriptPanelMarkup({ videoProject, scripts, canEdit, characterNames })}
-    <section class="card stack planning-actions" ${inFlight ? 'aria-busy="true"' : ""}><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${staleStoryboard ? `<div class="conflict-notice" role="status">当前分镜来自旧剧本，需重新生成分镜后才能编辑、审核或规划素材。</div>` : ""}${inFlight ? `<div class="small muted" role="status">任务处理中，请等待状态更新后继续。</div>` : canEdit ? `<div class="button-row">${actions.includes("storyboard") ? `<button class="secondary" type="button" data-generate-storyboard>生成分镜</button>` : ""}${actions.includes("assets") ? `<button class="secondary" type="button" data-plan-assets>规划素材</button>` : ""}</div>` : ""}</section>
+    <section class="card stack planning-actions" ${inFlight ? 'aria-busy="true"' : ""}><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${staleStoryboard ? `<div class="conflict-notice" role="status">当前分镜来自旧剧本，需重新生成分镜后才能编辑、审核或规划素材。</div>` : ""}${inFlight ? `<div class="small muted" role="status">任务处理中，请等待状态更新后继续。</div>` : canEdit ? `<div class="button-row">${actions.includes("storyboard") ? `<button class="secondary" type="button" data-generate-storyboard>${storyboard ? "重新生成分镜" : "生成分镜"}</button>` : ""}${actions.includes("assets") ? `<button class="secondary" type="button" data-plan-assets>规划素材</button>` : ""}</div>` : ""}</section>
     <div id="storyboardTimelineRoot">${storyboardTimelineMarkup({ storyboard: storyboard || { shots: [], reviews: [] }, characterNames, canEdit: canEditStoryboard, canRegenerate: canRegenerateShot })}</div>
     <div class="two-col video-review-grid">${reviewPanelMarkup({ policy, reviews: storyboard?.reviews || [], canAdmin, allowDecision: actions.includes("review"), accountName: account?.accountName, storyboardRevision: storyboard?.revision })}<section class="card stack"><div><p class="eyebrow">镜头编辑</p><h2>选择一个镜头继续</h2><p class="small muted">可查看版本、选择多个已授权角色、确认素材或创建需求单。</p></div><div id="shotEditorRoot" class="empty">请从时间轴打开一个镜头。</div></section></div>
   </div>`;

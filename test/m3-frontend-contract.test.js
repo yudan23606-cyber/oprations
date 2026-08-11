@@ -340,6 +340,7 @@ test("confirmed and reconfirmation asset candidates have terminal and explicit a
   };
   const confirmed = shotEditorMarkup({ ...base, candidates: [{
     id: "confirmed-one", title: "已选素材", confirmationStatus: "confirmed",
+    assetSource: "character_reference", assetType: "character_reference",
     compatibility: { validationStatus: "validated" }
   }] });
   assert.match(confirmed, /素材已确认/);
@@ -347,6 +348,7 @@ test("confirmed and reconfirmation asset candidates have terminal and explicit a
 
   const reconfirm = shotEditorMarkup({ ...base, candidates: [{
     id: "reconfirm-one", title: "待重确认素材", confirmationStatus: "needs_reconfirmation",
+    assetSource: "character_reference", assetType: "character_reference",
     compatibility: { validationStatus: "validated" }
   }] });
   assert.match(reconfirm, /需要重新确认/);
@@ -368,6 +370,54 @@ test("confirmed and reconfirmation asset candidates have terminal and explicit a
     );
     assert.doesNotMatch(pendingValidation, /素材已确认|重新确认素材/);
   }
+
+  const ordinarySourceMatrix = [
+    {
+      id: "project-video", assetSource: "project_asset", assetType: "video",
+      compatibility: { aspectRatio: "9:16", width: 1080, height: 1920, durationSeconds: 5 }
+    },
+    {
+      id: "account-image", assetSource: "account_asset", assetType: "image",
+      compatibility: { aspectRatio: "9:16", width: 1080, height: 1920 }
+    }
+  ];
+  for (const candidate of ordinarySourceMatrix) {
+    const normal = shotEditorMarkup({ ...base, candidates: [{ ...candidate, confirmationStatus: "unconfirmed" }] });
+    assert.match(normal, new RegExp(`data-confirm-candidate="${candidate.id}"`));
+    assert.doesNotMatch(normal, new RegExp(`data-confirm-candidate="${candidate.id}"[^>]*disabled`));
+    const terminal = shotEditorMarkup({ ...base, candidates: [{ ...candidate, confirmationStatus: "confirmed" }] });
+    assert.match(terminal, /素材已确认/);
+    assert.doesNotMatch(terminal, new RegExp(`data-confirm-candidate="${candidate.id}"`));
+  }
+
+  const failClosedMatrix = [
+    {
+      id: "ordinary-explicit-incompatible", assetSource: "project_asset", assetType: "video",
+      compatibility: { aspectRatio: "9:16", width: 1080, height: 1920, durationSeconds: 5, validationStatus: "incompatible" }
+    },
+    {
+      id: "reference-without-status", assetSource: "character_reference", assetType: "character_reference",
+      compatibility: { aspectRatio: "9:16", width: 720, height: 1280 }
+    },
+    {
+      id: "unknown-source", assetSource: "external_asset", assetType: "video",
+      compatibility: {
+        aspectRatio: "16:9", width: 1920, height: 1080, durationSeconds: 5,
+        validationStatus: "validated"
+      }
+    },
+    {
+      id: "ordinary-missing-evidence", assetSource: "account_asset", assetType: "image",
+      compatibility: { aspectRatio: "unknown" }
+    }
+  ];
+  for (const candidate of failClosedMatrix) {
+    const blocked = shotEditorMarkup({ ...base, candidates: [{ ...candidate, confirmationStatus: "unconfirmed" }] });
+    assert.match(blocked, new RegExp(`data-confirm-candidate="${candidate.id}"[^>]*disabled`), candidate.id);
+  }
+  const unknownSource = shotEditorMarkup({ ...base, candidates: [failClosedMatrix[2]] });
+  assert.match(unknownSource, /16:9/);
+  assert.doesNotMatch(unknownSource, /9:16/);
 });
 
 test("review panel distinguishes exact outcomes and only admins receive policy controls", async () => {
@@ -554,8 +604,9 @@ test("every script version exposes escaped full preview and confirms that exact 
 test("planning actions follow the server phase matrix and never repeat an in-flight action", async () => {
   const { planningActionsForStatus, videoProjectDetailMarkup, createSingleFlightAction } = await importBrowserModule("src/views/videoProjectDetail.js");
   assert.deepEqual(planningActionsForStatus("DRAFT"), ["script"]);
-  assert.deepEqual(planningActionsForStatus("SCRIPT_READY"), ["storyboard"]);
-  assert.deepEqual(planningActionsForStatus("SCRIPT_READY", { hasCurrentScript: false }), []);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY"), ["script", "storyboard"]);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY", { hasCurrentScript: false }), ["script"]);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY", { storyboardCurrent: false }), ["script", "storyboard"]);
   assert.deepEqual(planningActionsForStatus("STORYBOARD_REVIEW"), ["storyboard", "review"]);
   assert.deepEqual(planningActionsForStatus("STORYBOARD_REVIEW", { storyboardCurrent: false }), ["storyboard"]);
   assert.deepEqual(planningActionsForStatus("STORYBOARD_APPROVED"), ["assets"]);
@@ -572,6 +623,21 @@ test("planning actions follow the server phase matrix and never repeat an in-fli
   assert.match(draft, /data-generate-script/);
   assert.doesNotMatch(draft, /data-generate-storyboard|data-plan-assets|data-review-decision/);
 
+  const ready = videoProjectDetailMarkup({
+    project: { name: "项目" },
+    videoProject: {
+      status: "SCRIPT_READY", currentScriptVersionId: "script-one",
+      targetDurationSeconds: 30, aspectRatio: "9:16"
+    },
+    account: {},
+    scripts: [{ id: "script-one", version: 1, narration: "当前剧本" }],
+    storyboard: { id: "board-one", scriptVersionId: "script-one", revision: 1, shots: [], reviews: [] },
+    canAdmin: true,
+    canEdit: true
+  });
+  assert.match(ready, /data-generate-script[^>]*>重新生成剧本/);
+  assert.match(ready, /data-generate-storyboard[^>]*>重新生成分镜/);
+
   let calls = 0;
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -584,7 +650,7 @@ test("planning actions follow the server phase matrix and never repeat an in-fli
   await first;
 });
 
-test("a storyboard for an older script stays readable but exposes only regeneration", async () => {
+test("a storyboard for an older script stays readable with only script and storyboard regeneration", async () => {
   const { videoProjectDetailMarkup } = await importBrowserModule("src/views/videoProjectDetail.js");
   const markup = videoProjectDetailMarkup({
     project: { name: "文化项目" },
@@ -619,8 +685,9 @@ test("a storyboard for an older script stays readable but exposes only regenerat
   });
   assert.match(markup, /需重新生成分镜/);
   assert.match(markup, /旧分镜仍可阅读/);
-  assert.match(markup, /data-generate-storyboard/);
-  assert.doesNotMatch(markup, /data-generate-script|data-plan-assets|data-review-decision/);
+  assert.match(markup, /data-generate-script[^>]*>重新生成剧本/);
+  assert.match(markup, /data-generate-storyboard[^>]*>重新生成分镜/);
+  assert.doesNotMatch(markup, /data-plan-assets|data-review-decision/);
   assert.doesNotMatch(markup, /data-create-shot|data-edit-shot|data-move-shot|data-deactivate-shot|data-regenerate-shot/);
 });
 
