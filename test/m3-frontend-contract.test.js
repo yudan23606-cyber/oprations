@@ -352,6 +352,22 @@ test("confirmed and reconfirmation asset candidates have terminal and explicit a
   assert.match(reconfirm, /需要重新确认/);
   assert.match(reconfirm, /data-confirm-candidate="reconfirm-one"/);
   assert.match(reconfirm, /重新确认素材/);
+
+  for (const confirmationStatus of ["unconfirmed", "confirmed", "needs_reconfirmation"]) {
+    const pendingValidation = shotEditorMarkup({ ...base, candidates: [{
+      id: `validation-${confirmationStatus}`,
+      title: "兼容性待验证素材",
+      confirmationStatus,
+      compatibility: { validationStatus: "needs_validation" }
+    }] });
+    assert.match(pendingValidation, /待验证/, confirmationStatus);
+    assert.match(
+      pendingValidation,
+      new RegExp(`data-confirm-candidate="validation-${confirmationStatus}"[^>]*disabled`),
+      confirmationStatus
+    );
+    assert.doesNotMatch(pendingValidation, /素材已确认|重新确认素材/);
+  }
 });
 
 test("review panel distinguishes exact outcomes and only admins receive policy controls", async () => {
@@ -507,17 +523,26 @@ test("every script version exposes escaped full preview and confirms that exact 
     scripts: [
       {
         id: "script-one", version: 1, narration: "第一版完整旁白 <script>alert(1)</script>",
-        scenes: [{ action: "第一版场景中的完整动作", beats: [{ voiceover: "嵌套段落旁白" }] }]
+        scenes: [{
+          action: "第一版场景中的完整动作",
+          beats: [{ voiceover: "嵌套段落旁白", trace: "trace-secret-value" }],
+          characterIds: ["character-secret-a"],
+          referenceIds: ["reference-secret-a"]
+        }],
+        referenceIds: ["root-reference-secret"]
       },
       { id: "script-two", version: 2, dialogue: "第二版完整台词" }
     ],
-    canEdit: true
+    canEdit: true,
+    characterNames: new Map([["character-secret-a", "展览讲解员"]])
   });
   assert.match(markup, /第一版完整旁白/);
   assert.match(markup, /第二版完整台词/);
   assert.match(markup, /第一版场景中的完整动作/);
   assert.match(markup, /嵌套段落旁白/);
+  assert.match(markup, /展览讲解员/);
   assert.doesNotMatch(markup, /<script>alert/);
+  assert.doesNotMatch(visibleText(markup), /character-secret-a|reference-secret-a|root-reference-secret|trace-secret-value/);
   for (const id of ["script-one", "script-two"]) {
     const cardStart = markup.indexOf(`data-script-version="${id}"`);
     const nextCard = markup.indexOf("data-script-version=", cardStart + 1);
@@ -529,8 +554,10 @@ test("every script version exposes escaped full preview and confirms that exact 
 test("planning actions follow the server phase matrix and never repeat an in-flight action", async () => {
   const { planningActionsForStatus, videoProjectDetailMarkup, createSingleFlightAction } = await importBrowserModule("src/views/videoProjectDetail.js");
   assert.deepEqual(planningActionsForStatus("DRAFT"), ["script"]);
-  assert.deepEqual(planningActionsForStatus("SCRIPT_READY"), ["script", "storyboard"]);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY"), ["storyboard"]);
+  assert.deepEqual(planningActionsForStatus("SCRIPT_READY", { hasCurrentScript: false }), []);
   assert.deepEqual(planningActionsForStatus("STORYBOARD_REVIEW"), ["storyboard", "review"]);
+  assert.deepEqual(planningActionsForStatus("STORYBOARD_REVIEW", { storyboardCurrent: false }), ["storyboard"]);
   assert.deepEqual(planningActionsForStatus("STORYBOARD_APPROVED"), ["assets"]);
   for (const status of ["SCRIPT_GENERATING", "STORYBOARD_GENERATING", "ASSET_PLANNING"]) {
     assert.deepEqual(planningActionsForStatus(status), []);
@@ -555,6 +582,46 @@ test("planning actions follow the server phase matrix and never repeat an in-fli
   assert.equal(duplicate, undefined);
   release();
   await first;
+});
+
+test("a storyboard for an older script stays readable but exposes only regeneration", async () => {
+  const { videoProjectDetailMarkup } = await importBrowserModule("src/views/videoProjectDetail.js");
+  const markup = videoProjectDetailMarkup({
+    project: { name: "文化项目" },
+    videoProject: {
+      status: "SCRIPT_READY",
+      currentScriptVersionId: "script-new",
+      targetDurationSeconds: 30,
+      aspectRatio: "9:16"
+    },
+    account: { accountName: "文化号" },
+    scripts: [{ id: "script-new", version: 2, narration: "新剧本" }],
+    storyboard: {
+      id: "board-old",
+      scriptVersionId: "script-old",
+      revision: 4,
+      reviews: [{ storyboardRevision: 4, decision: "pass" }],
+      shots: [{
+        id: "shot-old",
+        status: "ACTIVE",
+        currentVersionId: "shot-version-old",
+        currentVersion: {
+          id: "shot-version-old",
+          visualType: "image",
+          durationSeconds: 5,
+          scene: "旧分镜仍可阅读",
+          characterIds: []
+        }
+      }]
+    },
+    canAdmin: true,
+    canEdit: true
+  });
+  assert.match(markup, /需重新生成分镜/);
+  assert.match(markup, /旧分镜仍可阅读/);
+  assert.match(markup, /data-generate-storyboard/);
+  assert.doesNotMatch(markup, /data-generate-script|data-plan-assets|data-review-decision/);
+  assert.doesNotMatch(markup, /data-create-shot|data-edit-shot|data-move-shot|data-deactivate-shot|data-regenerate-shot/);
 });
 
 test("creation wizard excludes accounts the current member cannot operate while the list stays readable", async () => {

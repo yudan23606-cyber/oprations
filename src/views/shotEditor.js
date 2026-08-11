@@ -45,32 +45,40 @@ function characterChoice(access, selectedIds, primaryCharacterId) {
   return `<label class="checkline"><input type="checkbox" name="characterIds" value="${esc(character.id)}" ${checked} ${isPrimary ? "required data-primary-character" : ""} /> <span>${esc(character.name || "角色名称不可用")}<small>${source}${primary}</small></span></label>`;
 }
 
-function compatibilityState(candidate) {
-  return String(candidate?.confirmationStatus || candidate?.compatibility?.validationStatus
-    || candidate?.compatibility?.state || candidate?.compatibility?.compatibilityState
-    || candidate?.compatibilityState || "").toLowerCase();
+function confirmationState(candidate) {
+  return String(candidate?.confirmationStatus || "unconfirmed").toLowerCase();
 }
 
-function candidateBlocked(candidate) {
-  const state = compatibilityState(candidate);
-  return state === "needs_validation" || state === "incompatible";
+function compatibilityValidationState(candidate) {
+  return String(candidate?.compatibility?.validationStatus || candidate?.compatibility?.state
+    || candidate?.compatibility?.compatibilityState || candidate?.compatibilityState || "").toLowerCase();
+}
+
+function candidatePresentation(candidate) {
+  const confirmation = confirmationState(candidate);
+  const compatibility = compatibilityValidationState(candidate);
+  const validated = compatibility === "validated";
+  if (!validated) {
+    return { blocked: true, terminal: false, reconfirm: false, label: "待验证", action: "待验证后确认" };
+  }
+  if (confirmation === "confirmed") {
+    return { blocked: false, terminal: true, reconfirm: false, label: "素材已确认", action: "" };
+  }
+  if (confirmation === "needs_reconfirmation") {
+    return { blocked: false, terminal: false, reconfirm: true, label: "需要重新确认", action: "重新确认素材" };
+  }
+  return { blocked: false, terminal: false, reconfirm: false, label: "可确认", action: "确认使用" };
 }
 
 function candidateCard(candidate, canEdit) {
-  const state = compatibilityState(candidate);
-  const confirmed = state === "confirmed";
-  const reconfirm = state === "needs_reconfirmation";
-  const blocked = candidateBlocked(candidate);
+  const presentation = candidatePresentation(candidate);
   const score = Number(candidate.score);
   const scoreLabel = Number.isFinite(score) ? `${Math.round(score * 100)}%` : "待评分";
-  const compatibility = confirmed ? "素材已确认"
-    : reconfirm ? "需要重新确认"
-      : blocked ? "待验证" : "可确认";
   return `<article class="asset-candidate">
-    <div class="item-top"><div><h3>${esc(candidate.title || "候选素材")}</h3><p class="small muted">匹配度 ${esc(scoreLabel)}</p></div><span class="tag ${blocked ? "gold" : "green"}">${compatibility}</span></div>
+    <div class="item-top"><div><h3>${esc(candidate.title || "候选素材")}</h3><p class="small muted">匹配度 ${esc(scoreLabel)}</p></div><span class="tag ${presentation.blocked ? "gold" : "green"}">${presentation.label}</span></div>
     <p class="muted">${esc(candidate.reason || "暂无推荐说明")}</p>
     <p class="small muted">比例 ${esc(candidate.compatibility?.aspectRatio || "待确认")} · ${esc(candidate.assetType || "素材")}</p>
-    ${canEdit && !confirmed ? `<div class="button-row"><button class="secondary small" type="button" data-confirm-candidate="${esc(candidate.id)}" ${blocked ? "disabled" : ""}>${reconfirm ? "重新确认素材" : "确认使用"}</button></div>` : ""}
+    ${canEdit && !presentation.terminal ? `<div class="button-row"><button class="secondary small" type="button" data-confirm-candidate="${esc(candidate.id)}" ${presentation.blocked ? "disabled" : ""}>${presentation.action}</button></div>` : ""}
   </article>`;
 }
 

@@ -23,7 +23,7 @@ const DETAIL_RENDER_TOKENS = new WeakMap();
 
 const PLANNING_ACTIONS = Object.freeze({
   DRAFT: Object.freeze(["script"]),
-  SCRIPT_READY: Object.freeze(["script", "storyboard"]),
+  SCRIPT_READY: Object.freeze(["storyboard"]),
   STORYBOARD_REVIEW: Object.freeze(["storyboard", "review"]),
   STORYBOARD_APPROVED: Object.freeze(["assets"]),
   ASSET_REVIEW: Object.freeze(["assets"])
@@ -32,8 +32,20 @@ const PLANNING_ACTIONS = Object.freeze({
 const IN_FLIGHT_STATUSES = new Set(["SCRIPT_GENERATING", "STORYBOARD_GENERATING", "ASSET_PLANNING"]);
 const SHOT_REGEN_STATUSES = new Set(["STORYBOARD_REVIEW", "STORYBOARD_APPROVED", "ASSET_REVIEW"]);
 
-export function planningActionsForStatus(status) {
-  return [...(PLANNING_ACTIONS[status] || [])];
+export function planningActionsForStatus(status, {
+  hasCurrentScript = true,
+  storyboardCurrent = true
+} = {}) {
+  const actions = [...(PLANNING_ACTIONS[status] || [])];
+  if (!hasCurrentScript) return actions.filter((action) => action === "script");
+  if (!storyboardCurrent) return actions.filter((action) => action === "storyboard");
+  return actions;
+}
+
+export function storyboardMatchesCurrentScript(videoProject, storyboard) {
+  return Boolean(videoProject?.currentScriptVersionId
+    && storyboard?.scriptVersionId
+    && storyboard.scriptVersionId === videoProject.currentScriptVersionId);
 }
 
 export function createSingleFlightAction(action, { onBusyChange = () => {} } = {}) {
@@ -118,32 +130,55 @@ function canEditProjectAccount(project, account) {
   return !explicit || explicit.includes(state.user.id);
 }
 
-function scriptText(script) {
-  const lines = [script.summary, script.narration, script.dialogue];
-  const skipKey = (key) => key === "id" || key.endsWith("Id") || key === "version"
-    || key.startsWith("created") || key === "modelId" || key === "providerId";
-  const collect = (value, key = "") => {
-    if (skipKey(key)) return;
-    if (typeof value === "string" && value.trim()) lines.push(value);
-    else if (Array.isArray(value)) value.forEach((item) => collect(item));
-    else if (value && typeof value === "object") {
-      for (const [nestedKey, nested] of Object.entries(value)) collect(nested, nestedKey);
+const SCRIPT_AUTHORED_TEXT_FIELDS = new Set([
+  "title", "summary", "narration", "dialogue", "description", "text", "action",
+  "voiceover", "onScreenText", "setting", "subject", "caption", "callToAction"
+]);
+const SCRIPT_CONTENT_CONTAINERS = new Set(["scenes", "segments", "beats", "sections"]);
+
+function scriptText(script, characterNames = new Map()) {
+  const lines = [];
+  const characterName = (characterId) => characterNames?.get?.(characterId)
+    || (characterNames && typeof characterNames === "object" ? characterNames[characterId] : "")
+    || "";
+  const collect = (value, fromContainer = false) => {
+    if (typeof value === "string") {
+      if (fromContainer && value.trim()) lines.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item) => collect(item, true));
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    for (const [key, nested] of Object.entries(value)) {
+      if (SCRIPT_AUTHORED_TEXT_FIELDS.has(key) && typeof nested === "string" && nested.trim()) {
+        lines.push(nested);
+      } else if (key === "characterIds" && Array.isArray(nested)) {
+        const names = [...new Set(nested.map(characterName).filter(Boolean))];
+        if (names.length) lines.push(`出镜角色：${names.join("、")}`);
+      } else if (SCRIPT_CONTENT_CONTAINERS.has(key)) {
+        collect(nested, true);
+      }
     }
   };
-  collect(script.scenes || []);
-  collect(script.segments || []);
-  return [...new Set(lines.filter((line) => typeof line === "string" && line.trim()))].join("\n\n");
+  collect(script);
+  return [...new Set(lines)].join("\n\n");
 }
 
-export function scriptPanelMarkup({ videoProject, scripts = [], canEdit = false } = {}) {
+export function scriptPanelMarkup({
+  videoProject, scripts = [], canEdit = false, characterNames = new Map()
+} = {}) {
   const current = scripts.find((item) => item.id === videoProject?.currentScriptVersionId);
-  const actions = planningActionsForStatus(videoProject?.status);
+  const actions = planningActionsForStatus(videoProject?.status, {
+    hasCurrentScript: Boolean(videoProject?.currentScriptVersionId)
+  });
   const mayGenerate = canEdit && actions.includes("script");
   const mayConfirm = canEdit && videoProject?.status === "SCRIPT_READY";
   return `<section class="card stack script-panel">
     <div class="row"><div><p class="eyebrow">剧本</p><h2>${current ? `当前版本 ${esc(current.version)}` : "等待生成并确认"}</h2><p class="small muted">每次生成都会保留独立版本；确认旧版也不会覆盖历史。</p></div>${mayGenerate ? `<button class="secondary" type="button" data-generate-script>生成剧本</button>` : ""}</div>
-    ${current ? `<div class="script-current prewrap">${esc(scriptText(current) || "当前剧本没有可显示的正文")}</div>` : `<div class="empty">尚未确认剧本。请先根据本次选题生成草案。</div>`}
-    <div class="script-version-list">${scripts.length ? scripts.map((item) => `<article class="history-item" data-script-version="${esc(item.id)}"><div class="item-top"><strong>版本 ${esc(item.version || "-")}</strong><span class="tag ${item.id === videoProject?.currentScriptVersionId ? "green" : ""}">${item.id === videoProject?.currentScriptVersionId ? "已确认" : "待选择"}</span></div><details ${item.id === videoProject?.currentScriptVersionId ? "open" : ""}><summary>${esc(item.title || item.summary || `创建于 ${formatDateTime(item.createdAt)}`)}</summary><div class="script-version-preview prewrap">${esc(scriptText(item) || "此版本没有可显示的正文")}</div>${mayConfirm && item.id !== videoProject?.currentScriptVersionId ? `<div class="button-row"><button class="ghost small" type="button" data-confirm-script="${esc(item.id)}">确认正在预览的此版本</button></div>` : ""}</details></article>`).join("") : ""}</div>
+    ${current ? `<div class="script-current prewrap">${esc(scriptText(current, characterNames) || "当前剧本没有可显示的正文")}</div>` : `<div class="empty">尚未确认剧本。请先根据本次选题生成草案。</div>`}
+    <div class="script-version-list">${scripts.length ? scripts.map((item) => `<article class="history-item" data-script-version="${esc(item.id)}"><div class="item-top"><strong>版本 ${esc(item.version || "-")}</strong><span class="tag ${item.id === videoProject?.currentScriptVersionId ? "green" : ""}">${item.id === videoProject?.currentScriptVersionId ? "已确认" : "待选择"}</span></div><details ${item.id === videoProject?.currentScriptVersionId ? "open" : ""}><summary>${esc(item.title || item.summary || `创建于 ${formatDateTime(item.createdAt)}`)}</summary><div class="script-version-preview prewrap">${esc(scriptText(item, characterNames) || "此版本没有可显示的正文")}</div>${mayConfirm && item.id !== videoProject?.currentScriptVersionId ? `<div class="button-row"><button class="ghost small" type="button" data-confirm-script="${esc(item.id)}">确认正在预览的此版本</button></div>` : ""}</details></article>`).join("") : ""}</div>
   </section>`;
 }
 
@@ -196,9 +231,12 @@ export function videoProjectDetailMarkup({
   canEdit = false,
   message = ""
 } = {}) {
-  const actions = planningActionsForStatus(videoProject?.status);
+  const hasCurrentScript = Boolean(videoProject?.currentScriptVersionId);
+  const storyboardCurrent = storyboardMatchesCurrentScript(videoProject, storyboard);
+  const actions = planningActionsForStatus(videoProject?.status, { hasCurrentScript, storyboardCurrent });
   const inFlight = IN_FLIGHT_STATUSES.has(videoProject?.status);
-  const canEditStoryboard = canEdit && Boolean(storyboard) && !inFlight;
+  const staleStoryboard = Boolean(storyboard) && !storyboardCurrent;
+  const canEditStoryboard = canEdit && storyboardCurrent && !inFlight;
   const canRegenerateShot = canEditStoryboard && SHOT_REGEN_STATUSES.has(videoProject?.status);
   return `<div class="video-project-detail stack">
     <div class="detail-toolbar row"><button class="ghost" type="button" data-back-video-projects>返回策划列表</button><button class="secondary" type="button" data-refresh-video-project>刷新状态</button></div>
@@ -208,8 +246,8 @@ export function videoProjectDetailMarkup({
       <dl class="video-project-meta"><div><dt>主角色</dt><dd>${esc(primaryCharacterName)}</dd></div><div><dt>目标时长</dt><dd>${esc(videoProject?.targetDurationSeconds)} 秒</dd></div><div><dt>比例</dt><dd>${esc(videoProject?.aspectRatio || "9:16")}</dd></div><div><dt>当前阶段</dt><dd>${esc(statusDescription(videoProject?.status))}</dd></div></dl>
       <div id="videoProjectMessage" class="small muted" role="status">${esc(message)}</div>
     </section>
-    ${scriptPanelMarkup({ videoProject, scripts, canEdit })}
-    <section class="card stack planning-actions" ${inFlight ? 'aria-busy="true"' : ""}><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${inFlight ? `<div class="small muted" role="status">任务处理中，请等待状态更新后继续。</div>` : canEdit ? `<div class="button-row">${actions.includes("storyboard") ? `<button class="secondary" type="button" data-generate-storyboard>生成分镜</button>` : ""}${actions.includes("assets") ? `<button class="secondary" type="button" data-plan-assets>规划素材</button>` : ""}</div>` : ""}</section>
+    ${scriptPanelMarkup({ videoProject, scripts, canEdit, characterNames })}
+    <section class="card stack planning-actions" ${inFlight ? 'aria-busy="true"' : ""}><div><h2>分镜与素材</h2><p class="small muted">先确认剧本，再生成分镜；分镜通过后再规划可用素材。</p></div>${staleStoryboard ? `<div class="conflict-notice" role="status">当前分镜来自旧剧本，需重新生成分镜后才能编辑、审核或规划素材。</div>` : ""}${inFlight ? `<div class="small muted" role="status">任务处理中，请等待状态更新后继续。</div>` : canEdit ? `<div class="button-row">${actions.includes("storyboard") ? `<button class="secondary" type="button" data-generate-storyboard>生成分镜</button>` : ""}${actions.includes("assets") ? `<button class="secondary" type="button" data-plan-assets>规划素材</button>` : ""}</div>` : ""}</section>
     <div id="storyboardTimelineRoot">${storyboardTimelineMarkup({ storyboard: storyboard || { shots: [], reviews: [] }, characterNames, canEdit: canEditStoryboard, canRegenerate: canRegenerateShot })}</div>
     <div class="two-col video-review-grid">${reviewPanelMarkup({ policy, reviews: storyboard?.reviews || [], canAdmin, allowDecision: actions.includes("review"), accountName: account?.accountName, storyboardRevision: storyboard?.revision })}<section class="card stack"><div><p class="eyebrow">镜头编辑</p><h2>选择一个镜头继续</h2><p class="small muted">可查看版本、选择多个已授权角色、确认素材或创建需求单。</p></div><div id="shotEditorRoot" class="empty">请从时间轴打开一个镜头。</div></section></div>
   </div>`;
@@ -250,7 +288,8 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
     const characterNames = roleNameMap(roles);
     const canAdmin = canAdminister(project);
     const canEdit = canEditProjectAccount(project, account) && videoProject.status !== "CANCELLED";
-    const canEditStoryboard = canEdit && Boolean(storyboard) && !IN_FLIGHT_STATUSES.has(videoProject.status);
+    const storyboardCurrent = storyboardMatchesCurrentScript(videoProject, storyboard);
+    const canEditStoryboard = canEdit && storyboardCurrent && !IN_FLIGHT_STATUSES.has(videoProject.status);
     const canRegenerateShot = canEditStoryboard && SHOT_REGEN_STATUSES.has(videoProject.status);
     root.innerHTML = videoProjectDetailMarkup({
       project,
@@ -376,7 +415,7 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
           candidates: workspace.candidates,
           requirements: workspace.requirements,
           consumerFactSources: currentBoard.consumerFactSources || [],
-          canEdit,
+          canEdit: canEditStoryboard && storyboardMatchesCurrentScript(videoProject, currentBoard),
           onReload: () => reload({ openShotId: shotId }),
           onSave: (payload) => mutate(
             () => api.patch(`/api/projects/${project.id}/shots/${shotId}`, payload),
@@ -428,7 +467,7 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
         primaryCharacterId: videoProject.primaryCharacterId,
         characters: roles,
         consumerFactSources: storyboard.consumerFactSources || [],
-        versions: [], candidates: [], requirements: [], canEdit,
+        versions: [], candidates: [], requirements: [], canEdit: canEditStoryboard,
         onSave: (payload) => {
           const { expectedCurrentVersionId, ...createPayload } = payload;
           mutate(
