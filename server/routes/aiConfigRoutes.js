@@ -9,51 +9,112 @@ const {
   validateModelSelection
 } = require("../ai/modelCatalog");
 const { resolveModelConfig } = require("../ai/modelResolver");
-const { sanitizeUsage } = require("../ai/executionLog");
+const { sanitizeSnapshotValue } = require("../characterSnapshot");
 const { sanitize } = require("./platformAccountRoutes");
 
 const MAX_PUBLIC_LOG_TEXT_LENGTH = 200;
+const SAFE_LOG_IDENTIFIER = /^[a-z0-9][a-z0-9_.:-]{0,199}$/i;
+const SENSITIVE_LOG_VALUE_TOKENS = [
+  "authorization", "credential", "password", "secret", "token", "apikey",
+  "accesstoken", "refreshtoken", "bearertoken", "privatekey", "clientsecret",
+  "prompt", "context", "path"
+];
+const CREDENTIAL_SHAPED_LOG_VALUE = /\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[a-z0-9_-]{20,}|xox[baprs]-[a-z0-9-]{10,})\b/i;
+const PUBLIC_USAGE_SCALARS = [
+  "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens", "tokens",
+  "cached_tokens", "reasoning_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"
+];
+const PUBLIC_USAGE_DETAILS = {
+  prompt_tokens_details: ["cached_tokens", "audio_tokens"],
+  completion_tokens_details: [
+    "reasoning_tokens", "audio_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens"
+  ],
+  input_tokens_details: ["cached_tokens", "audio_tokens"],
+  output_tokens_details: ["reasoning_tokens", "audio_tokens"]
+};
 
-function boundedLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH) {
-  return typeof value === "string" ? value.slice(0, maxLength) : "";
+function safeLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) return "";
+  const sanitized = sanitizeSnapshotValue(text);
+  const normalized = text.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  if (sanitized !== text || CREDENTIAL_SHAPED_LOG_VALUE.test(text)
+    || SENSITIVE_LOG_VALUE_TOKENS.some((token) => normalized.includes(token))) {
+    return "";
+  }
+  return text.slice(0, maxLength);
+}
+
+function safeLogIdentifier(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (raw.length > MAX_PUBLIC_LOG_TEXT_LENGTH) return "";
+  const text = safeLogText(value);
+  return SAFE_LOG_IDENTIFIER.test(text) ? text : "";
 }
 
 function nonNegativeNumber(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function nonNegativeInteger(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function publicTokenUsage(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const usage = {};
+  for (const key of PUBLIC_USAGE_SCALARS) {
+    const safe = nonNegativeInteger(value[key]);
+    if (safe !== null) usage[key] = safe;
+  }
+  for (const [branch, fields] of Object.entries(PUBLIC_USAGE_DETAILS)) {
+    const source = value[branch];
+    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+    const details = {};
+    for (const key of fields) {
+      const safe = nonNegativeInteger(source[key]);
+      if (safe !== null) details[key] = safe;
+    }
+    if (Object.keys(details).length) usage[branch] = details;
+  }
+  return Object.keys(usage).length ? usage : null;
+}
+
+function publicTimestamp(value) {
+  const text = safeLogText(value, 40);
+  if (!text) return "";
+  const timestamp = new Date(text);
+  return Number.isNaN(timestamp.getTime()) ? "" : timestamp.toISOString();
+}
+
 function publicExecutionError(error) {
-  if (!error || typeof error !== "object") return null;
-  const name = /^[a-z][a-z0-9_.-]{0,99}$/i.test(error.name || "") ? error.name : "Error";
-  const code = /^[a-z0-9_.-]{1,100}$/i.test(error.code || "") ? error.code : "";
+  if (!error || typeof error !== "object" || Array.isArray(error)) return null;
   return {
-    name,
-    ...(code ? { code } : {}),
+    name: "Error",
+    code: "AI_EXECUTION_FAILED",
     message: "AI model execution failed."
   };
 }
 
 function publicExecutionLog(item) {
   return {
-    id: boundedLogText(item?.id),
-    projectId: boundedLogText(item?.projectId),
-    accountId: boundedLogText(item?.accountId),
-    workflowId: boundedLogText(item?.workflowId),
-    nodeKey: boundedLogText(item?.nodeKey),
-    taskType: boundedLogText(item?.taskType),
-    capability: boundedLogText(item?.capability),
-    provider: boundedLogText(item?.provider),
-    modelId: boundedLogText(item?.modelId),
-    modelName: boundedLogText(item?.modelName),
-    configSource: boundedLogText(item?.configSource),
-    tokenUsage: item?.tokenUsage && typeof item.tokenUsage === "object"
-      ? sanitizeUsage(item.tokenUsage)
-      : null,
+    id: safeLogIdentifier(item?.id),
+    projectId: safeLogIdentifier(item?.projectId),
+    accountId: safeLogIdentifier(item?.accountId),
+    workflowId: safeLogIdentifier(item?.workflowId),
+    nodeKey: safeLogIdentifier(item?.nodeKey),
+    taskType: safeLogIdentifier(item?.taskType),
+    capability: safeLogIdentifier(item?.capability),
+    provider: safeLogIdentifier(item?.provider),
+    modelId: safeLogIdentifier(item?.modelId),
+    modelName: safeLogText(item?.modelName),
+    configSource: safeLogIdentifier(item?.configSource),
+    tokenUsage: publicTokenUsage(item?.tokenUsage),
     cost: nonNegativeNumber(item?.cost),
-    durationMs: nonNegativeNumber(item?.durationMs),
+    durationMs: nonNegativeInteger(item?.durationMs),
     status: item?.status === "success" || item?.status === "failed" ? item.status : "unknown",
     error: publicExecutionError(item?.error),
-    createdAt: boundedLogText(item?.createdAt, 40)
+    createdAt: publicTimestamp(item?.createdAt)
   };
 }
 

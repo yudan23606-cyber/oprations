@@ -976,7 +976,7 @@ node server/migrate.js
 
 ### 16.14 敏感数据和日志边界
 
-面向项目成员的 `GET /api/projects/:projectId/ai-executions` 采用闭合字段白名单，只返回有长度上限的执行记录/项目/账号/工作流/节点/模型 ID，有限状态、模型名称、token usage、cost、耗时、时间戳和稳定安全错误。该 DTO 不返回 `workflowRunId`、`invocationId`/parent/root lineage、`promptHash`、`inputSnapshot`、`outputSnapshot` 或任意 Prompt/上下文。其他 API DTO、任务结果、审核记录、审计明细和 M4 清单采用同样的最小披露原则，并递归移除或脱敏：
+面向项目成员的 `GET /api/projects/:projectId/ai-executions` 采用闭合字段和值白名单，只返回有长度上限的执行记录/项目/账号/工作流/节点/模型 ID，有限状态、模型名称、token usage、cost、耗时、时间戳和稳定安全错误。ID/枚举字段必须符合受控标识符格式，否则返回空值；provider/model 等显示值先执行路径、凭据、token、Prompt/context 的值级过滤；时间戳必须能规范化为 ISO；usage 只投影已知 token 数值键和固定 detail 子键，不复制数组或未知嵌套键；错误 name/code/message 使用固定安全分类，不使用持久化原值。该 DTO 不返回 `workflowRunId`、`invocationId`/parent/root lineage、`promptHash`、`inputSnapshot`、`outputSnapshot` 或任意 Prompt/上下文。其他 API DTO、任务结果、审核记录、审计明细和 M4 清单采用同样的最小披露原则，并递归移除或脱敏：
 
 - API Key、Bearer/JWT、GitHub/云厂商/token 形态的字符串、密码、credential、private key；
 - Prompt、无限制知识库原文、角色拥有方知识、Provider 请求/响应正文和原始错误；

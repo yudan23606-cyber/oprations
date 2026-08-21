@@ -119,6 +119,45 @@ test("M1 account and AI configuration API contracts", async (t) => {
       secret: "nested-error-secret"
     },
     createdAt: "2026-08-21T00:00:00.000Z"
+  }, {
+    id: "C:\\private\\execution.json",
+    invocationId: "polluted-invocation",
+    projectId,
+    accountId: "Bearer ghp_abcdefghijklmnopqrstuvwxyz123456",
+    workflowId: "workflow_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    nodeKey: "prompt=top-secret",
+    taskType: "C:\\private\\task",
+    capability: "context=private-facts",
+    provider: "Bearer provider-secret",
+    modelId: "../models/private",
+    modelName: "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+    configSource: "ghp_abcdefghijklmnopqrstuvwxyz123456",
+    tokenUsage: {
+      prompt_tokens: 11,
+      completion_tokens: 12,
+      total_tokens: 23,
+      prompt_tokens_details: {
+        cached_tokens: 4,
+        privatePathToken: 456,
+        attackerNumeric: 999
+      },
+      completion_tokens_details: {
+        reasoning_tokens: 2,
+        bearerToken: 123
+      },
+      bearerToken: 321,
+      nested: { privatePathToken: 654 },
+      attackerArray: [{ total_tokens: 777 }]
+    },
+    cost: 1.25,
+    durationMs: 250,
+    status: "failed",
+    error: {
+      name: "sk-proj-errorcredential",
+      code: "BearerSecretToken",
+      message: "C:\\private\\provider.log prompt=top-secret"
+    },
+    createdAt: "C:\\private\\timestamp"
   });
   fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
 
@@ -233,6 +272,7 @@ test("M1 account and AI configuration API contracts", async (t) => {
   await t.test("lists only project execution logs and audits mutations without secrets", async () => {
     const ownLogs = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-executions`, memberToken);
     assert.equal(ownLogs.status, 200);
+    assert.equal(ownLogs.body.items.length, 2);
     assert.ok(ownLogs.body.items.every((item) => item.projectId === projectId));
     const execution = ownLogs.body.items.find((item) => item.id === "ai_exec_public_contract");
     assert.deepEqual(execution, {
@@ -251,12 +291,37 @@ test("M1 account and AI configuration API contracts", async (t) => {
       cost: 0.02,
       durationMs: 125,
       status: "failed",
-      error: { name: "Error", code: "E_PROVIDER", message: "AI model execution failed." },
+      error: { name: "Error", code: "AI_EXECUTION_FAILED", message: "AI model execution failed." },
       createdAt: "2026-08-21T00:00:00.000Z"
+    });
+    assert.deepEqual(ownLogs.body.items[1], {
+      id: "",
+      projectId,
+      accountId: "",
+      workflowId: "",
+      nodeKey: "",
+      taskType: "",
+      capability: "",
+      provider: "",
+      modelId: "",
+      modelName: "",
+      configSource: "",
+      tokenUsage: {
+        prompt_tokens: 11,
+        completion_tokens: 12,
+        total_tokens: 23,
+        prompt_tokens_details: { cached_tokens: 4 },
+        completion_tokens_details: { reasoning_tokens: 2 }
+      },
+      cost: 1.25,
+      durationMs: 250,
+      status: "failed",
+      error: { name: "Error", code: "AI_EXECUTION_FAILED", message: "AI model execution failed." },
+      createdAt: ""
     });
     assert.doesNotMatch(
       JSON.stringify(ownLogs.body),
-      /"(?:invocationId|parentInvocationId|rootInvocationId|workflowRunId|promptHash|inputSnapshot|outputSnapshot)"|trace_must|server composed prompt|consumer context|generated output|private|bearer-secret|nested-error/i
+      /"(?:invocationId|parentInvocationId|rootInvocationId|workflowRunId|promptHash|inputSnapshot|outputSnapshot|bearerToken|privatePathToken|attackerNumeric|attackerArray)"|trace_must|server composed prompt|consumer context|generated output|private|bearer|sk-proj|prompt=|context=|nested-error/i
     );
     assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-executions`, memberToken)).status, 403);
 

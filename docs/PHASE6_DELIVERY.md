@@ -203,7 +203,7 @@ Invoke-RestMethod http://127.0.0.1:8787/api/health
 3. 项目管理员可读取并修改账号审核策略。
 4. `GET /api/jobs/:jobId` 只返回白名单任务 DTO。
 5. `GET .../manifest` 在授权、版本或状态变化后返回 `409`，不会返回旧清单。
-6. `GET /api/projects/:projectId/ai-executions` 只返回有界业务 ID、状态、模型、usage、cost、耗时、时间戳和稳定错误；API、审计和前端可见执行日志中搜索不到 API Key、Bearer、绝对路径、Base64、Prompt/输入输出快照、Provider 原始错误或 invocation/trace/checkpoint。
+6. `GET /api/projects/:projectId/ai-executions` 只返回格式有效的有界业务 ID、值级清理后的模型字段、固定 token 数值 schema、cost、耗时、规范 ISO 时间戳和固定安全错误分类；污染 ID/枚举/时间置空，usage 的数组、未知键和未知嵌套键不投影。API、审计和前端可见执行日志中搜索不到 API Key、Bearer、绝对/相对路径、Base64、Prompt/context、输入输出快照、Provider 原始错误或 invocation/trace/checkpoint。
 
 ## 6. 状态、审核和并发运行检查
 
@@ -254,7 +254,7 @@ Task 8 工作流先创建不可变队列意图 `m3.workflow.run`，其中 `execu
 
 ## 8. 安全与数据边界检查
 
-M3 的公开边界只允许受控业务字段：项目/账号/视频/剧本/分镜/revision/镜头/版本/候选/需求/模型 ID、有限状态、评分、理由和时间。前端可见 AI 执行日志额外只允许有界 node/task/capability/config source、模型名称、usage、cost、耗时和稳定安全错误。
+M3 的公开边界只允许受控业务字段：项目/账号/视频/剧本/分镜/revision/镜头/版本/候选/需求/模型 ID、有限状态、评分、理由和时间。前端可见 AI 执行日志额外只允许格式有效且有界的 node/task/capability/config source、经过统一值级过滤的模型名称、固定数值键 usage、cost、耗时、规范时间和固定安全错误分类；字段名在白名单内也不代表其持久化值可直接返回。
 
 以下内容不得进入 API DTO、任务结果、审核记录、审计日志、前端可见 AI 执行日志或 M4 清单：
 
