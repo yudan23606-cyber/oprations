@@ -180,6 +180,18 @@ async function request(baseUrl, method, pathname, token, body) {
   return { status: response.status, body: await response.json() };
 }
 
+async function requestRawJson(baseUrl, method, pathname, token, rawBody) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json"
+    },
+    body: rawBody
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 async function waitForPersisted(dataFile, predicate) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const db = JSON.parse(fs.readFileSync(dataFile, "utf8"));
@@ -328,9 +340,10 @@ test("workflow instruction projection removes sensitive field values wherever th
   const apiKey = "LEAKED-API-KEY-VALUE";
   const nestedToken = `${apiKey}-LONGER-TOKEN`;
   const nestedPassword = "LEAKED-NESTED-PASSWORD-VALUE";
+  const compactSecret = "LEAKED-COMPACT-SECRET-VALUE";
   const projected = sanitizeStoryboardJobInput("video.script.generate", {
     instructions: {
-      note: `Keep the ordinary exhibition angle; never repeat ${apiKey}.`,
+      note: `Keep the ordinary exhibition angle; never repeat ${apiKey} or ${compactSecret}.`,
       constraints: [
         "Keep every ordinary claim sourced",
         `Never expose ${nestedToken}`,
@@ -342,6 +355,7 @@ test("workflow instruction projection removes sensitive field values wherever th
       nested: {
         token: nestedToken,
         credentials: { password: nestedPassword },
+        serviceaccountsecret: compactSecret,
         paths: ["C:\\private\\instruction.txt"]
       }
     }
@@ -359,12 +373,18 @@ test("workflow instruction projection removes sensitive field values wherever th
 test("workflow instruction projection removes sensitive primitive representations without erasing short ordinary numbers", () => {
   const projected = sanitizeStoryboardJobInput("video.script.generate", {
     instructions: {
-      note: "Plan for 2026 in 60 seconds; keep modes 1/0; hide 123456789, 987654321, 24682468, true, 6.02214076e+23 and 00123456",
+      note: "Plan for 2026 in 60 seconds; keep 0, 1, 12, modes 1/0, spinning 314159 and pinning 271828; hide 123456789, 987654321, 24682468, true, 6.02214076e+23, 6.02214076e23, 602214076000000000000000, 654321, 765432, 321, 123 and 00123456",
       constraints: ["Never expose 123456789", "Never expose 987654321", "Keep the year 2026"],
-      keywords: ["2026", "123456789", "00123456"],
+      keywords: ["2026", "314159", "271828", "123456789", "00123456"],
       pin: "00123456",
       otp: 24682468,
       accountSecret: 6.02214076e23,
+      smsOtp: 654321,
+      "login-otp": 765432,
+      transaction_pin: 321,
+      loginPin: 123,
+      spinning: 314159,
+      pinning: 271828,
       featureSecret: true,
       credentials: {
         tokens: [123456789, 987654321n],
@@ -376,8 +396,19 @@ test("workflow instruction projection removes sensitive primitive representation
   const serialized = JSON.stringify(projected);
   assert.match(serialized, /2026/);
   assert.match(serialized, /60 seconds/);
+  assert.match(serialized, /keep 0, 1, 12/i);
   assert.match(serialized, /modes 1\/0/);
-  assert.doesNotMatch(serialized, /123456789|987654321|24682468|\btrue\b|6\.02214076e\+23|00123456/);
+  assert.match(serialized, /spinning 314159/);
+  assert.match(serialized, /pinning 271828/);
+  assert.doesNotMatch(
+    serialized,
+    /123456789|987654321|24682468|\btrue\b|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b123\b|00123456/
+  );
+
+  const ordinary = sanitizeStoryboardJobInput("video.script.generate", {
+    instructions: { note: "Keep ordinary note values 123, 0, 1, 12, 60 and 2026" }
+  });
+  assert.match(ordinary.instructions.note, /123, 0, 1, 12, 60 and 2026/);
 });
 
 test("legacy and scheduler deliveries preserve their queue-time execution intent", () => {
@@ -672,15 +703,13 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   const afterMalformed = JSON.parse(fs.readFileSync(dataFile, "utf8"));
   assert.deepEqual(afterMalformed.workflows.find((item) => item.id === created.body.item.id).targetPlatforms, ["douyin"]);
 
-  const run = await request(baseUrl, "POST", `/api/workflows/${created.body.item.id}/run`, seed.token, {
-    instructions: {
-      note: "Keep the approved exhibition angle for 2026 and omit LEAKED-API-KEY plus 123456789",
-      constraints: ["Keep claims grounded for 60 seconds", "Omit LEAKED-TOKEN and 123456789"],
-      keywords: ["2026", "123456789"],
-      apiKey: "LEAKED-API-KEY",
-      nested: { token: "LEAKED-TOKEN", credentials: { otp: 123456789 } }
-    }
-  });
+  const run = await requestRawJson(
+    baseUrl,
+    "POST",
+    `/api/workflows/${created.body.item.id}/run`,
+    seed.token,
+    `{"instructions":{"note":"Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12 and spinning 314159; omit LEAKED-API-KEY, 123456789, 6.02214076e23, 602214076000000000000000, 654321, 765432, 321 and 123","constraints":["Keep claims grounded for 60 seconds","Omit LEAKED-TOKEN and 123456789"],"keywords":["2026","314159","123456789"],"apiKey":"LEAKED-API-KEY","accountSecret":6.02214076e23,"smsOtp":654321,"login-otp":765432,"transaction_pin":321,"loginPin":123,"spinning":314159,"nested":{"token":"LEAKED-TOKEN","credentials":{"otp":123456789}}}}`
+  );
   assert.equal(run.status, 202);
   const persisted = await waitForPersisted(dataFile, (db) => db.videoProjects.length === 1
     && db.jobs.some((item) => item.type === "video.script.generate"));
@@ -692,14 +721,18 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.match(wrapper.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
   assert.deepEqual(wrapper.payload.storyboardInput, {
     instructions: {
-      note: "Keep the approved exhibition angle for 2026 and omit [redacted] plus [redacted]",
+      note: "Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12 and spinning 314159; omit [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]",
       constraints: ["Keep claims grounded for 60 seconds", "Omit [redacted] and [redacted]"],
-      keywords: ["2026", "[redacted]"]
+      keywords: ["2026", "314159", "[redacted]"]
     }
   });
   assert.match(JSON.stringify(wrapper), /2026/);
   assert.match(JSON.stringify(wrapper), /60 seconds/);
-  assert.doesNotMatch(JSON.stringify(wrapper), /LEAKED-API-KEY|LEAKED-TOKEN|123456789/);
+  assert.match(JSON.stringify(wrapper), /spinning 314159/);
+  assert.doesNotMatch(
+    JSON.stringify(wrapper),
+    /LEAKED-API-KEY|LEAKED-TOKEN|123456789|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b123\b/
+  );
   const publicJob = await request(baseUrl, "GET", `/api/jobs/${run.body.jobId}`, seed.token);
   assert.equal(publicJob.status, 200);
   assert.equal(Object.hasOwn(publicJob.body.job, "payload"), false);

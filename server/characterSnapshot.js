@@ -6,9 +6,40 @@ const VISUAL_IDENTITY_FIELDS = [
 ];
 const VOICE_CONFIG_FIELDS = ["provider", "voiceId", "style", "speed", "pitch", "emotion"];
 const MIN_SENSITIVE_PRIMITIVE_LENGTH = 4;
+const MIN_PIN_OTP_LENGTH = 3;
+const SENSITIVE_TOKEN_FAMILIES = new Set([
+  "authorization", "credential", "password", "secret", "token", "pin", "otp", "path", "bytes"
+]);
+const SENSITIVE_COMPACT_KEYS = new Set([
+  "apikey", "accesstoken", "refreshtoken", "bearertoken", "idtoken", "privatekey", "clientsecret"
+]);
+const PIN_OTP_COMPACT_KEYS = new Set(["pin", "pincode", "otp", "otpcode"]);
+const NUMERIC_TOKEN_PATTERN = /(^|[^a-z0-9_.])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![a-z0-9_.])/gi;
 
 function normalizedKey(key) {
   return String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
+}
+
+function keyTokens(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function singularToken(token) {
+  return ({
+    credentials: "credential",
+    passwords: "password",
+    secrets: "secret",
+    tokens: "token",
+    pins: "pin",
+    otps: "otp",
+    keys: "key",
+    paths: "path"
+  })[token] || token;
 }
 
 function unsafeString(value) {
@@ -22,43 +53,79 @@ function unsafeString(value) {
     || /^[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}$/i.test(text);
 }
 
-function sensitiveField(key) {
+function sensitiveFieldPolicy(key) {
   const normalized = normalizedKey(key);
-  return isSensitiveKey(key) || normalized.includes("credential") || normalized.includes("token")
-    || normalized.includes("path") || normalized.includes("bytes") || normalized === "data"
-    || normalized === "pin" || normalized.endsWith("pincode")
-    || normalized === "otp" || normalized.endsWith("otpcode");
+  const tokens = keyTokens(key).map(singularToken);
+  if (tokens.includes("pin") || tokens.includes("otp") || PIN_OTP_COMPACT_KEYS.has(normalized)) {
+    return "pinOtp";
+  }
+  if (isSensitiveKey(key)
+    || normalized.includes("credential") || normalized.includes("path") || normalized.includes("bytes")
+    || tokens.some((token) => SENSITIVE_TOKEN_FAMILIES.has(token))
+    || normalized === "data"
+    || SENSITIVE_COMPACT_KEYS.has(normalized)
+    || tokens.some((token, index) => token === "api" && tokens[index + 1] === "key")
+    || tokens.some((token, index) => token === "private" && tokens[index + 1] === "key")
+    || tokens.some((token, index) => token === "client" && tokens[index + 1] === "secret")) {
+    return "generic";
+  }
+  return null;
 }
 
-function collectSensitivePrimitive(value, collected) {
+function numericSensitiveValues(collected) {
+  if (!(collected.numericValues instanceof Set)) {
+    Object.defineProperty(collected, "numericValues", {
+      configurable: false,
+      enumerable: false,
+      value: new Set(),
+      writable: false
+    });
+  }
+  return collected.numericValues;
+}
+
+function collectSensitivePrimitive(value, collected, policy) {
   let text;
   if (typeof value === "string") text = value;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   else if (typeof value === "bigint" || typeof value === "boolean") text = String(value);
   else return false;
   const trimmed = text.trim();
-  if (trimmed.length < MIN_SENSITIVE_PRIMITIVE_LENGTH) return true;
+  const minimumLength = policy === "pinOtp" ? MIN_PIN_OTP_LENGTH : MIN_SENSITIVE_PRIMITIVE_LENGTH;
+  if (trimmed.length < minimumLength) return true;
   collected.add(trimmed);
   if (text !== trimmed) collected.add(text);
+  if (typeof value === "number") numericSensitiveValues(collected).add(value);
   return true;
 }
 
-function collectSensitiveStrings(value, key = "", collected = new Set(), underSensitiveKey = false) {
-  const sensitive = underSensitiveKey || sensitiveField(key);
+function collectSensitiveStrings(value, key = "", collected = new Set(), underSensitivePolicy = null) {
+  const policy = sensitiveFieldPolicy(key) || underSensitivePolicy;
   if (["string", "number", "bigint", "boolean"].includes(typeof value)) {
-    if (sensitive) collectSensitivePrimitive(value, collected);
+    if (policy) collectSensitivePrimitive(value, collected, policy);
     return collected;
   }
   if (!value || typeof value !== "object" || Buffer.isBuffer(value)
     || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return collected;
   if (Array.isArray(value)) {
-    for (const item of value) collectSensitiveStrings(item, key, collected, sensitive);
+    for (const item of value) collectSensitiveStrings(item, key, collected, policy);
     return collected;
   }
   for (const [nestedKey, nested] of Object.entries(value)) {
-    collectSensitiveStrings(nested, nestedKey, collected, sensitive);
+    collectSensitiveStrings(nested, nestedKey, collected, policy);
   }
   return collected;
+}
+
+function redactEquivalentNumericTokens(text, sensitiveStrings) {
+  const numericValues = sensitiveStrings?.numericValues;
+  if (!(numericValues instanceof Set) || !numericValues.size) return text;
+  return text.replace(NUMERIC_TOKEN_PATTERN, (match, prefix, token) => {
+    const numeric = Number(token);
+    return Number.isFinite(numeric) && numericValues.has(numeric)
+      ? `${prefix}[redacted]`
+      : match;
+  });
 }
 
 function sanitizeSnapshotString(value, sensitiveStrings) {
@@ -67,6 +134,7 @@ function sanitizeSnapshotString(value, sensitiveStrings) {
   for (const sensitive of [...sensitiveStrings].sort((left, right) => right.length - left.length)) {
     if (sensitive) text = text.split(sensitive).join("[redacted]");
   }
+  text = redactEquivalentNumericTokens(text, sensitiveStrings);
   text = text
     .replace(/\b(?:sk|pk|rk)-[a-z0-9_-]{8,}\b/gi, "[redacted]")
     .replace(/\bbearer\s+\S+/gi, "[redacted]")
@@ -87,7 +155,7 @@ function sanitizeSnapshotValue(value, sensitiveStrings = new Set()) {
   if (!value || typeof value !== "object") return value;
   const entries = [];
   for (const [key, nested] of Object.entries(value)) {
-    if (sensitiveField(key)) continue;
+    if (sensitiveFieldPolicy(key)) continue;
     const safe = sanitizeSnapshotValue(nested, sensitiveStrings);
     if (safe !== undefined) entries.push([key, safe]);
   }

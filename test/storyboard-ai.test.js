@@ -769,12 +769,18 @@ test("provider prompts remove numeric, bigint, boolean, scientific, and leading-
     "video_script",
     {
       instructions: {
-        note: "Plan for 2026 in 60 seconds; keep modes 1/0; hide 123456789, 987654321, 24682468, true, 6.02214076e+23 and 00123456",
+        note: "Plan for 2026 in 60 seconds; keep 0, 1, 12, modes 1/0, spinning 314159 and pinning 271828; hide 123456789, 987654321, 24682468, true, 6.02214076e+23, 6.02214076e23, 602214076000000000000000, 654321, 765432, 321, 123 and 00123456",
         constraints: ["Never expose 123456789", "Never expose true", "Keep 2026 factual"],
-        keywords: ["museum", "987654321", "00123456"],
+        keywords: ["museum", "314159", "271828", "987654321", "00123456"],
         pin: "00123456",
         otp: 24682468,
         accountSecret: 6.02214076e23,
+        smsOtp: 654321,
+        "login-otp": 765432,
+        transaction_pin: 321,
+        loginPin: 123,
+        spinning: 314159,
+        pinning: 271828,
         featureSecret: true,
         credentials: {
           tokens: [123456789, 987654321n],
@@ -791,10 +797,21 @@ test("provider prompts remove numeric, bigint, boolean, scientific, and leading-
   const serialized = request.userPrompt;
   assert.match(serialized, /2026/);
   assert.match(serialized, /60 seconds/);
+  assert.match(serialized, /keep 0, 1, 12/i);
   assert.match(serialized, /modes 1\/0/);
-  assert.doesNotMatch(serialized, /123456789|987654321|24682468|\btrue\b|6\.02214076e\+23|00123456/);
-  const serializedLogs = JSON.stringify(db.aiExecutionLogs);
-  assert.doesNotMatch(serializedLogs, /123456789|987654321|24682468|6\.02214076e\+23|00123456/);
+  assert.match(serialized, /spinning 314159/);
+  assert.match(serialized, /pinning 271828/);
+  assert.doesNotMatch(
+    serialized,
+    /123456789|987654321|24682468|\btrue\b|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b123\b|00123456/
+  );
+  const serializedLogs = JSON.stringify(db.aiExecutionLogs.map((item) => item.inputSnapshot));
+  assert.match(serializedLogs, /spinning 314159/);
+  assert.match(serializedLogs, /pinning 271828/);
+  assert.doesNotMatch(
+    serializedLogs,
+    /123456789|987654321|24682468|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b123\b|00123456/
+  );
   assert.doesNotMatch(serializedLogs, /Never expose true|hide [^"\\]*\btrue\b/i);
 });
 
