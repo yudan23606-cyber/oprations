@@ -21,6 +21,7 @@ const {
   queueStoryboardJob,
   sanitizeStoryboardJobInput
 } = require("../server/storyboardJobs");
+const { collectRawSensitiveNumericLexemes } = require("../server/characterSnapshot");
 const { ROLES } = require("../server/permissions");
 const { createTempDataDir } = require("./helpers/temp-db");
 
@@ -414,11 +415,17 @@ test("workflow instruction projection removes sensitive primitive representation
 test("workflow instruction projection recognizes bounded compact pin and otp keys without classifying innocent words", () => {
   const projected = sanitizeStoryboardJobInput("video.script.generate", {
     instructions: {
-      note: "Hide 654321, 765432, 321 and 2468; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828.",
+      note: "Hide 654321, 765432, 321, 2468, 141421, 173205, 1357, 8642, 112358 and 223606; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828.",
       smsotp: 654321,
       loginotp: 765432,
       transactionpin: 321,
       loginpincode: 2468,
+      totp: 141421,
+      hotp: 173205,
+      mpin: 1357,
+      walletpin: 8642,
+      venuepin: 112358,
+      campaignotp: 223606,
       tokenization: "Chinese",
       passwordless: "guidance",
       credentialing: "examples",
@@ -430,7 +437,7 @@ test("workflow instruction projection recognizes bounded compact pin and otp key
 
   assert.equal(
     projected.instructions.note,
-    "Hide [redacted], [redacted], [redacted] and [redacted]; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828."
+    "Hide [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828."
   );
 });
 
@@ -446,6 +453,18 @@ test("workflow instruction projection redacts only complete equivalent numeric t
   assert.equal(
     projected.instructions.note,
     "Hide PIN [redacted] and [redacted]; preserve 1234, 5123, 123.45, A123B and 9007199254740993."
+  );
+});
+
+test("raw sensitive numeric lexical context is bounded and rejects oversized inputs", () => {
+  const tooMany = `{"instructions":{"otp":[${Array.from({ length: 101 }, (_, index) => 1000 + index).join(",")}]}}`;
+  assert.throws(
+    () => collectRawSensitiveNumericLexemes(tooMany),
+    /too many sensitive numeric/i
+  );
+  assert.throws(
+    () => collectRawSensitiveNumericLexemes(`{"instructions":{"largeSecret":${"9".repeat(129)}}}`),
+    /sensitive numeric.*too long/i
   );
 });
 
@@ -788,6 +807,89 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.equal(video.primaryCharacterId, "character-primary");
   assert.equal(storyboardJob.videoProjectId, video.id);
   assert.equal(persisted.contentItems.length, 0);
+});
+
+test("raw workflow JSON preserves exact sensitive numeric lexemes through wrapper, provider, and execution-log sanitization", async (t) => {
+  const temp = createTempDataDir();
+  const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
+  const seed = httpSeed();
+  seed.db.workflows = [{ ...fixtureDb().workflows[0], ownerId: actor.id }];
+  seed.db.aiModels.forEach((item) => { item.provider = "mock"; });
+  fs.writeFileSync(dataFile, JSON.stringify(seed.db));
+  const port = await availablePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: path.resolve(__dirname, ".."),
+    env: { ...process.env, DATA_DIR: temp.dataDir, PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    temp.cleanup();
+  });
+  await waitForServer(baseUrl, child).catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
+
+  const run = await requestRawJson(
+    baseUrl,
+    "POST",
+    "/api/workflows/workflow-a/run",
+    seed.token,
+    `{"instructions":{"note":"Preserve 2026, 60, 1, adjacent 9007199254740992, 1.0000000000000002 and 9.007199254740994e15; free-text pseudo key \\\"walletpin\\\":777777 remains; hide 9007199254740993, 1.0000000000000001, 9.007199254740995e15, 173205, 112358 and 2468","largeSecret":9007199254740993,"preciseSecret":1.0000000000000001,"hotp":173205,"venuepin":112358,"walletpin":[2468],"nested":[{"to\\u0074p":9.007199254740995e15}]}}`
+  );
+  assert.equal(run.status, 202, stderr);
+
+  const persisted = await waitForPersisted(dataFile, (db) => db.jobs.find((item) => item.id === run.body.jobId)?.status === "成功"
+    && db.jobs.some((item) => item.type === "video.script.generate"));
+  const wrapper = persisted.jobs.find((item) => item.id === run.body.jobId);
+  const scriptJob = persisted.jobs.find((item) => item.type === "video.script.generate");
+  const videoProject = persisted.videoProjects.find((item) => item.id === scriptJob.videoProjectId);
+  let providerRequest;
+  await processStoryboardJob(scriptJob, {
+    readDatabase: () => persisted,
+    writeDatabase: async () => {},
+    transaction: (mutator) => mutator(persisted),
+    invoker: async (_model, request) => {
+      providerRequest = structuredClone(request);
+      return {
+        output: {
+          title: videoProject.topic,
+          totalDurationSeconds: videoProject.targetDurationSeconds,
+          referenceIds: [videoProject.id],
+          scenes: [{
+            sequence: 1,
+            narration: videoProject.topic,
+            durationSeconds: videoProject.targetDurationSeconds,
+            characterIds: [videoProject.primaryCharacterId]
+          }]
+        },
+        usage: { total_tokens: 1 },
+        cost: 0
+      };
+    }
+  });
+  const executionLogs = persisted.aiExecutionLogs.filter((item) => item.nodeKey === "video_script");
+  const serializedLayers = [
+    JSON.stringify(wrapper),
+    JSON.stringify(scriptJob),
+    JSON.stringify(providerRequest),
+    JSON.stringify(executionLogs.map((item) => item.inputSnapshot))
+  ];
+  for (const serialized of serializedLayers) {
+    assert.doesNotMatch(serialized, /9007199254740993|1\.0000000000000001|9\.007199254740995e15|\b173205\b|\b112358\b|\b2468\b/i);
+    assert.match(serialized, /9007199254740992/);
+    assert.match(serialized, /1\.0000000000000002/);
+    assert.match(serialized, /9\.007199254740994e15/i);
+    assert.match(serialized, /walletpin/);
+    assert.match(serialized, /777777/);
+    assert.match(serialized, /2026/);
+    assert.match(serialized, /60/);
+  }
 });
 
 test("HTTP workflow PATCH requires authority over the currently bound M3 account before disable", async (t) => {

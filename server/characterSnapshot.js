@@ -14,14 +14,13 @@ const SENSITIVE_COMPACT_KEYS = new Set([
   "apikey", "accesstoken", "refreshtoken", "bearertoken", "idtoken", "privatekey", "clientsecret"
 ]);
 const PIN_OTP_COMPACT_KEYS = new Set(["pin", "pincode", "otp", "otpcode"]);
-const PIN_OTP_COMPACT_PREFIXES = new Set([
-  "account", "admin", "auth", "bank", "card", "device", "email", "login", "mfa", "mobile",
-  "payment", "phone", "security", "sms", "transaction", "transfer", "twofactor", "user",
-  "verification", "verify", "withdrawal"
-]);
 const PIN_OTP_COMPACT_SUFFIXES = ["pincode", "otpcode", "pin", "otp"];
 const NUMERIC_LITERAL_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const NUMERIC_TOKEN_PATTERN = /(^|[^a-z0-9_.])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![a-z0-9_.])/gi;
+const RAW_SENSITIVE_NUMERIC_LEXEMES = Symbol("rawSensitiveNumericLexemes");
+const MAX_RAW_SENSITIVE_NUMERIC_LEXEMES = 100;
+const MAX_RAW_SENSITIVE_NUMERIC_LEXEME_LENGTH = 128;
+const MAX_RAW_JSON_DEPTH = 100;
 
 function normalizedKey(key) {
   return String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -62,10 +61,8 @@ function unsafeString(value) {
 
 function compactPinOtpKey(normalized) {
   if (PIN_OTP_COMPACT_KEYS.has(normalized)) return true;
-  return PIN_OTP_COMPACT_SUFFIXES.some((suffix) => {
-    if (!normalized.endsWith(suffix)) return false;
-    return PIN_OTP_COMPACT_PREFIXES.has(normalized.slice(0, -suffix.length));
-  });
+  return PIN_OTP_COMPACT_SUFFIXES.some((suffix) => normalized.length > suffix.length
+    && normalized.endsWith(suffix));
 }
 
 function sensitiveFieldPolicy(key) {
@@ -98,6 +95,12 @@ function numericSensitiveValues(collected) {
   return collected.numericValues;
 }
 
+function rawJsonContextError(message = "Invalid JSON body") {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+}
+
 function normalizedNumericToken(value) {
   const match = String(value).match(/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i);
   if (!match) return null;
@@ -114,9 +117,198 @@ function normalizedNumericToken(value) {
   return `${sign}${digits}e${exponent}`;
 }
 
+function collectRawSensitiveNumericLexemes(rawJson) {
+  if (typeof rawJson !== "string") throw rawJsonContextError();
+  const captured = new Set();
+  let index = 0;
+
+  const fail = () => { throw rawJsonContextError(); };
+  const skipWhitespace = () => {
+    while (/[\t\n\r ]/.test(rawJson[index] || "")) index += 1;
+  };
+  const scanString = () => {
+    if (rawJson[index] !== "\"") fail();
+    const start = index;
+    index += 1;
+    while (index < rawJson.length) {
+      const char = rawJson[index];
+      if (char === "\"") {
+        index += 1;
+        return rawJson.slice(start, index);
+      }
+      if (char === "\\") {
+        index += 1;
+        const escaped = rawJson[index];
+        if (!escaped) fail();
+        if (escaped === "u") {
+          if (!/^[0-9a-f]{4}$/i.test(rawJson.slice(index + 1, index + 5))) fail();
+          index += 5;
+          continue;
+        }
+        if (!"\"\\/bfnrt".includes(escaped)) fail();
+        index += 1;
+        continue;
+      }
+      if (char.charCodeAt(0) <= 0x1f) fail();
+      index += 1;
+    }
+    fail();
+  };
+  const scanNumber = () => {
+    const start = index;
+    if (rawJson[index] === "-") index += 1;
+    if (rawJson[index] === "0") {
+      index += 1;
+      if (/\d/.test(rawJson[index] || "")) fail();
+    } else if (/[1-9]/.test(rawJson[index] || "")) {
+      while (/\d/.test(rawJson[index] || "")) index += 1;
+    } else {
+      fail();
+    }
+    if (rawJson[index] === ".") {
+      index += 1;
+      if (!/\d/.test(rawJson[index] || "")) fail();
+      while (/\d/.test(rawJson[index] || "")) index += 1;
+    }
+    if (rawJson[index] === "e" || rawJson[index] === "E") {
+      index += 1;
+      if (rawJson[index] === "+" || rawJson[index] === "-") index += 1;
+      if (!/\d/.test(rawJson[index] || "")) fail();
+      while (/\d/.test(rawJson[index] || "")) index += 1;
+    }
+    return rawJson.slice(start, index);
+  };
+  const captureNumber = (lexeme, policy) => {
+    if (!policy) return;
+    const minimumLength = policy === "pinOtp" ? MIN_PIN_OTP_LENGTH : MIN_SENSITIVE_PRIMITIVE_LENGTH;
+    if (lexeme.length < minimumLength) return;
+    if (lexeme.length > MAX_RAW_SENSITIVE_NUMERIC_LEXEME_LENGTH) {
+      throw rawJsonContextError("Sensitive numeric JSON value is too long");
+    }
+    if (!captured.has(lexeme) && captured.size >= MAX_RAW_SENSITIVE_NUMERIC_LEXEMES) {
+      throw rawJsonContextError("Too many sensitive numeric JSON values");
+    }
+    captured.add(lexeme);
+  };
+  const parseValue = (policy, depth) => {
+    if (depth > MAX_RAW_JSON_DEPTH) throw rawJsonContextError("JSON body is too deeply nested");
+    skipWhitespace();
+    const char = rawJson[index];
+    if (char === "\"") {
+      scanString();
+      return;
+    }
+    if (char === "{") {
+      index += 1;
+      skipWhitespace();
+      if (rawJson[index] === "}") {
+        index += 1;
+        return;
+      }
+      while (index < rawJson.length) {
+        const keyLiteral = scanString();
+        let key;
+        try {
+          key = JSON.parse(keyLiteral);
+        } catch {
+          fail();
+        }
+        skipWhitespace();
+        if (rawJson[index] !== ":") fail();
+        index += 1;
+        parseValue(sensitiveFieldPolicy(key) || policy, depth + 1);
+        skipWhitespace();
+        if (rawJson[index] === "}") {
+          index += 1;
+          return;
+        }
+        if (rawJson[index] !== ",") fail();
+        index += 1;
+        skipWhitespace();
+      }
+      fail();
+    }
+    if (char === "[") {
+      index += 1;
+      skipWhitespace();
+      if (rawJson[index] === "]") {
+        index += 1;
+        return;
+      }
+      while (index < rawJson.length) {
+        parseValue(policy, depth + 1);
+        skipWhitespace();
+        if (rawJson[index] === "]") {
+          index += 1;
+          return;
+        }
+        if (rawJson[index] !== ",") fail();
+        index += 1;
+      }
+      fail();
+    }
+    if (char === "-" || /\d/.test(char || "")) {
+      captureNumber(scanNumber(), policy);
+      return;
+    }
+    for (const literal of ["true", "false", "null"]) {
+      if (rawJson.startsWith(literal, index)) {
+        index += literal.length;
+        return;
+      }
+    }
+    fail();
+  };
+
+  parseValue(null, 0);
+  skipWhitespace();
+  if (index !== rawJson.length) fail();
+  return Object.freeze([...captured]);
+}
+
+function attachRawSensitiveNumericLexemes(value, lexemes) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const bounded = [];
+  for (const lexeme of Array.isArray(lexemes) ? lexemes : []) {
+    if (typeof lexeme !== "string" || !NUMERIC_LITERAL_PATTERN.test(lexeme)) continue;
+    if (lexeme.length > MAX_RAW_SENSITIVE_NUMERIC_LEXEME_LENGTH) {
+      throw rawJsonContextError("Sensitive numeric JSON value is too long");
+    }
+    if (!bounded.includes(lexeme)) bounded.push(lexeme);
+    if (bounded.length > MAX_RAW_SENSITIVE_NUMERIC_LEXEMES) {
+      throw rawJsonContextError("Too many sensitive numeric JSON values");
+    }
+  }
+  Object.defineProperty(value, RAW_SENSITIVE_NUMERIC_LEXEMES, {
+    configurable: true,
+    enumerable: false,
+    value: Object.freeze(bounded),
+    writable: false
+  });
+  return value;
+}
+
+function mergeRawSensitiveNumericLexemes(value, collected) {
+  const lexemes = value && typeof value === "object" ? value[RAW_SENSITIVE_NUMERIC_LEXEMES] : null;
+  if (!Array.isArray(lexemes)) return;
+  if (!Object.hasOwn(collected, "rawNumericContextComplete")) {
+    Object.defineProperty(collected, "rawNumericContextComplete", {
+      configurable: false,
+      enumerable: false,
+      value: true,
+      writable: false
+    });
+  }
+  for (const lexeme of lexemes) {
+    const normalized = normalizedNumericToken(lexeme);
+    if (normalized) numericSensitiveValues(collected).add(normalized);
+  }
+}
+
 function collectSensitivePrimitive(value, collected, policy) {
   let text;
   if (typeof value === "string") text = value;
+  else if (typeof value === "number" && collected.rawNumericContextComplete) return true;
   else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
   else if (typeof value === "bigint" || typeof value === "boolean") text = String(value);
   else return false;
@@ -133,6 +325,7 @@ function collectSensitivePrimitive(value, collected, policy) {
 }
 
 function collectSensitiveStrings(value, key = "", collected = new Set(), underSensitivePolicy = null) {
+  mergeRawSensitiveNumericLexemes(value, collected);
   const policy = sensitiveFieldPolicy(key) || underSensitivePolicy;
   if (["string", "number", "bigint", "boolean"].includes(typeof value)) {
     if (policy) collectSensitivePrimitive(value, collected, policy);
@@ -237,6 +430,8 @@ const executionCharacterSnapshot = safeCharacterExecutionSnapshot;
 module.exports = {
   VISUAL_IDENTITY_FIELDS,
   VOICE_CONFIG_FIELDS,
+  attachRawSensitiveNumericLexemes,
+  collectRawSensitiveNumericLexemes,
   collectSensitiveStrings,
   executionCharacterSnapshot,
   safeCharacterExecutionSnapshot,

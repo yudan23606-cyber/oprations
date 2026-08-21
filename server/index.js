@@ -39,6 +39,10 @@ const {
   resolveWorkflowCharacterSelection,
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
+const {
+  attachRawSensitiveNumericLexemes,
+  collectRawSensitiveNumericLexemes
+} = require("./characterSnapshot");
 const { sanitizeSensitive } = require("./sanitize");
 const { runContentRevision } = require("./contentRevision");
 const { resumePendingCharacterReferenceCleanups } = require("./characterReferences");
@@ -1098,7 +1102,12 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
 }
 
 async function routeWorkflowRun(req, res, cors, user, workflowId) {
-  const body = await parseBody(req);
+  const body = await parseBody(req, undefined, {
+    captureRawContext: collectRawSensitiveNumericLexemes,
+    applyRawContext: (parsed, lexemes) => {
+      attachRawSensitiveNumericLexemes(parsed?.instructions, lexemes);
+    }
+  });
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) {
