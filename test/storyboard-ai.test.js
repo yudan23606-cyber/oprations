@@ -815,6 +815,44 @@ test("provider prompts remove numeric, bigint, boolean, scientific, and leading-
   assert.doesNotMatch(serializedLogs, /Never expose true|hide [^"\\]*\btrue\b/i);
 });
 
+test("provider prompts and execution logs apply compact-key and numeric-token boundaries", async () => {
+  const db = executionDb();
+  let request;
+  await executeStoryboardNode(
+    db,
+    executionContext(db),
+    "video_script",
+    {
+      instructions: {
+        note: "Hide 654321, 765432, 321, 2468, 123 and 9007199254740992; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, 1234, 5123, 123.45, A123B and 9007199254740993.",
+        smsotp: 654321,
+        loginotp: 765432,
+        transactionpin: 321,
+        loginpincode: 2468,
+        loginPin: 123,
+        largeSecret: 9007199254740992,
+        tokenization: "Chinese",
+        passwordless: "guidance",
+        credentialing: "examples",
+        pathology: "diagnosis"
+      }
+    },
+    async (_model, providerRequest) => {
+      request = structuredClone(providerRequest);
+      return { output: industryOutput("video_script") };
+    }
+  );
+
+  for (const serialized of [request.userPrompt, JSON.stringify(db.aiExecutionLogs.map((item) => item.inputSnapshot))]) {
+    assert.match(serialized, /Chinese tokenization/);
+    assert.match(serialized, /passwordless guidance/);
+    assert.match(serialized, /credentialing examples/);
+    assert.match(serialized, /pathology diagnosis/);
+    assert.match(serialized, /1234, 5123, 123\.45, A123B and 9007199254740993/);
+    assert.doesNotMatch(serialized, /Hide [^;]*(?:\b654321\b|\b765432\b|\b321\b|\b2468\b|\b123\b|9007199254740992)/);
+  }
+});
+
 test("rejects a node-selected model with the wrong capability before provider invocation", async () => {
   const db = executionDb();
   db.workflows[0].nodeAiConfig.storyboard_review = {

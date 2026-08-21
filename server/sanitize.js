@@ -1,8 +1,22 @@
+const SENSITIVE_KEY_TOKEN_FAMILIES = new Set([
+  "authorization", "password", "secret", "token"
+]);
+
 function isSensitiveKey(key) {
   const normalized = String(key).replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return normalized.includes("authorization")
-    || normalized.includes("password")
-    || normalized.includes("token")
+  const tokens = String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((token) => SENSITIVE_KEY_TOKEN_FAMILIES.has(token))
+    || normalized === "authorization"
+    || normalized.endsWith("authorization")
+    || normalized === "password"
+    || normalized.endsWith("password")
+    || normalized === "token"
+    || normalized.endsWith("token")
     || normalized.endsWith("apikey")
     || normalized.endsWith("accesstoken")
     || normalized.endsWith("refreshtoken")

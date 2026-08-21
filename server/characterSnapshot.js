@@ -14,6 +14,13 @@ const SENSITIVE_COMPACT_KEYS = new Set([
   "apikey", "accesstoken", "refreshtoken", "bearertoken", "idtoken", "privatekey", "clientsecret"
 ]);
 const PIN_OTP_COMPACT_KEYS = new Set(["pin", "pincode", "otp", "otpcode"]);
+const PIN_OTP_COMPACT_PREFIXES = new Set([
+  "account", "admin", "auth", "bank", "card", "device", "email", "login", "mfa", "mobile",
+  "payment", "phone", "security", "sms", "transaction", "transfer", "twofactor", "user",
+  "verification", "verify", "withdrawal"
+]);
+const PIN_OTP_COMPACT_SUFFIXES = ["pincode", "otpcode", "pin", "otp"];
+const NUMERIC_LITERAL_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const NUMERIC_TOKEN_PATTERN = /(^|[^a-z0-9_.])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![a-z0-9_.])/gi;
 
 function normalizedKey(key) {
@@ -53,14 +60,21 @@ function unsafeString(value) {
     || /^[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}$/i.test(text);
 }
 
+function compactPinOtpKey(normalized) {
+  if (PIN_OTP_COMPACT_KEYS.has(normalized)) return true;
+  return PIN_OTP_COMPACT_SUFFIXES.some((suffix) => {
+    if (!normalized.endsWith(suffix)) return false;
+    return PIN_OTP_COMPACT_PREFIXES.has(normalized.slice(0, -suffix.length));
+  });
+}
+
 function sensitiveFieldPolicy(key) {
   const normalized = normalizedKey(key);
   const tokens = keyTokens(key).map(singularToken);
-  if (tokens.includes("pin") || tokens.includes("otp") || PIN_OTP_COMPACT_KEYS.has(normalized)) {
+  if (tokens.includes("pin") || tokens.includes("otp") || compactPinOtpKey(normalized)) {
     return "pinOtp";
   }
   if (isSensitiveKey(key)
-    || normalized.includes("credential") || normalized.includes("path") || normalized.includes("bytes")
     || tokens.some((token) => SENSITIVE_TOKEN_FAMILIES.has(token))
     || normalized === "data"
     || SENSITIVE_COMPACT_KEYS.has(normalized)
@@ -84,6 +98,22 @@ function numericSensitiveValues(collected) {
   return collected.numericValues;
 }
 
+function normalizedNumericToken(value) {
+  const match = String(value).match(/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i);
+  if (!match) return null;
+  const fraction = match[3] === undefined ? (match[4] || "") : match[3];
+  let digits = `${match[2] || ""}${fraction}`.replace(/^0+/, "");
+  if (!digits) return "0e0";
+  let exponent = BigInt(match[5] || "0") - BigInt(fraction.length);
+  const trailingZeros = digits.match(/0+$/)?.[0].length || 0;
+  if (trailingZeros) {
+    digits = digits.slice(0, -trailingZeros);
+    exponent += BigInt(trailingZeros);
+  }
+  const sign = match[1] === "-" ? "-" : "";
+  return `${sign}${digits}e${exponent}`;
+}
+
 function collectSensitivePrimitive(value, collected, policy) {
   let text;
   if (typeof value === "string") text = value;
@@ -93,9 +123,12 @@ function collectSensitivePrimitive(value, collected, policy) {
   const trimmed = text.trim();
   const minimumLength = policy === "pinOtp" ? MIN_PIN_OTP_LENGTH : MIN_SENSITIVE_PRIMITIVE_LENGTH;
   if (trimmed.length < minimumLength) return true;
+  if (NUMERIC_LITERAL_PATTERN.test(trimmed)) {
+    numericSensitiveValues(collected).add(normalizedNumericToken(trimmed));
+    return true;
+  }
   collected.add(trimmed);
   if (text !== trimmed) collected.add(text);
-  if (typeof value === "number") numericSensitiveValues(collected).add(value);
   return true;
 }
 
@@ -121,8 +154,8 @@ function redactEquivalentNumericTokens(text, sensitiveStrings) {
   const numericValues = sensitiveStrings?.numericValues;
   if (!(numericValues instanceof Set) || !numericValues.size) return text;
   return text.replace(NUMERIC_TOKEN_PATTERN, (match, prefix, token) => {
-    const numeric = Number(token);
-    return Number.isFinite(numeric) && numericValues.has(numeric)
+    const numeric = normalizedNumericToken(token);
+    return numeric && numericValues.has(numeric)
       ? `${prefix}[redacted]`
       : match;
   });

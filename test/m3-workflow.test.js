@@ -411,6 +411,44 @@ test("workflow instruction projection removes sensitive primitive representation
   assert.match(ordinary.instructions.note, /123, 0, 1, 12, 60 and 2026/);
 });
 
+test("workflow instruction projection recognizes bounded compact pin and otp keys without classifying innocent words", () => {
+  const projected = sanitizeStoryboardJobInput("video.script.generate", {
+    instructions: {
+      note: "Hide 654321, 765432, 321 and 2468; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828.",
+      smsotp: 654321,
+      loginotp: 765432,
+      transactionpin: 321,
+      loginpincode: 2468,
+      tokenization: "Chinese",
+      passwordless: "guidance",
+      credentialing: "examples",
+      pathology: "diagnosis",
+      spinning: 314159,
+      pinning: 271828
+    }
+  });
+
+  assert.equal(
+    projected.instructions.note,
+    "Hide [redacted], [redacted], [redacted] and [redacted]; preserve Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, spinning 314159 and pinning 271828."
+  );
+});
+
+test("workflow instruction projection redacts only complete equivalent numeric tokens without Number precision collisions", () => {
+  const projected = sanitizeStoryboardJobInput("video.script.generate", {
+    instructions: {
+      note: "Hide PIN 123 and 9007199254740992; preserve 1234, 5123, 123.45, A123B and 9007199254740993.",
+      loginPin: 123,
+      accountSecret: 9007199254740992
+    }
+  });
+
+  assert.equal(
+    projected.instructions.note,
+    "Hide PIN [redacted] and [redacted]; preserve 1234, 5123, 123.45, A123B and 9007199254740993."
+  );
+});
+
 test("legacy and scheduler deliveries preserve their queue-time execution intent", () => {
   const legacyDb = fixtureDb();
   delete legacyDb.workflows[0].m3;
@@ -708,7 +746,7 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
     "POST",
     `/api/workflows/${created.body.item.id}/run`,
     seed.token,
-    `{"instructions":{"note":"Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12 and spinning 314159; omit LEAKED-API-KEY, 123456789, 6.02214076e23, 602214076000000000000000, 654321, 765432, 321 and 123","constraints":["Keep claims grounded for 60 seconds","Omit LEAKED-TOKEN and 123456789"],"keywords":["2026","314159","123456789"],"apiKey":"LEAKED-API-KEY","accountSecret":6.02214076e23,"smsOtp":654321,"login-otp":765432,"transaction_pin":321,"loginPin":123,"spinning":314159,"nested":{"token":"LEAKED-TOKEN","credentials":{"otp":123456789}}}}`
+    `{"instructions":{"note":"Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12, spinning 314159, Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, 1234, 5123, 123.45, A123B and 9007199254740993; omit LEAKED-API-KEY, 123456789, 6.02214076e23, 602214076000000000000000, 654321, 765432, 321, 2468, 123 and 9007199254740992","constraints":["Keep claims grounded for 60 seconds","Omit LEAKED-TOKEN and 123456789"],"keywords":["2026","314159","123456789"],"apiKey":"LEAKED-API-KEY","accountSecret":6.02214076e23,"smsotp":654321,"loginotp":765432,"transactionpin":321,"loginpincode":2468,"loginPin":123,"largeSecret":9007199254740992,"tokenization":"Chinese","passwordless":"guidance","credentialing":"examples","pathology":"diagnosis","spinning":314159,"nested":{"token":"LEAKED-TOKEN","credentials":{"otp":123456789}}}}`
   );
   assert.equal(run.status, 202);
   const persisted = await waitForPersisted(dataFile, (db) => db.videoProjects.length === 1
@@ -721,7 +759,7 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.match(wrapper.payload.m3SnapshotId, /^[a-f0-9]{64}$/);
   assert.deepEqual(wrapper.payload.storyboardInput, {
     instructions: {
-      note: "Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12 and spinning 314159; omit [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]",
+      note: "Keep the approved exhibition angle for 2026 and 60 seconds; preserve 0, 1, 12, spinning 314159, Chinese tokenization, passwordless guidance, credentialing examples, pathology diagnosis, 1234, 5123, 123.45, A123B and 9007199254740993; omit [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted] and [redacted]",
       constraints: ["Keep claims grounded for 60 seconds", "Omit [redacted] and [redacted]"],
       keywords: ["2026", "314159", "[redacted]"]
     }
@@ -729,9 +767,14 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.match(JSON.stringify(wrapper), /2026/);
   assert.match(JSON.stringify(wrapper), /60 seconds/);
   assert.match(JSON.stringify(wrapper), /spinning 314159/);
+  assert.match(JSON.stringify(wrapper), /Chinese tokenization/);
+  assert.match(JSON.stringify(wrapper), /passwordless guidance/);
+  assert.match(JSON.stringify(wrapper), /credentialing examples/);
+  assert.match(JSON.stringify(wrapper), /pathology diagnosis/);
+  assert.match(JSON.stringify(wrapper), /1234, 5123, 123\.45, A123B and 9007199254740993/);
   assert.doesNotMatch(
     JSON.stringify(wrapper),
-    /LEAKED-API-KEY|LEAKED-TOKEN|123456789|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b123\b/
+    /LEAKED-API-KEY|LEAKED-TOKEN|123456789|6\.02214076e\+?23|602214076000000000000000|\b654321\b|\b765432\b|\b321\b|\b2468\b|9007199254740992/
   );
   const publicJob = await request(baseUrl, "GET", `/api/jobs/${run.body.jobId}`, seed.token);
   assert.equal(publicJob.status, 200);
