@@ -69,6 +69,8 @@ function defaultDatabase() {
     shots: [],
     shotVersions: [],
     assetCandidates: [],
+    assetConfirmations: [],
+    assetRequirements: [],
     storyboardReviews: [],
     storyboardReviewPolicies: [],
     assetCleanupTasks: [],
@@ -269,6 +271,8 @@ function normalizeDatabase(db) {
   db.shots ||= [];
   db.shotVersions ||= [];
   db.assetCandidates ||= [];
+  db.assetConfirmations ||= [];
+  db.assetRequirements ||= [];
   db.storyboardReviews ||= [];
   db.storyboardReviewPolicies ||= [];
   if (Array.isArray(db.characterReferenceCleanupTasks)) {

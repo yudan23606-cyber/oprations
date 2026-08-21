@@ -13,7 +13,11 @@ const {
   queueStoryboardJob
 } = require("./storyboardJobs");
 
-const CHECK_INTERVAL_MS = 60 * 1000;
+const configuredCheckIntervalMs = Number(process.env.STORYBOARD_JOB_CHECK_INTERVAL_MS);
+const CHECK_INTERVAL_MS = Number.isSafeInteger(configuredCheckIntervalMs)
+  && configuredCheckIntervalMs >= 10
+  ? configuredCheckIntervalMs
+  : 60 * 1000;
 
 function parseDailyTrigger(trigger) {
   const match = /^daily@(\d{1,2}):(\d{2})$/.exec(String(trigger || "").trim());

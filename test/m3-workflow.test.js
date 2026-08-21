@@ -194,7 +194,7 @@ async function requestRawJson(baseUrl, method, pathname, token, rawBody) {
 }
 
 async function waitForPersisted(dataFile, predicate) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     const db = JSON.parse(fs.readFileSync(dataFile, "utf8"));
     if (predicate(db)) return db;
     await new Promise((resolve) => setTimeout(resolve, 25));

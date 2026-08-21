@@ -567,3 +567,433 @@ M2 负责角色所有权、Prompt 版本、授权、参考文件安全边界和�
 删除会清除所有仍可参与执行的项目数据，包括 M1 的项目成员、平台账号、项目/账号 AI 配置，以及 M2 的角色、Prompt 版本、参考素材元数据和由该项目拥有或指向该项目的授权；项目工作流、知识、内容和其他项目级业务集合也同步级联。访问解析同时验证所有者项目和消费项目仍存在且可用，因此遗留引用一律 fail-closed，不能继续触发模型。
 
 为满足事故追踪、成本核对和历史执行重建，`auditLogs`、`aiExecutionLogs`、`aiCostLogs` 与 `characterUsageLogs` 作为不可执行的历史审计记录保留。保留记录中的已删除项目/账号/角色 ID 仅用于历史关联，不会恢复访问能力；参考文件内容、服务器路径、凭据和 Token 不进入这些历史快照。
+
+## 16. M3 短视频策划与分镜生产
+
+M3 在 M1 的账号级 AI 编排和 M2 的角色授权基础上，增加独立的分镜领域：
+
+```text
+VideoProject
+├── ScriptVersion[]
+└── Storyboard
+    └── Shot[]
+        ├── ShotVersion[]
+        ├── AssetCandidate[]
+        ├── AssetConfirmation[]
+        └── AssetRequirement[]
+```
+
+首期只接受 `9:16`、目标时长为 15 至 180 秒的短视频策划。M3 的终点是一个状态为 `READY_FOR_VIDEO`、只含稳定 ID 和结构化需求的清单。
+
+> M3 不调用 Seedance 或其他视频 Provider，不生成图片、视频、音频或数字人字节，不运行 FFmpeg，也不发布内容。上述媒体生产能力属于 M4。
+
+### 16.1 认证、响应 envelope 与错误
+
+除登录外，以下接口均使用：
+
+```text
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+成功响应只使用三种顶层 envelope：
+
+```json
+{ "item": {} }
+```
+
+```json
+{ "items": [] }
+```
+
+```json
+{ "job": {} }
+```
+
+异步生成接口返回 `202 {"job": ...}`，随后使用 `GET /api/jobs/:jobId` 查询。安全错误使用 `{"error":"稳定错误信息"}`，不会返回 Provider 原文、堆栈、文件路径或敏感上下文。常见状态码为 `400`（输入错误）、`401`（未认证）、`403`（无权限）、`404`（项目内资源不存在）、`409`（状态、版本、授权或乐观并发冲突）。
+
+### 16.2 API 一览
+
+| 方法 | 路径 | 说明 | 成功 envelope |
+| --- | --- | --- | --- |
+| `GET` / `POST` | `/api/projects/:projectId/video-projects` | 筛选列表 / 创建视频项目 | `{items}` / `{item}` |
+| `GET` / `PATCH` | `/api/projects/:projectId/video-projects/:videoProjectId` | 详情 / 更新草稿 | `{item}` |
+| `GET` | `/api/projects/:projectId/video-projects/:videoProjectId/scripts` | 不可变剧本版本列表 | `{items}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/script/generate` | 排队生成并确认新剧本版本 | `{job}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/script/confirm` | 确认已有剧本版本 | `{item}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/storyboard/generate` | 排队生成结构化分镜 | `{job}` |
+| `GET` | `/api/projects/:projectId/video-projects/:videoProjectId/storyboard` | 当前分镜、镜头、审核和事实源 | `{item}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/storyboard/review` | 管理员人工审核当前 revision | `{item}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/assets/plan` | 排队校验路由，并排序已进入受控候选集的素材 | `{job}` |
+| `POST` | `/api/projects/:projectId/video-projects/:videoProjectId/finalize` | 原子校验并进入 `READY_FOR_VIDEO` | `{item}` |
+| `GET` | `/api/projects/:projectId/video-projects/:videoProjectId/manifest` | 读取并重新校验 M4 清单 | `{item}` |
+| `POST` | `/api/projects/:projectId/shots` | 人工新增镜头 | `{item}` |
+| `PATCH` | `/api/projects/:projectId/shots/:shotId` | 新建编辑版本或停用镜头 | `{item}` |
+| `POST` | `/api/projects/:projectId/shots/:shotId/regenerate` | 排队单镜头重生成 | `{job}` |
+| `POST` | `/api/projects/:projectId/shots/:shotId/rollback` | 以旧版本为来源创建新版本 | `{item}` |
+| `PATCH` | `/api/projects/:projectId/shots/reorder` | 调整稳定镜头 ID 的顺序 | `{item}` |
+| `GET` | `/api/projects/:projectId/shots/:shotId/versions?videoProjectId=...` | 镜头版本历史 | `{items}` |
+| `GET` | `/api/projects/:projectId/shots/:shotId/asset-candidates?videoProjectId=...` | 当前版本的安全候选素材 | `{items}` |
+| `POST` | `/api/projects/:projectId/shots/:shotId/asset-confirmation` | 确认当前版本候选素材 | `{item}` |
+| `GET` / `POST` | `/api/projects/:projectId/shots/:shotId/asset-requirements?videoProjectId=...` | 查看 / 创建当前版本需求单 | `{items}` / `{item}` |
+| `GET` / `PATCH` | `/api/projects/:projectId/accounts/:accountId/storyboard-review-policy` | 读取 / 管理账号审核策略 | `{item}` |
+| `GET` | `/api/jobs/:jobId` | 查询异步任务 | `{job}` |
+
+列表接口支持 `status`、`platformAccountId`、`primaryCharacterId` 和 `workflowId` 查询参数。所有路由先验证消费项目访问权，再在消费项目内查资源；一个项目的 ID 不能用于探测另一个项目的资源。
+
+### 16.3 主要请求示例
+
+创建视频项目时必须绑定一个有效消费账号、主角色和可选工作流：
+
+```json
+{
+  "platformAccountId": "account_consumer",
+  "workflowId": "workflow_short_video",
+  "title": "海岸湿地夜游",
+  "topic": "潮间带生物如何适应夜间涨潮",
+  "aspectRatio": "9:16",
+  "targetDurationSeconds": 40,
+  "primaryCharacterId": "character_guide"
+}
+```
+
+生成节点接受受限的创作指令；服务端不会接受客户端提供的知识库、角色 Prompt 或模型执行快照：
+
+```json
+{
+  "instructions": {
+    "tone": "克制、具象",
+    "audience": "亲子自然观察者",
+    "constraints": ["统计信息必须引用已登记事实源"]
+  }
+}
+```
+
+确认剧本使用当前指针进行乐观并发：
+
+```json
+{
+  "versionId": "script_version_002",
+  "expectedCurrentVersionId": "script_version_001"
+}
+```
+
+镜头编辑必须同时提交当前分镜 revision 和当前镜头版本：
+
+```json
+{
+  "videoProjectId": "video_project_001",
+  "expectedRevision": 4,
+  "expectedCurrentVersionId": "shot_version_003",
+  "visualType": "chart",
+  "durationSeconds": 5,
+  "transition": "cut",
+  "consumerFactSourceId": "fact_source_tide_2026",
+  "characterBindings": [
+    { "role": "primary", "characterId": "character_guide" },
+    { "role": "supporting", "characterId": "character_researcher" }
+  ]
+}
+```
+
+回滚和排序同样需要并发令牌：
+
+```json
+{
+  "videoProjectId": "video_project_001",
+  "sourceVersionId": "shot_version_001",
+  "expectedCurrentVersionId": "shot_version_003",
+  "expectedRevision": 4
+}
+```
+
+```json
+{
+  "videoProjectId": "video_project_001",
+  "expectedRevision": 5,
+  "orderedShotIds": ["shot_002", "shot_001", "shot_003"]
+}
+```
+
+素材确认固定到当前镜头版本：
+
+```json
+{
+  "videoProjectId": "video_project_001",
+  "candidateId": "asset_candidate_001",
+  "expectedShotVersionId": "shot_version_004"
+}
+```
+
+没有合适候选时，只创建结构化需求单，不生成媒体：
+
+```json
+{
+  "videoProjectId": "video_project_001",
+  "route": "ai_video",
+  "notes": "夜间滩涂广角建立镜头",
+  "constraints": ["9:16", "不得生成可辨识品牌标识"]
+}
+```
+
+人工审核和最终确认均固定到当前状态：
+
+```json
+{ "expectedRevision": 5, "decision": "pass", "summary": "事实与授权均通过" }
+```
+
+```json
+{ "expectedUpdatedAt": "2026-07-29T11:00:00.000Z" }
+```
+
+### 16.4 权限矩阵
+
+| 能力 | 项目成员 | 当前账号运营人员 | 项目负责人 / `project:admin` | 超级管理员 |
+| --- | --- | --- | --- | --- |
+| 查看项目、剧本、分镜、版本、候选、需求单和清单 | 允许 | 允许 | 允许 | 允许 |
+| 创建或修改视频草稿、触发生成、编辑/排序/重生成/回滚镜头 | 禁止，除非也是账号运营人员 | 允许 | 允许 | 允许 |
+| 确认候选素材、创建需求单 | 禁止，除非也是账号运营人员 | 允许 | 允许 | 允许 |
+| 修改账号 `manual` / `ai_auto` 策略 | 禁止 | 禁止 | 允许 | 允许 |
+| 人工批准分镜、最终确认 `READY_FOR_VIDEO` | 禁止 | 禁止 | 允许 | 允许 |
+| 修改被授权角色、Prompt、参考素材或 grant | 不因 M3 使用权而获得 | 不因 M3 使用权而获得 | 仅按 M2 所有权规则 | 按系统权限 |
+
+账号运营权由 `canOperatePlatformAccount` 在服务端判断：账号必须属于消费项目且处于启用状态；若账号配置了显式运营人员列表，用户必须在列表内。授权角色的使用权不会提升项目管理权限。排队后仍会重新验证用户、项目、账号、工作流、角色及 grant；撤销或过期时不会调用模型，也不会写入部分版本。
+
+### 16.5 状态机与任务状态
+
+正常主路径：
+
+```text
+DRAFT
+→ SCRIPT_GENERATING
+→ SCRIPT_READY
+→ STORYBOARD_GENERATING
+→ STORYBOARD_REVIEW
+→ STORYBOARD_APPROVED
+→ ASSET_PLANNING
+→ ASSET_REVIEW
+→ READY_FOR_VIDEO
+```
+
+附加状态为 `FAILED`、`CANCELLED` 和 `AUTHORIZATION_REQUIRED`。允许的恢复边包括：
+
+- `FAILED` 可回到对应待执行阶段或进入取消/授权修复；
+- `AUTHORIZATION_REQUIRED` 在授权恢复后可回到尚未完成的生产阶段；
+- 已批准、素材规划中、素材审核中或已经就绪的项目，只要剧本、镜头或素材发生变化，就失效并回到 `STORYBOARD_REVIEW` 或 `ASSET_PLANNING`；
+- `READY_FOR_VIDEO` 不是绕过上游检查的永久许可，状态哈希或实时授权变化会让清单读取以 `409` fail closed；
+- 非法转换返回 `409`，单镜头失败不会删除其他已成功镜头。
+
+异步任务类型为：
+
+```text
+video.script.generate
+video.storyboard.generate
+video.storyboard.review
+video.assets.plan
+video.shot.regenerate
+```
+
+M3 任务公开状态为 `QUEUED`、`RUNNING`、`SUCCEEDED` 或 `FAILED`；最终清单校验仍兼容识别历史 `COMPLETED` 成功记录。任务携带稳定幂等键和有限租约；重复投递不会重复创建已应用的剧本、镜头或审核结果。失败任务 DTO 只返回 `Storyboard job failed safely.`。
+
+### 16.6 人工审核与 AI 自动审核
+
+账号策略默认为 `manual`：分镜生成后固定停在 `STORYBOARD_REVIEW`，只有项目管理员对当前 `storyboardRevision + scriptVersionId` 提交通过决定后才能继续。
+
+`ai_auto` 只有在以下条件全部满足时才自动进入 `STORYBOARD_APPROVED` 并排队素材规划：
+
+1. 视频项目创建时的策略快照和当前账号策略都仍为 `ai_auto`；
+2. AI 审核结构完整；
+3. `decision` 的值精确等于小写字符串 `pass`；
+4. 审核任务成功，且任务、审核记录、当前 storyboard ID、revision 和剧本版本精确一致。
+
+`approve` 只作为人工审核请求的兼容输入并被规范化为 `pass`，不是 AI 自动审核的通过值。AI 返回 `reject`、`rejected`、`revise`、`changes_required`、其他大小写/别名、不确定结果、Schema 错误、超时或主备模型均失败时，一律留在人工审核。工作流只能把账号策略收紧为 `manual`，不能把账号的 `manual` 降级为 `ai_auto`。
+
+### 16.7 六类 AI 节点和模型优先级
+
+| 节点 | 能力 | 产物 |
+| --- | --- | --- |
+| `video_script` | `text_generation` | 结构化剧本版本 |
+| `storyboard_generate` | `text_generation` | 分镜与初始镜头 |
+| `shot_prompt_generate` | `text_generation` | 单镜头重生成结果 |
+| `shot_route` | `text_generation` | 对当前不可变镜头版本的路由校验结果 |
+| `asset_rank` | `text_generation` | 已安全过滤候选集的排序 |
+| `storyboard_review` | `review` | 精确审核决定与问题列表 |
+
+主模型解析优先级固定为：
+
+```text
+工作流/当前节点配置
+→ 当前消费账号配置
+→ 当前消费项目配置
+→ 系统模型路由
+→ 首个启用且能力匹配的系统模型
+```
+
+即 `node > account > project > system`。参数从系统路由、项目、账号、节点逐层覆盖；主模型按配置重试后才使用能力匹配的备用模型。每次真正调用前重新解析并比较模型分配，排队后模型停用、能力变化或配置漂移都会在调用前拒绝。Prompt 只由消费项目事实、平台规则、服务端解析的角色执行快照、节点规则和本次选题/剧本组成；模型输出先通过 JSON Schema、枚举、时长、角色 ID、素材 ID、能力和授权验证，之后才能写入事务。
+
+### 16.8 不可变版本、revision 与乐观并发
+
+- `ScriptVersion` 与 `ShotVersion` 创建后不可修改；编辑、AI 重生成和回滚都追加单调递增的新版本；
+- 回滚保存 `sourceVersionId`，不会覆盖或删除历史；
+- `Shot` 只保存稳定身份、顺序、状态和 `currentVersionId`；排序不会改变 `shotId`；
+- 修改视频项目需要 `expectedUpdatedAt`；剧本确认需要 `expectedCurrentVersionId`；镜头编辑、停用和回滚同时需要 `expectedRevision + expectedCurrentVersionId`；排序需要 `expectedRevision`；候选确认需要 `expectedShotVersionId`；
+- 任一令牌过期均返回 `409`，不会局部写入；
+- 任何镜头版本变化都会使旧候选失效、旧确认进入 `needs_reconfirmation`、旧需求单变为历史，并撤销下游审核/就绪状态；
+- `video.assets.plan` 只能为审核通过的当前镜头版本保存候选、需求和检查点，不能借路由阶段改写 `ShotVersion` 或 storyboard revision。路由输出与已审核版本不一致时 fail closed。
+
+### 16.9 八类 Shot Router
+
+```text
+ai_video
+project_asset
+screen_recording
+image
+ui_demo
+text_animation
+chart
+avatar
+```
+
+路由由 AI 提议、服务端确定性校验。产品真实 UI 不能路由到 `ai_video`；必须准确呈现的文字不能使用 `ai_video`、`image` 或 `avatar`；`chart` 必须引用当前消费项目的有效 `consumerFactSourceId`。场景、动作、台词、运镜、屏幕文字和生成需求均由本次选题、确认剧本和消费项目事实动态产生，系统没有银行、面试、办公室或整理简历等默认场景。
+
+`ai_video`、`image`、`chart`、`avatar` 等值在 M3 只描述后续需求，不代表已经生成媒体。
+
+### 16.10 素材发现、排序、确认和 `needs_validation`
+
+素材处理顺序不可交换：
+
+1. 服务端先按消费项目、当前账号、角色授权、素材状态、类型、9:16、时长和文件能力确定性过滤；
+2. AI 只能对这个过滤后的候选 ID 集合排序，不能引入新 ID；
+3. 保存有限分数、排名和推荐理由；
+4. 账号运营人员以当前 `shotVersionId` 确认一个候选；
+5. 没有合适候选时创建恰好一个当前版本的结构化需求单。
+
+可检索范围只有消费项目素材、消费账号允许的产品/UI/录屏素材和当前已授权角色的 M2 参考素材。角色拥有方的普通素材、知识库、账号凭据和 AI 配置不会进入候选集。
+
+候选和需求可能带 `validationStatus: "needs_validation"`，镜头变化会产生 `needs_reconfirmation`。这两类状态，以及授权、素材身份、版本、兼容性或事实源漂移，都会阻止确认和最终清单。数据库和 DTO 只保存/返回受控 ID、版本、有限元数据和授权快照，不保存绝对路径或文件字节。
+
+### 16.11 Task 8 工作流队列意图
+
+启用 M3 的工作流只保存稳定配置：单一消费账号、主角色、目标时长、可选的更严格人工审核覆盖，以及六节点模型配置。前端提交的角色/账号快照会被丢弃并由服务端重建。
+
+手动运行、定时运行和复盘/修订运行先排入包装任务 `m3.workflow.run`，其 payload 固定：
+
+```json
+{
+  "executionMode": "m3",
+  "workflowId": "workflow_short_video",
+  "m3SnapshotId": "<sha256>",
+  "storyboardJobType": "video.script.generate",
+  "videoProjectId": "<可选稳定 ID>"
+}
+```
+
+该包装任务表达的是“排队时选择了 M3”的不可变意图，不能在处理时因工作流后来关闭而回退到旧 M1/M2 执行路径。处理器会读取最新数据库，验证工作流仍启用且快照哈希未漂移，再创建或复用稳定 `videoProjectId`，最后只排入本节定义的 Task 4 分镜任务。包装任务本身不直接调用 Provider。旧工作流没有 `m3` 字段时继续使用 `executionMode: "legacy"`，迁移不会强制补 M3 字段。
+
+### 16.12 `READY_FOR_VIDEO` 与 M4 重校验契约
+
+`POST .../finalize` 在同一事务中检查并固定：
+
+- 活跃消费项目、账号、平台和可选工作流绑定；
+- 当前确认的不可变剧本版本；
+- 当前 storyboard ID 和正整数 revision；
+- 当前 revision 和剧本版本的精确人工/AI 通过记录；
+- 所有有效镜头的当前不可变版本、顺序和八路由校验；
+- 总时长 15 至 180 秒，并位于目标时长 `max(1 秒, 10%)` 容差内；
+- 主角色和每个配角的实时 M2 授权；
+- 每个镜头恰好有一个仍有效的确认素材，或一个仍有效的结构化需求单；
+- 当前相关异步任务均已成功，不存在 `needs_validation`、`needs_reconfirmation`、授权或失败阻断状态。
+
+返回清单示例：
+
+```json
+{
+  "item": {
+    "videoProjectId": "video_project_001",
+    "consumer": {
+      "projectId": "project_consumer",
+      "accountId": "account_consumer",
+      "platform": "douyin"
+    },
+    "scriptVersionId": "script_version_002",
+    "storyboard": {
+      "id": "storyboard_001",
+      "revision": 5,
+      "reviewId": "storyboard_review_003"
+    },
+    "shots": [
+      {
+        "shotId": "shot_001",
+        "shotVersionId": "shot_version_004",
+        "visualType": "ai_video",
+        "durationSeconds": 5,
+        "characterIds": ["character_guide"],
+        "routedRequirement": { "visualType": "ai_video" },
+        "requirement": {
+          "requirementSheetId": "asset_requirement_001",
+          "compatibilityState": "validated"
+        }
+      }
+    ],
+    "totalDurationSeconds": 40,
+    "authorizationVerifiedAt": "2026-07-29T12:00:00.000Z"
+  }
+}
+```
+
+清单没有路径、Prompt、知识库原文、授权凭据或媒体字节。M4 不得把 `authorizationVerifiedAt` 当作永久授权：在读取素材、读取角色参考文件、创建 Provider 任务和每次实际调用 Provider 前，必须重新验证项目、账号、平台、工作流、角色/grant、素材身份与版本、`shotId + shotVersionId` 以及清单状态哈希。任一变化都应阻断或要求重新确认，不能静默换用新版本。
+
+### 16.13 M3 迁移、备份与单进程限制
+
+停止写入后设置目标 `DATA_DIR` 并执行：
+
+```bash
+node server/migrate.js
+```
+
+迁移继续返回 M1/M2 字段，并追加：
+
+```json
+{
+  "ok": true,
+  "createdAccounts": 0,
+  "backfilledReferences": 0,
+  "createdCharacterCollections": 0,
+  "normalizedCharacters": 0,
+  "repairedPromptPointers": 0,
+  "createdStoryboardCollections": 10,
+  "normalizedVideoProjects": 0,
+  "repairedStoryboardPointers": 0,
+  "backupPath": "<管理员可见备份路径或 null>"
+}
+```
+
+十个 M3 集合为 `videoProjects`、`scriptVersions`、`storyboards`、`shots`、`shotVersions`、`assetCandidates`、`assetConfirmations`、`assetRequirements`、`storyboardReviews` 和 `storyboardReviewPolicies`。迁移保留 M1/M2 数据和没有 M3 字段的旧工作流；只为缺失视频项目补安全默认值，并把无效/跨作用域的剧本、分镜或镜头当前指针清为 `null`，不会猜测替代 ID。
+
+如果数据库文件已存在，命令必须先成功创建 `DATA_DIR/backups/db-<timestamp>.json` 才能写入；备份、读取或写入失败都不得返回 `ok: true`。连续执行第二次时八个变更计数必须全部为 `0`，`backupPath` 不是变更计数。
+
+当前 repository 是单 JSON 文件，只允许一个后端进程写同一 `DATA_DIR`，不支持多进程、多实例、共享盘并发或数据库级事务。部署扩容前必须先迁移到支持并发事务的数据库，同时保持本节稳定 ID、版本、envelope 和权限契约。
+
+### 16.14 敏感数据和日志边界
+
+API DTO、任务结果、审核记录、审计明细、AI 执行日志和 M4 清单采用字段白名单，并递归移除或脱敏：
+
+- API Key、Bearer/JWT、GitHub/云厂商/token 形态的字符串、密码、credential、private key；
+- Prompt、无限制知识库原文、角色拥有方知识、Provider 请求/响应正文和原始错误；
+- 绝对/相对存储路径、字节、Buffer、Base64 上传内容；
+- invocation、trace、correlation、checkpoint、lease 和内部 metadata。
+
+审计只记录受控项目/视频/剧本/分镜/revision/镜头/候选/需求/模型 ID、有限状态和版本。外部错误始终转换为稳定安全文案。生产密钥仅从服务器环境变量读取，绝不能放入工作流、M3 请求体、JSON 数据库或前端配置。
+
+### 16.15 运维验证与回滚入口
+
+完整发布、迁移复跑、隔离 smoke、回滚和 M4 上线前重校验步骤见 [PHASE6_DELIVERY.md](./PHASE6_DELIVERY.md)。最低验证命令为：
+
+```powershell
+npm.cmd test
+npm.cmd run check
+node server/smoke-test.js
+git diff --check
+```
+
+隔离 smoke 使用临时 `DATA_DIR` 验证非银行动态选题、多角色、六节点、八路由、审核、素材需求、单镜头重生成/回滚、授权撤销/恢复和确定性无路径清单；成功或失败后必须终止子进程并清理临时数据，清理失败则留下不含路径且重试次数有上限的补偿记录。

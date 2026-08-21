@@ -1117,7 +1117,7 @@ test("review completion rolls back its decision and queued asset job when the at
   assert.equal(db.aiCostLogs.length, 1);
 });
 
-test("asset-plan completion resumes applied stages when its atomic final commit fails", async () => {
+test("asset-plan completion resumes validated stages without changing reviewed shot versions", async () => {
   const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
   configureRecoveryModel(db, ["shot_route"]);
   const queued = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
@@ -1136,7 +1136,8 @@ test("asset-plan completion resumes applied stages when its atomic final commit 
 
   assert.equal(db.jobs[0].status, "FAILED");
   assert.equal(counter.count, 2);
-  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.shotVersions.length, 2);
+  assert.equal(db.storyboards[0].revision, 1);
   assert.equal(db.aiExecutionLogs.length, 2);
   assert.equal(db.aiCostLogs.length, 2);
 
@@ -1147,7 +1148,8 @@ test("asset-plan completion resumes applied stages when its atomic final commit 
 
   assert.equal(completed.status, "SUCCEEDED");
   assert.equal(counter.count, 2);
-  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.shotVersions.length, 2);
+  assert.equal(db.storyboards[0].revision, 1);
   assert.equal(db.aiExecutionLogs.length, 2);
   assert.equal(db.aiCostLogs.length, 2);
   assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
@@ -1209,7 +1211,7 @@ test("a manual policy drift blocks a cached AI pass before recovery commit", asy
   assert.equal(db.videoProjects[0].status, "STORYBOARD_REVIEW");
 });
 
-test("asset planning revalidates queued shot versions, routes and ranks without duplicate versions or candidates", async () => {
+test("asset planning revalidates reviewed shot routes and ranks without changing immutable versions", async () => {
   const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
   db.assets = [{
     id: "asset-a", projectId: "project-a", title: "Opening source", status: "active", version: 1
@@ -1265,14 +1267,57 @@ test("asset planning revalidates queued shot versions, routes and ranks without 
 
   assert.deepEqual(repeated, first);
   assert.equal(invocations, 4);
-  assert.equal(db.shotVersions.length, 4);
+  assert.equal(db.shotVersions.length, 2);
+  assert.equal(db.storyboards[0].revision, 1);
   assert.equal(db.assetCandidates.length, 2);
   assert.equal(db.assetCandidates.every((candidate) => candidate.rank === 1), true);
   assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
   assert.equal(db.aiExecutionLogs.length, 4);
 });
 
-test("asset planning retry keeps its production snapshot and skips its own applied revisions", async () => {
+test("asset planning fails closed when a provider route differs from the reviewed immutable version", async () => {
+  const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
+  configureRecoveryModel(db, ["shot_route"]);
+  queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
+  const before = structuredClone({
+    storyboard: db.storyboards[0],
+    shots: db.shots,
+    shotVersions: db.shotVersions
+  });
+  const dependencies = dependenciesFor(db, async (executionDb, executionContext, nodeType) => {
+    assert.equal(nodeType, "shot_route");
+    const shotId = executionContext.currentShotId;
+    const invocationId = `mismatched-route-${shotId}`;
+    const output = {
+      shotId,
+      visualType: "ai_video",
+      durationSeconds: 14,
+      transition: "cut"
+    };
+    executionContext.onValidatedProviderResult?.({
+      db: executionDb,
+      nodeType,
+      invocationId,
+      output,
+      producer: {
+        modelId: "shot_route-recovery-model", configSource: "node", routeSlot: "primary"
+      }
+    });
+    return { invocationId, output };
+  });
+
+  await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
+
+  assert.deepEqual({
+    storyboard: db.storyboards[0],
+    shots: db.shots,
+    shotVersions: db.shotVersions
+  }, before);
+  assert.equal(db.jobs[0].status, "FAILED");
+  assert.equal(db.videoProjects[0].status, "FAILED");
+});
+
+test("asset planning retry keeps its reviewed production snapshot without applied revisions", async () => {
   const db = storyboardDatabase({ status: "STORYBOARD_APPROVED" });
   configureRecoveryModel(db, ["shot_route"]);
   const queued = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
@@ -1303,8 +1348,8 @@ test("asset planning retry keeps its production snapshot and skips its own appli
   });
 
   await assert.rejects(processStoryboardJob(db.jobs[0], dependencies), /failed safely/i);
-  assert.equal(db.storyboards[0].revision, 2);
-  assert.notEqual(db.shots[0].currentVersionId, "shot-a-v1");
+  assert.equal(db.storyboards[0].revision, 1);
+  assert.equal(db.shots[0].currentVersionId, "shot-a-v1");
   assert.equal(db.shots[1].currentVersionId, "shot-b-v1");
   assert.equal(db.jobs[0].status, "FAILED");
 
@@ -1323,7 +1368,7 @@ test("asset planning retry keeps its production snapshot and skips its own appli
 
   db.shotVersions = db.shotVersions.filter((item) => item.id !== "shot-b-external-v2");
   db.shots[1].currentVersionId = "shot-b-v1";
-  db.storyboards[0].revision = 2;
+  db.storyboards[0].revision = 1;
   const retry = queueStoryboardJob(db, context(), "video.assets.plan", {}, actor);
   assert.equal(retry.id, queued.id);
   assert.equal(retry.idempotencyKey, queued.idempotencyKey);
@@ -1334,9 +1379,9 @@ test("asset planning retry keeps its production snapshot and skips its own appli
   assert.equal(db.jobs.filter((item) => item.type === "video.assets.plan").length, 1);
   assert.equal(db.aiExecutionLogs.length, 2);
   assert.equal(db.aiCostLogs.length, 2);
-  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-a").length, 2);
-  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-b").length, 2);
-  assert.equal(db.storyboards[0].revision, 3);
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-a").length, 1);
+  assert.equal(db.shotVersions.filter((item) => item.shotId === "shot-b").length, 1);
+  assert.equal(db.storyboards[0].revision, 1);
   assert.equal(db.videoProjects[0].status, "ASSET_REVIEW");
 });
 

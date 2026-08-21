@@ -676,6 +676,7 @@ function assetCandidateIdentityFingerprint(db, candidate, scope) {
 
 function assetRecoveryContext(db, stored, snapshot, shotId) {
   const allowed = new Set(snapshot.allowedCandidateIds || []);
+  const actor = collection(db, "users").find((item) => item?.id === stored.payload?.actorId);
   const allowedCandidateIds = collection(db, "assetCandidates")
     .filter((candidate) => allowed.has(candidate.id) && (!candidate.shotId || candidate.shotId === shotId))
     .map((candidate) => candidate.id);
@@ -683,6 +684,7 @@ function assetRecoveryContext(db, stored, snapshot, shotId) {
     projectId: snapshot.projectId,
     videoProjectId: snapshot.videoProjectId,
     workflowRunId: stored.id,
+    actor: actor ? { id: actor.id, role: actor.role } : null,
     allowedCharacterIds: structuredClone(snapshot.allowedCharacterIds || []),
     allowedCandidateIds,
     currentShotId: shotId
@@ -750,7 +752,6 @@ function assertAssetPlanOwnedProgress(db, stored, videoProject) {
     .filter((item) => item.videoProjectId === videoProject.id && item.status !== "INACTIVE")
     .sort((left, right) => Number(left.sequence) - Number(right.sequence));
   if (liveShots.length !== queued.length) drift();
-  let appliedRoutes = 0;
   for (let index = 0; index < queued.length; index += 1) {
     const shotSnapshot = queued[index];
     const shot = liveShots[index];
@@ -767,13 +768,10 @@ function assertAssetPlanOwnedProgress(db, stored, videoProject) {
       shotId: shotSnapshot.shotId
     });
     if (checkpoint) {
-      appliedRoutes += 1;
-      const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
-        && item.shotId === shot.id);
-      if (!version || version.metadata?.producerInvocationId !== checkpoint.invocationId) drift();
+      if (checkpoint.domainResult?.shotVersionId !== shotSnapshot.shotVersionId) drift();
     }
   }
-  if (board.revision !== Number(snapshot.storyboardRevision) + appliedRoutes) drift();
+  if (board.revision !== Number(snapshot.storyboardRevision)) drift();
 }
 
 function completeStoredJob(state, result) {
@@ -1195,6 +1193,18 @@ function applyShotResult(job, dependencies, result) {
   });
 }
 
+function assertAssetRouteMatchesReviewedVersion(current, output) {
+  for (const [field, value] of Object.entries(output || {})) {
+    if (field === "shotId") continue;
+    if (JSON.stringify(current[field]) !== JSON.stringify(value)) {
+      throw errorWithStatus(
+        "Asset planning route differs from the reviewed immutable shot version",
+        409
+      );
+    }
+  }
+}
+
 function applyAssetRoute(job, dependencies, shotId, result) {
   return dependencies.transaction((db) => {
     const state = liveJobState(job, { ...dependencies, readDatabase: () => db });
@@ -1204,22 +1214,15 @@ function applyAssetRoute(job, dependencies, shotId, result) {
     const current = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
       && item.shotId === shot.id);
     if (!current) throw errorWithStatus("Planned shot version is no longer available", 409);
-    const version = createShotVersion(
-      db,
-      { projectId: state.videoProject.projectId, videoProjectId: state.videoProject.id },
-      shot.id,
-      mergedShotVersion(current, result.output, result.invocationId),
-      current.id,
-      state.actor
-    );
+    assertAssetRouteMatchesReviewedVersion(current, result.output);
     markProviderCheckpointApplied(
       state,
       "shot_route",
       shotId,
       result,
-      { shotVersionId: version.id }
+      { shotVersionId: current.id }
     );
-    return version.id;
+    return current.id;
   });
 }
 

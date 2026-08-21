@@ -14,16 +14,22 @@ const M2_COLLECTIONS = [
 
 const M3_COLLECTIONS = [
   "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions", "assetCandidates",
-  "storyboardReviews", "storyboardReviewPolicies"
+  "assetConfirmations", "assetRequirements", "storyboardReviews", "storyboardReviewPolicies"
 ];
 
-test("default database includes M1 account, AI, and M2 character collections", () => {
+const ZERO_M3_MIGRATION = {
+  createdStoryboardCollections: 0,
+  normalizedVideoProjects: 0,
+  repairedStoryboardPointers: 0
+};
+
+test("default database includes M1 account, AI, M2 character, and M3 storyboard collections", () => {
   const db = defaultDatabase();
 
   for (const key of [
     "platformAccounts", "projectAiConfigs", "accountAiConfigs", "aiExecutionLogs",
     "characters", "characterPromptVersions", "characterReferences", "characterGrants", "characterUsageLogs",
-    "characterReferenceCleanupTasks"
+    "characterReferenceCleanupTasks", ...M3_COLLECTIONS
   ]) {
     assert.deepEqual(db[key], []);
   }
@@ -173,14 +179,18 @@ test("M2 migration adds its collections once while preserving a realistic M1 dat
     backfilledReferences: 0,
     createdCharacterCollections: 6,
     normalizedCharacters: 0,
-    repairedPromptPointers: 0
+    repairedPromptPointers: 0,
+    createdStoryboardCollections: 0,
+    normalizedVideoProjects: 0,
+    repairedStoryboardPointers: 0
   });
   assert.deepEqual(second, {
     createdAccounts: 0,
     backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
-    repairedPromptPointers: 0
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
   });
   assert.deepEqual(
     Object.fromEntries(Object.entries(db).filter(([key]) => !M2_COLLECTIONS.includes(key))),
@@ -227,7 +237,8 @@ test("M2 migration normalizes character structures and repairs only invalid prom
     backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 1,
-    repairedPromptPointers: 1
+    repairedPromptPointers: 1,
+    ...ZERO_M3_MIGRATION
   });
   assert.equal(db.characters[0].status, "active");
   assert.deepEqual(db.characters[0].visualIdentity, {});
@@ -241,7 +252,8 @@ test("M2 migration normalizes character structures and repairs only invalid prom
     backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
-    repairedPromptPointers: 0
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
   });
 });
 
@@ -259,7 +271,8 @@ test("M2 migration preserves M1 account creation and workflow-reference counters
     backfilledReferences: 1,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
-    repairedPromptPointers: 0
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
   });
   assert.ok(db.workflows[0].platformAccounts[0].accountId);
   assert.deepEqual(migrateDatabase(db), {
@@ -267,7 +280,111 @@ test("M2 migration preserves M1 account creation and workflow-reference counters
     backfilledReferences: 0,
     createdCharacterCollections: 0,
     normalizedCharacters: 0,
-    repairedPromptPointers: 0
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
+  });
+});
+
+test("M3 migration adds every storyboard collection once while preserving a realistic M2 database", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.workflows.push({
+    id: "legacy_m2_workflow",
+    projectId: db.projects[0].id,
+    name: "Legacy M2 workflow without M3 fields",
+    version: 1,
+    purpose: "日常内容运营",
+    runMode: "半自动",
+    platformAccounts: [],
+    topicConfig: {},
+    materialConfig: {},
+    contentConfig: {},
+    reviewConfig: {},
+    publishConfig: {},
+    exceptionConfig: {},
+    nodeAiConfig: {}
+  });
+  for (const key of M3_COLLECTIONS) delete db[key];
+  const m2Before = structuredClone(db);
+  const workflowBefore = structuredClone(db.workflows[0]);
+
+  assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0,
+    createdStoryboardCollections: M3_COLLECTIONS.length,
+    normalizedVideoProjects: 0,
+    repairedStoryboardPointers: 0
+  });
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(db).filter(([key]) => !M3_COLLECTIONS.includes(key))),
+    m2Before
+  );
+  assert.deepEqual(db.workflows[0], workflowBefore);
+  for (const key of M3_COLLECTIONS) assert.deepEqual(db[key], []);
+
+  assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
+  });
+});
+
+test("M3 migration safely normalizes video defaults and clears only invalid scoped pointers", () => {
+  const db = defaultDatabase();
+  normalizeDatabase(db);
+  db.videoProjects = [{
+    id: "video-legacy",
+    projectId: db.projects[0].id,
+    platformAccountId: "account-legacy",
+    primaryCharacterId: "character-legacy",
+    title: "Legacy video",
+    topic: "A legacy topic",
+    targetDurationSeconds: 45,
+    currentScriptVersionId: "script-foreign",
+    storyboardId: "storyboard-foreign"
+  }];
+  db.scriptVersions = [{ id: "script-foreign", videoProjectId: "other-video", version: 1 }];
+  db.storyboards = [{ id: "storyboard-foreign", videoProjectId: "other-video", revision: 1 }];
+  db.shots = [{
+    id: "shot-legacy",
+    videoProjectId: "video-legacy",
+    storyboardId: "storyboard-foreign",
+    currentVersionId: "shot-version-foreign"
+  }];
+  db.shotVersions = [{ id: "shot-version-foreign", shotId: "other-shot", version: 1 }];
+
+  const first = migrateDatabase(db);
+  assert.equal(first.normalizedVideoProjects, 1);
+  assert.equal(first.repairedStoryboardPointers, 3);
+  assert.deepEqual({
+    aspectRatio: db.videoProjects[0].aspectRatio,
+    status: db.videoProjects[0].status,
+    reviewPolicySnapshot: db.videoProjects[0].reviewPolicySnapshot,
+    currentScriptVersionId: db.videoProjects[0].currentScriptVersionId,
+    storyboardId: db.videoProjects[0].storyboardId,
+    shotVersionId: db.shots[0].currentVersionId
+  }, {
+    aspectRatio: "9:16",
+    status: "DRAFT",
+    reviewPolicySnapshot: "manual",
+    currentScriptVersionId: null,
+    storyboardId: null,
+    shotVersionId: null
+  });
+
+  assert.deepEqual(migrateDatabase(db), {
+    createdAccounts: 0,
+    backfilledReferences: 0,
+    createdCharacterCollections: 0,
+    normalizedCharacters: 0,
+    repairedPromptPointers: 0,
+    ...ZERO_M3_MIGRATION
   });
 });
 
@@ -291,7 +408,7 @@ test("migration backs up the original M1 file before writing and reports a zero-
   try {
     const db = defaultDatabase();
     normalizeDatabase(db);
-    for (const key of M2_COLLECTIONS) delete db[key];
+    for (const key of [...M2_COLLECTIONS, ...M3_COLLECTIONS]) delete db[key];
     const databasePath = path.join(temp.dataDir, "ops-platform-db.json");
     fs.writeFileSync(databasePath, JSON.stringify(db, null, 2));
 
@@ -308,6 +425,9 @@ test("migration backs up the original M1 file before writing and reports a zero-
       createdCharacterCollections: 6,
       normalizedCharacters: 0,
       repairedPromptPointers: 0,
+      createdStoryboardCollections: M3_COLLECTIONS.length,
+      normalizedVideoProjects: 0,
+      repairedStoryboardPointers: 0,
       backupPath: "<backup>"
     });
     assert.ok(first.backupPath.startsWith(path.join(temp.dataDir, "backups")));
@@ -321,10 +441,45 @@ test("migration backs up the original M1 file before writing and reports a zero-
       createdCharacterCollections: 0,
       normalizedCharacters: 0,
       repairedPromptPointers: 0,
+      ...ZERO_M3_MIGRATION,
       backupPath: "<backup>"
     });
     assert.ok(fs.existsSync(second.backupPath));
   } finally {
     temp.cleanup();
+  }
+});
+
+test("migration never writes or reports success when backup creation fails", () => {
+  let wrote = false;
+  const logs = [];
+
+  assert.throws(() => require("../server/migrate").migrate({
+    dbPath: "isolated-existing-database.json",
+    existsSync: () => true,
+    backupDatabase: () => { throw new Error("forced backup failure"); },
+    readFileSync: () => JSON.stringify(defaultDatabase()),
+    writeDatabase: () => { wrote = true; },
+    log: (line) => logs.push(line)
+  }), /forced backup failure/);
+
+  assert.equal(wrote, false);
+  assert.deepEqual(logs, []);
+});
+
+test("migration never reports success when database write or atomic rename fails", () => {
+  for (const failure of ["forced write failure", "forced atomic rename failure"]) {
+    const logs = [];
+    let backedUp = false;
+    assert.throws(() => require("../server/migrate").migrate({
+      dbPath: "isolated-existing-database.json",
+      existsSync: () => true,
+      backupDatabase: () => { backedUp = true; return "admin-backup.json"; },
+      readFileSync: () => JSON.stringify(defaultDatabase()),
+      writeDatabase: () => { throw new Error(failure); },
+      log: (line) => logs.push(line)
+    }), new RegExp(failure));
+    assert.equal(backedUp, true);
+    assert.deepEqual(logs, []);
   }
 });
