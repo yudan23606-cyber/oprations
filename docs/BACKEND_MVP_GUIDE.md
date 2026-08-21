@@ -976,14 +976,14 @@ node server/migrate.js
 
 ### 16.14 敏感数据和日志边界
 
-API DTO、任务结果、审核记录、审计明细、AI 执行日志和 M4 清单采用字段白名单，并递归移除或脱敏：
+面向项目成员的 `GET /api/projects/:projectId/ai-executions` 采用闭合字段白名单，只返回有长度上限的执行记录/项目/账号/工作流/节点/模型 ID，有限状态、模型名称、token usage、cost、耗时、时间戳和稳定安全错误。该 DTO 不返回 `workflowRunId`、`invocationId`/parent/root lineage、`promptHash`、`inputSnapshot`、`outputSnapshot` 或任意 Prompt/上下文。其他 API DTO、任务结果、审核记录、审计明细和 M4 清单采用同样的最小披露原则，并递归移除或脱敏：
 
 - API Key、Bearer/JWT、GitHub/云厂商/token 形态的字符串、密码、credential、private key；
 - Prompt、无限制知识库原文、角色拥有方知识、Provider 请求/响应正文和原始错误；
 - 绝对/相对存储路径、字节、Buffer、Base64 上传内容；
 - invocation、trace、correlation、checkpoint、lease 和内部 metadata。
 
-审计只记录受控项目/视频/剧本/分镜/revision/镜头/候选/需求/模型 ID、有限状态和版本。外部错误始终转换为稳定安全文案。生产密钥仅从服务器环境变量读取，绝不能放入工作流、M3 请求体、JSON 数据库或前端配置。
+后端为了幂等恢复、成本关联和 READY_FOR_VIDEO 一致性校验，仍在服务器专用 JSON repository 中保留内部 invocation lineage、Prompt 哈希以及已经执行现有敏感键脱除和长度限制的输入/输出快照。这些内部记录不是前端 AI 执行日志 DTO，不得通过通用 `sanitize` 后直接返回、导出到公开日志或交给客户端。审计只记录受控项目/视频/剧本/分镜/revision/镜头/候选/需求/模型 ID、有限状态和版本。外部错误始终转换为稳定安全文案。生产密钥仅从服务器环境变量读取，绝不能放入工作流、M3 请求体、JSON 数据库或前端配置。
 
 ### 16.15 运维验证与回滚入口
 
@@ -996,4 +996,4 @@ node server/smoke-test.js
 git diff --check
 ```
 
-隔离 smoke 使用临时 `DATA_DIR` 验证非银行动态选题、多角色、六节点、八路由、审核、素材需求、单镜头重生成/回滚、授权撤销/恢复和确定性无路径清单；成功或失败后必须终止子进程并清理临时数据，清理失败则留下不含路径且重试次数有上限的补偿记录。
+隔离 smoke 使用临时 `DATA_DIR` 验证非银行动态选题、多角色、六节点、八路由、审核、素材需求、单镜头重生成/回滚、授权撤销/恢复和确定性无路径清单。成功或失败后必须先确认子进程退出再清理临时数据；若终止失败，禁止删除该进程仍可能使用的 `DATA_DIR`，须在目录内留下 `stage=stop-server`、受限 PID、最多 5 次且不含路径的补偿记录，待运维确认进程退出后重试清理。仅目录删除失败时记录 `stage=remove-data-dir`。

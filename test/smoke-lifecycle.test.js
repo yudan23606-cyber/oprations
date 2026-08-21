@@ -1,7 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const { EventEmitter } = require("node:events");
+const { spawn } = require("node:child_process");
 
 const { createTempDataDir } = require("./helpers/temp-db");
 const { cleanupIsolatedSmoke, runIsolatedSmoke, stopServer } = require("../server/smoke-test");
@@ -74,11 +76,10 @@ test("spawn error without exit is terminal and still removes the temporary DATA_
   }
 });
 
-test("cleanup attempts DATA_DIR removal and combines errors when stopping fails", async () => {
+test("cleanup retains bounded durable process evidence until a live child can be stopped", async () => {
   const temp = createTempDataDir();
-  const child = new EventEmitter();
-  child.exitCode = null;
-  child.signalCode = null;
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const realKill = child.kill.bind(child);
   child.kill = () => {
     throw new Error("forced stop failure");
   };
@@ -91,8 +92,29 @@ test("cleanup attempts DATA_DIR removal and combines errors when stopping fails"
         && error.errors.some((item) => /forced primary failure/.test(item.message))
         && error.errors.some((item) => /forced stop failure/.test(item.message))
     );
+    assert.equal(fs.existsSync(temp.dataDir), true);
+    const retry = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "smoke-cleanup-retry.json"), "utf8"));
+    assert.deepEqual({
+      status: retry.status,
+      attempts: retry.attempts,
+      maxAttempts: retry.maxAttempts,
+      stage: retry.stage,
+      processId: retry.processId
+    }, {
+      status: "pending",
+      attempts: 1,
+      maxAttempts: 5,
+      stage: "stop-server",
+      processId: child.pid
+    });
+    assert.equal(JSON.stringify(retry).includes(temp.dataDir), false);
+
+    child.kill = realKill;
+    await cleanupIsolatedSmoke({ child, dataDir: temp.dataDir });
     assert.equal(fs.existsSync(temp.dataDir), false);
   } finally {
+    child.kill = realKill;
+    if (child.exitCode == null && child.signalCode == null) realKill("SIGKILL");
     temp.cleanup();
   }
 });

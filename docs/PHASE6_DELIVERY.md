@@ -58,6 +58,8 @@ AUDIT_ENABLED=true
 CORS_ORIGIN=https://<前端域名>
 ```
 
+`STORYBOARD_JOB_CHECK_INTERVAL_MS` 的有效范围是 `10..2147483647` 毫秒。缺失、非整数或小于 10 时使用安全默认值 60000；超过 Node 定时器上限时钳制到 2147483647，不能退化为 1 ms 热循环。
+
 M3 没有 `SEEDANCE_API_KEY`、FFmpeg 路径、发布平台密钥或媒体输出目录要求。密钥只进入服务端环境，不进入 `.env.example` 的值、请求体、JSON 数据库、日志或前端。
 
 ### 2.3 数据与权限抽查
@@ -186,7 +188,7 @@ git diff --check
 - 临时目录中不存在视频、图片、音频、Base64 媒体、Seedance、FFmpeg、render 或 publish 产物；
 - 服务子进程退出，没有孤儿进程。
 
-初始化、迁移、服务器启动、模型执行或关闭失败时，smoke 必须终止已启动子进程并删除临时数据。若目录删除暂时失败，只允许留下 `smoke-cleanup-retry.json`：记录不得包含绝对路径或敏感错误，重试次数最多为 5；运维人员必须按记录定位本机临时目录并执行受控清理，不得把绝对路径复制到公开日志。
+初始化、迁移、服务器启动、模型执行或关闭失败时，smoke 必须先确认已启动子进程退出，再删除临时数据。若 `SIGTERM`/`SIGKILL` 抛错或等待后仍不能确认退出，禁止删除其 `DATA_DIR`，并在保留目录内写入 `smoke-cleanup-retry.json`：`stage=stop-server`、受限正整数 `processId`、状态、时间和最多 5 次尝试；记录不得包含绝对路径或敏感错误。运维人员必须先按 PID 确认/终止该本机进程，再重跑受控清理。只有进程已确认退出但目录删除失败时，记录 `stage=remove-data-dir`。不得把绝对路径复制到公开日志。
 
 ### 5.3 线上只读检查
 
@@ -201,7 +203,7 @@ Invoke-RestMethod http://127.0.0.1:8787/api/health
 3. 项目管理员可读取并修改账号审核策略。
 4. `GET /api/jobs/:jobId` 只返回白名单任务 DTO。
 5. `GET .../manifest` 在授权、版本或状态变化后返回 `409`，不会返回旧清单。
-6. API、审计和执行日志中搜索不到 API Key、Bearer、绝对路径、Base64、Prompt 原文、Provider 原始错误和内部 trace/checkpoint。
+6. `GET /api/projects/:projectId/ai-executions` 只返回有界业务 ID、状态、模型、usage、cost、耗时、时间戳和稳定错误；API、审计和前端可见执行日志中搜索不到 API Key、Bearer、绝对路径、Base64、Prompt/输入输出快照、Provider 原始错误或 invocation/trace/checkpoint。
 
 ## 6. 状态、审核和并发运行检查
 
@@ -252,14 +254,16 @@ Task 8 工作流先创建不可变队列意图 `m3.workflow.run`，其中 `execu
 
 ## 8. 安全与数据边界检查
 
-M3 的公开和持久化边界只允许受控业务字段：项目/账号/视频/剧本/分镜/revision/镜头/版本/候选/需求/模型 ID、有限状态、评分、理由和时间。
+M3 的公开边界只允许受控业务字段：项目/账号/视频/剧本/分镜/revision/镜头/版本/候选/需求/模型 ID、有限状态、评分、理由和时间。前端可见 AI 执行日志额外只允许有界 node/task/capability/config source、模型名称、usage、cost、耗时和稳定安全错误。
 
-以下内容不得进入 API DTO、任务结果、审核记录、审计日志、AI 执行日志或 M4 清单：
+以下内容不得进入 API DTO、任务结果、审核记录、审计日志、前端可见 AI 执行日志或 M4 清单：
 
 - API Key、Authorization、Bearer/JWT、密码、private key 和其他 credential；
 - 原始 Prompt、完整知识库、角色拥有方普通资产/知识、Provider 请求/响应和错误正文；
 - 绝对或相对存储路径、文件字节、Buffer、Base64；
 - invocation、trace、correlation、checkpoint、lease 和内部 metadata。
+
+服务器专用 JSON repository 内部仍需使用 invocation lineage、Prompt 哈希和经过敏感键脱除/长度限制的执行快照完成幂等恢复、成本关联与最终一致性校验；该内部数据不得作为 `ai-executions` DTO 返回或进入公开导出。运维排查只使用闭合 API DTO，不直接复制底层记录。
 
 当前 JSON repository 仅适合单进程写入。不要使用 PM2 cluster、多副本容器、多个 Windows 服务或共享盘并发写同一 `DATA_DIR`。需要高可用或水平扩展时，先迁移到具备事务与并发控制的数据库。
 

@@ -13,11 +13,19 @@ const {
   queueStoryboardJob
 } = require("./storyboardJobs");
 
-const configuredCheckIntervalMs = Number(process.env.STORYBOARD_JOB_CHECK_INTERVAL_MS);
-const CHECK_INTERVAL_MS = Number.isSafeInteger(configuredCheckIntervalMs)
-  && configuredCheckIntervalMs >= 10
-  ? configuredCheckIntervalMs
-  : 60 * 1000;
+const DEFAULT_CHECK_INTERVAL_MS = 60 * 1000;
+const MIN_CHECK_INTERVAL_MS = 10;
+const MAX_CHECK_INTERVAL_MS = 2_147_483_647;
+
+function resolveCheckIntervalMs(value) {
+  const configured = Number(value);
+  if (!Number.isSafeInteger(configured) || configured < MIN_CHECK_INTERVAL_MS) {
+    return DEFAULT_CHECK_INTERVAL_MS;
+  }
+  return Math.min(configured, MAX_CHECK_INTERVAL_MS);
+}
+
+const CHECK_INTERVAL_MS = resolveCheckIntervalMs(process.env.STORYBOARD_JOB_CHECK_INTERVAL_MS);
 
 function parseDailyTrigger(trigger) {
   const match = /^daily@(\d{1,2}):(\d{2})$/.exec(String(trigger || "").trim());
@@ -205,6 +213,7 @@ module.exports = {
   stop,
   checkSchedules,
   checkStoryboardJobs,
+  resolveCheckIntervalMs,
   shouldRunNow,
   parseDailyTrigger,
   parseCronTrigger,

@@ -9,7 +9,53 @@ const {
   validateModelSelection
 } = require("../ai/modelCatalog");
 const { resolveModelConfig } = require("../ai/modelResolver");
+const { sanitizeUsage } = require("../ai/executionLog");
 const { sanitize } = require("./platformAccountRoutes");
+
+const MAX_PUBLIC_LOG_TEXT_LENGTH = 200;
+
+function boundedLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH) {
+  return typeof value === "string" ? value.slice(0, maxLength) : "";
+}
+
+function nonNegativeNumber(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function publicExecutionError(error) {
+  if (!error || typeof error !== "object") return null;
+  const name = /^[a-z][a-z0-9_.-]{0,99}$/i.test(error.name || "") ? error.name : "Error";
+  const code = /^[a-z0-9_.-]{1,100}$/i.test(error.code || "") ? error.code : "";
+  return {
+    name,
+    ...(code ? { code } : {}),
+    message: "AI model execution failed."
+  };
+}
+
+function publicExecutionLog(item) {
+  return {
+    id: boundedLogText(item?.id),
+    projectId: boundedLogText(item?.projectId),
+    accountId: boundedLogText(item?.accountId),
+    workflowId: boundedLogText(item?.workflowId),
+    nodeKey: boundedLogText(item?.nodeKey),
+    taskType: boundedLogText(item?.taskType),
+    capability: boundedLogText(item?.capability),
+    provider: boundedLogText(item?.provider),
+    modelId: boundedLogText(item?.modelId),
+    modelName: boundedLogText(item?.modelName),
+    configSource: boundedLogText(item?.configSource),
+    tokenUsage: item?.tokenUsage && typeof item.tokenUsage === "object"
+      ? sanitizeUsage(item.tokenUsage)
+      : null,
+    cost: nonNegativeNumber(item?.cost),
+    durationMs: nonNegativeNumber(item?.durationMs),
+    status: item?.status === "success" || item?.status === "failed" ? item.status : "unknown",
+    error: publicExecutionError(item?.error),
+    createdAt: boundedLogText(item?.createdAt, 40)
+  };
+}
 
 function deny(req, res, cors, user, resourceType, projectId, action) {
   auditLog({ userId: user.id, action: "denied", resourceType, projectId: projectId || "", detail: { attempted: action }, ip: req.socket.remoteAddress || "" });
@@ -186,7 +232,11 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
   }
 
   if (executionsMatch && req.method === "GET") {
-    sendJson(res, 200, { items: db.aiExecutionLogs.filter((item) => item.projectId === projectId).map(sanitize) }, cors);
+    sendJson(res, 200, {
+      items: db.aiExecutionLogs
+        .filter((item) => item.projectId === projectId)
+        .map(publicExecutionLog)
+    }, cors);
     return true;
   }
 

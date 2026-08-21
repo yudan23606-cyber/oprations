@@ -86,6 +86,40 @@ test("M1 account and AI configuration API contracts", async (t) => {
     { id: "session_admin", token: adminToken, userId: admin.id, expiresAt: "2999-01-01T00:00:00.000Z" },
     { id: "session_member", token: memberToken, userId: member.id, expiresAt: "2999-01-01T00:00:00.000Z" }
   );
+  db.aiExecutionLogs.push({
+    id: "ai_exec_public_contract",
+    invocationId: "ai_invocation_must_stay_internal",
+    parentInvocationId: "parent_invocation_must_stay_internal",
+    rootInvocationId: "root_invocation_must_stay_internal",
+    projectId,
+    accountId: "account_public_contract",
+    workflowId: "workflow_public_contract",
+    workflowRunId: "trace_must_stay_internal",
+    nodeKey: "video_script",
+    taskType: "storyboard.script.generate",
+    capability: "text_generation",
+    provider: "openai",
+    modelId: db.aiModels[0].id,
+    modelName: db.aiModels[0].modelName,
+    configSource: "account",
+    promptHash: "prompt_hash_must_stay_internal",
+    inputSnapshot: {
+      systemPrompt: "server composed prompt must stay internal",
+      userPrompt: "consumer context must stay internal"
+    },
+    outputSnapshot: { title: "generated output must stay internal" },
+    tokenUsage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+    cost: 0.02,
+    durationMs: 125,
+    status: "failed",
+    error: {
+      name: "Error",
+      code: "E_PROVIDER",
+      message: "provider failed at C:\\private\\model.log with bearer-secret-value",
+      secret: "nested-error-secret"
+    },
+    createdAt: "2026-08-21T00:00:00.000Z"
+  });
   fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
 
   const port = await availablePort();
@@ -200,6 +234,30 @@ test("M1 account and AI configuration API contracts", async (t) => {
     const ownLogs = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-executions`, memberToken);
     assert.equal(ownLogs.status, 200);
     assert.ok(ownLogs.body.items.every((item) => item.projectId === projectId));
+    const execution = ownLogs.body.items.find((item) => item.id === "ai_exec_public_contract");
+    assert.deepEqual(execution, {
+      id: "ai_exec_public_contract",
+      projectId,
+      accountId: "account_public_contract",
+      workflowId: "workflow_public_contract",
+      nodeKey: "video_script",
+      taskType: "storyboard.script.generate",
+      capability: "text_generation",
+      provider: "openai",
+      modelId: db.aiModels[0].id,
+      modelName: db.aiModels[0].modelName,
+      configSource: "account",
+      tokenUsage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+      cost: 0.02,
+      durationMs: 125,
+      status: "failed",
+      error: { name: "Error", code: "E_PROVIDER", message: "AI model execution failed." },
+      createdAt: "2026-08-21T00:00:00.000Z"
+    });
+    assert.doesNotMatch(
+      JSON.stringify(ownLogs.body),
+      /"(?:invocationId|parentInvocationId|rootInvocationId|workflowRunId|promptHash|inputSnapshot|outputSnapshot)"|trace_must|server composed prompt|consumer context|generated output|private|bearer-secret|nested-error/i
+    );
     assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-executions`, memberToken)).status, 403);
 
     const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));

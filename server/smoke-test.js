@@ -69,7 +69,8 @@ async function stopServer(child, {
   forceTimeoutMs = 2000,
   startupFailed = false
 } = {}) {
-  if (startupFailed || childHasExited(child)) return;
+  if (childHasExited(child)) return;
+  if (startupFailed && !(Number.isSafeInteger(child?.pid) && child.pid > 0)) return;
   child.kill("SIGTERM");
   if (await waitForChildExit(child, gracefulTimeoutMs)) return;
   child.kill("SIGKILL");
@@ -77,7 +78,7 @@ async function stopServer(child, {
   throw new Error("isolated server did not exit after forced termination");
 }
 
-function writeCleanupRetry(dataDir, stage) {
+function writeCleanupRetry(dataDir, stage, { processId = null } = {}) {
   const retryPath = path.join(dataDir, CLEANUP_RETRY_FILE);
   let previous = {};
   try { previous = JSON.parse(fs.readFileSync(retryPath, "utf8")); } catch {}
@@ -90,6 +91,7 @@ function writeCleanupRetry(dataDir, stage) {
     attempts,
     maxAttempts: CLEANUP_MAX_ATTEMPTS,
     stage,
+    ...(Number.isSafeInteger(processId) && processId > 0 ? { processId } : {}),
     error: "Temporary smoke cleanup failed safely.",
     updatedAt: new Date().toISOString()
   };
@@ -112,12 +114,24 @@ async function cleanupIsolatedSmoke({
   removeDataDir = (target) => fs.rmSync(target, { recursive: true, force: true })
 }) {
   const cleanupErrors = [];
+  let terminationConfirmed = childHasExited(child)
+    || !(Number.isSafeInteger(child?.pid) && child.pid > 0);
   try {
     await stopServer(child, { startupFailed });
+    terminationConfirmed = childHasExited(child)
+      || !(Number.isSafeInteger(child?.pid) && child.pid > 0);
   } catch (error) {
     cleanupErrors.push(sanitizedCleanupError(error, dataDir));
+    terminationConfirmed = childHasExited(child);
+    if (!terminationConfirmed && dataDir) {
+      try {
+        writeCleanupRetry(dataDir, "stop-server", { processId: child?.pid });
+      } catch {
+        cleanupErrors.push(new Error("Temporary smoke shutdown retry persistence failed safely."));
+      }
+    }
   }
-  if (dataDir) {
+  if (dataDir && terminationConfirmed) {
     try {
       removeDataDir(dataDir);
       assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
