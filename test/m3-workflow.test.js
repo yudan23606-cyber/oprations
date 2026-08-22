@@ -157,8 +157,10 @@ async function availablePort() {
   });
 }
 
-async function waitForServer(baseUrl, child) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+async function waitForServer(baseUrl, child, deadlineAt) {
+  let attempt = 0;
+  while (deadlineAt === undefined ? attempt < 100 : Date.now() < deadlineAt) {
+    attempt += 1;
     if (child.exitCode !== null) throw new Error(`server exited with ${child.exitCode}`);
     try {
       const response = await fetch(`${baseUrl}/api/health`);
@@ -200,6 +202,41 @@ async function waitForPersisted(dataFile, predicate) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error("persisted workflow result did not become ready");
+}
+
+async function waitForWorkflowJobTerminal(baseUrl, jobId, token, deadlineAt, diagnostics = () => "") {
+  const startedAt = Date.now();
+  let lastHttpStatus = "not requested";
+  let lastJobStatus = "not observed";
+  let lastError = "";
+  while (Date.now() < deadlineAt) {
+    try {
+      const response = await request(baseUrl, "GET", `/api/jobs/${jobId}`, token);
+      lastHttpStatus = String(response.status);
+      if (response.status === 200) {
+        lastJobStatus = String(response.body.job?.status || "missing");
+        if (lastJobStatus === "成功") return response.body.job;
+        if (lastJobStatus === "失败") {
+          throw new Error(`workflow job ${jobId} failed: ${response.body.job?.error || "unknown error"}`);
+        }
+      }
+    } catch (error) {
+      if (lastJobStatus === "失败") throw error;
+      lastError = error?.message || String(error);
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(50, remainingMs)));
+    }
+  }
+  const detail = diagnostics();
+  throw new Error([
+    `workflow job ${jobId} did not reach a successful terminal state within ${Date.now() - startedAt}ms`,
+    `last HTTP status: ${lastHttpStatus}`,
+    `last job status: ${lastJobStatus}`,
+    lastError ? `last request error: ${lastError}` : "",
+    detail ? `server stderr: ${detail}` : ""
+  ].filter(Boolean).join("\n"));
 }
 
 function httpSeed() {
@@ -810,6 +847,7 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
 });
 
 test("raw workflow JSON preserves exact sensitive numeric lexemes through wrapper, provider, and execution-log sanitization", async (t) => {
+  const deadlineAt = Date.now() + 20_000;
   const temp = createTempDataDir();
   const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
   const seed = httpSeed();
@@ -833,7 +871,8 @@ test("raw workflow JSON preserves exact sensitive numeric lexemes through wrappe
     }
     temp.cleanup();
   });
-  await waitForServer(baseUrl, child).catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
+  await waitForServer(baseUrl, child, deadlineAt)
+    .catch((error) => { throw new Error(`${error.message}\n${stderr}`); });
 
   const run = await requestRawJson(
     baseUrl,
@@ -844,10 +883,11 @@ test("raw workflow JSON preserves exact sensitive numeric lexemes through wrappe
   );
   assert.equal(run.status, 202, stderr);
 
-  const persisted = await waitForPersisted(dataFile, (db) => db.jobs.find((item) => item.id === run.body.jobId)?.status === "成功"
-    && db.jobs.some((item) => item.type === "video.script.generate"));
+  await waitForWorkflowJobTerminal(baseUrl, run.body.jobId, seed.token, deadlineAt, () => stderr);
+  const persisted = JSON.parse(fs.readFileSync(dataFile, "utf8"));
   const wrapper = persisted.jobs.find((item) => item.id === run.body.jobId);
   const scriptJob = persisted.jobs.find((item) => item.type === "video.script.generate");
+  assert.ok(scriptJob, "successful workflow wrapper must durably persist its script job");
   const videoProject = persisted.videoProjects.find((item) => item.id === scriptJob.videoProjectId);
   let providerRequest;
   await processStoryboardJob(scriptJob, {
