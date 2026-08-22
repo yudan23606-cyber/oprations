@@ -3,6 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { config } = require("./config");
 const { id } = require("./id");
+const { normalizeCharacterReferenceCleanupTask } = require("./characterReferenceCleanupPolicy");
 
 const dbPath = path.join(config.dataDir, "ops-platform-db.json");
 
@@ -61,6 +62,17 @@ function defaultDatabase() {
     characterReferences: [],
     characterGrants: [],
     characterUsageLogs: [],
+    characterReferenceCleanupTasks: [],
+    videoProjects: [],
+    scriptVersions: [],
+    storyboards: [],
+    shots: [],
+    shotVersions: [],
+    assetCandidates: [],
+    assetConfirmations: [],
+    assetRequirements: [],
+    storyboardReviews: [],
+    storyboardReviewPolicies: [],
     assetCleanupTasks: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
@@ -252,6 +264,23 @@ function normalizeDatabase(db) {
   db.characterReferences ||= [];
   db.characterGrants ||= [];
   db.characterUsageLogs ||= [];
+  db.characterReferenceCleanupTasks ||= [];
+  db.videoProjects ||= [];
+  db.scriptVersions ||= [];
+  db.storyboards ||= [];
+  db.shots ||= [];
+  db.shotVersions ||= [];
+  db.assetCandidates ||= [];
+  db.assetConfirmations ||= [];
+  db.assetRequirements ||= [];
+  db.storyboardReviews ||= [];
+  db.storyboardReviewPolicies ||= [];
+  if (Array.isArray(db.characterReferenceCleanupTasks)) {
+    for (const task of db.characterReferenceCleanupTasks) {
+      if (!task || typeof task !== "object" || Array.isArray(task)) continue;
+      Object.assign(task, normalizeCharacterReferenceCleanupTask(task));
+    }
+  }
   db.projectAiConfigs ||= [];
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];

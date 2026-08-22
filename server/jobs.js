@@ -4,6 +4,48 @@ const handlers = {};
 const queue = [];
 let processing = false;
 
+const PUBLIC_RESULT_ID_FIELDS = Object.freeze([
+  "runId", "workflowId", "workflowRunId", "reportId", "newReportId",
+  "newTopicId", "newContentId", "videoProjectId", "storyboardJobId"
+]);
+const PUBLIC_RESULT_ID_LIST_FIELDS = Object.freeze([
+  "generatedContentIds", "materialPackIds", "videoProjectIds", "newTopicIds"
+]);
+
+function workflowJobDto(job) {
+  if (!job || typeof job !== "object") return null;
+  const dto = {
+    id: String(job.id || ""),
+    type: String(job.type || ""),
+    projectId: String(job.projectId || ""),
+    status: String(job.status || ""),
+    progress: {
+      done: Number.isFinite(job.progress?.done) ? Math.max(0, Math.trunc(job.progress.done)) : 0,
+      total: Number.isFinite(job.progress?.total) ? Math.max(0, Math.trunc(job.progress.total)) : 0
+    },
+    result: null,
+    error: job.error ? "Workflow job failed safely." : "",
+    createdAt: String(job.createdAt || ""),
+    updatedAt: String(job.updatedAt || "")
+  };
+  if (job.result && typeof job.result === "object" && !Array.isArray(job.result)) {
+    const result = {};
+    for (const field of PUBLIC_RESULT_ID_FIELDS) {
+      if (typeof job.result[field] === "string" && /^[a-z0-9_-]{1,200}$/i.test(job.result[field])) {
+        result[field] = job.result[field];
+      }
+    }
+    for (const field of PUBLIC_RESULT_ID_LIST_FIELDS) {
+      if (!Array.isArray(job.result[field])) continue;
+      result[field] = job.result[field]
+        .filter((value) => typeof value === "string" && /^[a-z0-9_-]{1,200}$/i.test(value))
+        .slice(0, 500);
+    }
+    if (Object.keys(result).length) dto.result = result;
+  }
+  return dto;
+}
+
 function registerHandler(type, handler) {
   handlers[type] = handler;
 }
@@ -90,4 +132,4 @@ function resumeStaleJobs() {
   processQueue();
 }
 
-module.exports = { registerHandler, createJob, getJob, updateJob, resumeStaleJobs };
+module.exports = { registerHandler, createJob, getJob, updateJob, resumeStaleJobs, workflowJobDto };

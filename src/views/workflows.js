@@ -1,5 +1,6 @@
 import { esc, formatDateTime } from "../render.js";
 import { api, currentProject, loadWorkflowCharacters, pollJob, state } from "../store.js";
+import { canOperateAccount } from "./videoProjects.js";
 
 const PLATFORMS = ["微信公众号", "小红书", "抖音", "视频号", "今日头条", "知乎", "微博", "网站"];
 const PURPOSES = ["日常内容运营", "产品推广", "活动推广", "品牌宣传", "用户增长", "数据复盘", "自定义"];
@@ -17,15 +18,50 @@ const DEFAULT_CONTENT_TYPES = {
   网站: "网页文章"
 };
 
-function nodeModelSelector(nodeKey, label, capability) {
-  const models = state.aiModels.filter((model) => {
-    const enabled = model.status == null || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
-    return enabled && Array.isArray(model.capabilities) && model.capabilities.includes(capability);
+export const M3_WORKFLOW_NODE_SPECS = Object.freeze({
+  video_script: { label: "视频脚本", capability: "text_generation" },
+  storyboard_generate: { label: "自动分镜", capability: "text_generation" },
+  shot_prompt_generate: { label: "镜头提示词", capability: "text_generation" },
+  shot_route: { label: "镜头路由", capability: "text_generation" },
+  asset_rank: { label: "素材排序", capability: "text_generation" },
+  storyboard_review: { label: "分镜审核", capability: "review" }
+});
+
+export function selectableWorkflowAccounts(project, accounts = [], access = undefined) {
+  return accounts.filter((account) => account.projectId === project?.id
+    && canOperateAccount(project, account, access));
+}
+
+export function compatibleM3Models(models, capability) {
+  return models.filter((model) => {
+    const enabled = model.status == null
+      || ["enabled", "active", "启用"].includes(String(model.status).toLowerCase());
+    const compatible = Array.isArray(model.capabilities)
+      ? model.capabilities.includes(capability)
+      : model.capabilities?.[capability] === true;
+    return enabled && compatible;
   });
+}
+
+function nodeModelSelector(nodeKey, label, capability) {
+  const models = compatibleM3Models(state.aiModels, capability);
   return `<label>${label}<select name="${nodeKey}ModelId" data-capability="${capability}">
     <option value="">继承账号/项目默认模型</option>
     ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.displayName || model.modelName || model.id)}</option>`).join("")}
   </select></label>`;
+}
+
+function m3NodeModelSelector(nodeKey, spec, config = {}) {
+  const models = compatibleM3Models(state.aiModels, spec.capability);
+  const options = (selectedId) => [
+    '<option value="">继承账号、项目或系统默认模型</option>',
+    ...models.map((model) => `<option value="${esc(model.id)}" ${model.id === selectedId ? "selected" : ""}>${esc(model.displayName || model.modelName || model.id)}</option>`)
+  ].join("");
+  return `<fieldset class="stack" data-m3-node="${esc(nodeKey)}">
+    <legend>${esc(spec.label)}</legend>
+    <label>主模型<select name="${nodeKey}PrimaryModelId" data-capability="${spec.capability}">${options(config.primaryModelId || config.modelId || "")}</select></label>
+    <label>备用模型<select name="${nodeKey}FallbackModelId" data-capability="${spec.capability}">${options(config.fallbackModelId || "")}</select></label>
+  </fieldset>`;
 }
 
 function selectedAccountIds(accountInputs) {
@@ -49,6 +85,23 @@ export function workflowEditDefaults(workflow) {
     platformAccountIds: Array.isArray(workflow?.platformAccountIds) ? [...workflow.platformAccountIds] : [],
     targetPlatforms: Array.isArray(workflow?.targetPlatforms) ? [...workflow.targetPlatforms] : [],
     characterId: workflow?.characterId || ""
+  };
+}
+
+export function workflowM3Defaults(workflow) {
+  const config = workflow?.m3;
+  const enabled = config?.enabled === true;
+  return {
+    configured: Boolean(config),
+    enabled,
+    platformAccountId: enabled ? config.platformAccountId || "" : "",
+    primaryCharacterId: enabled ? config.primaryCharacterId || workflow?.characterId || "" : "",
+    targetDurationSeconds: enabled ? Number(config.targetDurationSeconds || 60) : 60,
+    reviewPolicyOverride: enabled ? config.reviewPolicyOverride || "" : "",
+    nodeAiConfig: Object.fromEntries(Object.keys(M3_WORKFLOW_NODE_SPECS).map((nodeType) => [
+      nodeType,
+      { ...(workflow?.nodeAiConfig?.[nodeType] || {}) }
+    ]))
   };
 }
 
@@ -149,6 +202,33 @@ export function workflowPayloadFromFormData(formData) {
     if (selectedAccount?.platform) data.targetPlatforms = [selectedAccount.platform];
   }
   data.characterId = formData.get("characterId") || "";
+  const m3Enabled = formData.has("m3Enabled");
+  if (m3Enabled) {
+    data.m3 = {
+      enabled: true,
+      platformAccountId: data.platformAccountIds.length === 1 ? data.platformAccountIds[0] : "",
+      primaryCharacterId: data.characterId,
+      targetDurationSeconds: Number(formData.get("m3TargetDurationSeconds")),
+      reviewPolicyOverride: formData.get("m3ReviewPolicyOverride") || ""
+    };
+    data.nodeAiConfig = Object.fromEntries(Object.keys(M3_WORKFLOW_NODE_SPECS).map((nodeType) => [
+      nodeType,
+      {
+        primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "",
+        fallbackModelId: formData.get(`${nodeType}FallbackModelId`) || ""
+      }
+    ]));
+  } else if (formData.get("m3Configured") === "true") {
+    data.m3 = { enabled: false };
+  }
+  delete data.m3Enabled;
+  delete data.m3Configured;
+  delete data.m3TargetDurationSeconds;
+  delete data.m3ReviewPolicyOverride;
+  for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
+    delete data[`${nodeType}PrimaryModelId`];
+    delete data[`${nodeType}FallbackModelId`];
+  }
   data.reviewTopic = formData.has("reviewTopic");
   data.reviewMaterial = formData.has("reviewMaterial");
   data.reviewContent = formData.has("reviewContent");
@@ -162,11 +242,19 @@ export function workflowPayloadFromFormData(formData) {
 }
 
 export function workflowCharacterPatchPayload(payload) {
-  return {
+  const patch = {
     platformAccountIds: Array.isArray(payload?.platformAccountIds) ? [...payload.platformAccountIds] : [],
     targetPlatforms: Array.isArray(payload?.targetPlatforms) ? [...payload.targetPlatforms] : [],
     characterId: payload?.characterId || ""
   };
+  if (payload?.m3) patch.m3 = structuredClone(payload.m3);
+  if (payload?.m3?.enabled && payload?.nodeAiConfig) {
+    patch.nodeAiConfig = Object.fromEntries(Object.keys(M3_WORKFLOW_NODE_SPECS).map((nodeType) => [
+      nodeType,
+      structuredClone(payload.nodeAiConfig[nodeType] || {})
+    ]));
+  }
+  return patch;
 }
 
 export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
@@ -178,9 +266,12 @@ export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
   const workflows = state.workflows.filter((item) => item.projectId === project.id);
   const editingWorkflow = workflows.find((item) => item.id === editingWorkflowId) || null;
   const editDefaults = workflowEditDefaults(editingWorkflow);
+  const m3Defaults = workflowM3Defaults(editingWorkflow);
   const runs = state.workflowRuns.filter((item) => item.projectId === project.id);
   const materials = state.materialPacks.filter((item) => item.projectId === project.id);
-  const platformAccounts = state.platformAccounts.filter((item) => item.projectId === project.id && !["inactive", "disabled", "停用", "已停用"].includes(String(item.status || "").toLowerCase()));
+  const platformAccounts = state.platformAccounts.filter((item) => item.projectId === project.id
+    && !["inactive", "disabled", "停用", "已停用"].includes(String(item.status || "").toLowerCase()));
+  const m3AccountIds = new Set(selectableWorkflowAccounts(project, platformAccounts).map((item) => item.id));
   const displayPlatforms = [...new Set([...PLATFORMS, ...platformAccounts.map((item) => item.platform).filter(Boolean)])];
   const exceptions = state.exceptionTasks.filter((item) => item.projectId === project.id && item.status !== "已处理");
   const topics = state.topics.filter((item) => item.projectId === project.id && !["已删除", "已拒绝", "已废弃"].includes(item.status));
@@ -196,10 +287,11 @@ export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
       <section class="form-card">
         <h2>${editingWorkflow ? "编辑工作流角色与账号" : "新建工作流模板"}</h2>
         <form class="form-grid" id="workflowForm">
+          ${m3Defaults.configured ? '<input type="hidden" name="m3Configured" value="true" />' : ""}
           <h3 class="wide">平台账号（按项目筛选）</h3>
           <div class="check-grid wide" data-platform-account-selector>
             ${platformAccounts.length
-              ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" ${editDefaults.platformAccountIds.includes(account.id) ? "checked" : ""} /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
+              ? platformAccounts.map((account) => `<label class="checkline"><input type="checkbox" name="platformAccountIds" value="${esc(account.id)}" data-m3-operable="${m3AccountIds.has(account.id) ? "true" : "false"}" ${editDefaults.platformAccountIds.includes(account.id) ? "checked" : ""} /> ${esc(account.platform)} / ${esc(account.accountName)}</label>`).join("")
               : `<span class="small muted">当前项目暂无启用的平台账号，请先在项目空间创建账号。</span>`}
           </div>
           <label class="wide">工作流角色
@@ -209,6 +301,22 @@ export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
             <span class="small muted" data-workflow-character-status>角色需绑定到唯一的平台账号</span>
             <button class="secondary" type="button" data-workflow-character-retry hidden>重新加载角色</button>
           </label>
+          <h3 class="wide">短视频自动分镜（可选）</h3>
+          <label class="checkline wide"><input name="m3Enabled" type="checkbox" ${m3Defaults.enabled ? "checked" : ""} data-m3-enabled /> 启用 M3 短视频策划与分镜</label>
+          <div class="wide stack" data-m3-settings>
+            <p class="small muted">启用后只能选择一个项目账号；平台自动跟随该账号，主角色使用上方当前账号授权的角色。</p>
+            <label>目标时长（秒）<input name="m3TargetDurationSeconds" type="number" min="15" max="180" step="1" value="${esc(m3Defaults.targetDurationSeconds)}" /></label>
+            <label>审核要求<select name="m3ReviewPolicyOverride">
+              <option value="" ${m3Defaults.reviewPolicyOverride === "" ? "selected" : ""}>跟随账号审核策略</option>
+              <option value="manual" ${m3Defaults.reviewPolicyOverride === "manual" ? "selected" : ""}>始终人工审核（更严格）</option>
+              <option value="ai_auto" ${m3Defaults.reviewPolicyOverride === "ai_auto" ? "selected" : ""}>AI 通过后继续（仅账号允许时）</option>
+            </select></label>
+            <div class="two-col wide">
+              ${Object.entries(M3_WORKFLOW_NODE_SPECS).map(([nodeType, spec]) => m3NodeModelSelector(
+                nodeType, spec, m3Defaults.nodeAiConfig[nodeType]
+              )).join("")}
+            </div>
+          </div>
           <h3 class="wide">节点 AI 模型（只显示能力匹配的模型）</h3>
           ${nodeModelSelector("material", "素材模型", "text_generation")}
           ${nodeModelSelector("content", "成品模型", "text_generation")}
@@ -323,10 +431,47 @@ export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
   }));
   syncCharacterWorkflowPlatforms(accountInputs, platformInputs, platformAccounts);
   if (accountInputs.filter((input) => input.checked).length === 1) characterSelector.refresh().catch(() => {});
+  const m3Toggle = workflowForm.querySelector("[data-m3-enabled]");
+  const m3Controls = [...workflowForm.querySelectorAll("[data-m3-settings] input, [data-m3-settings] select")];
+  const syncM3Controls = () => {
+    const enabled = Boolean(m3Toggle?.checked);
+    m3Controls.forEach((control) => { control.disabled = !enabled; });
+    let selectionChanged = false;
+    accountInputs.forEach((input) => {
+      const unavailable = enabled && input.dataset.m3Operable !== "true";
+      input.closest("label").hidden = unavailable;
+      input.disabled = unavailable;
+      if (unavailable && input.checked) {
+        input.checked = false;
+        selectionChanged = true;
+      }
+    });
+    if (selectionChanged) {
+      characterSelector.clearSelection();
+      syncCharacterWorkflowPlatforms(accountInputs, platformInputs, platformAccounts);
+      characterSelector.refresh().catch(() => {});
+    }
+  };
+  m3Toggle?.addEventListener("change", syncM3Controls);
+  syncM3Controls();
 
   workflowForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    if (m3Toggle?.checked) {
+      if (selectedAccountIds(accountInputs).length !== 1) {
+        alert("启用短视频分镜时，请只选择一个项目账号。");
+        return;
+      }
+      if (!m3AccountIds.has(selectedAccountIds(accountInputs)[0])) {
+        alert("当前用户无权操作该项目账号。");
+        return;
+      }
+      if (!workflowForm.querySelector("[data-workflow-character]")?.value) {
+        alert("启用短视频分镜时，请选择该账号当前可用的主角色。");
+        return;
+      }
+    }
     const formData = new FormData(form);
     const fullPayload = workflowPayloadFromFormData(formData);
     const data = editingWorkflow ? workflowCharacterPatchPayload(fullPayload) : fullPayload;

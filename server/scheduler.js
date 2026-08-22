@@ -1,9 +1,31 @@
 const { readDatabase, transaction } = require("./db");
 const jobs = require("./jobs");
-const { validateWorkflowExecutionAccounts } = require("./workflowAi");
+const {
+  buildWorkflowRunDelivery,
+  validateM3WorkflowRuntime,
+  validateWorkflowExecutionAccounts
+} = require("./workflowAi");
 const { validateWorkflowExecutionCharacter } = require("./characterPrompt");
+const {
+  STORYBOARD_JOB_TYPES,
+  isRecoverableStoryboardJob,
+  processStoryboardJob,
+  queueStoryboardJob
+} = require("./storyboardJobs");
 
-const CHECK_INTERVAL_MS = 60 * 1000;
+const DEFAULT_CHECK_INTERVAL_MS = 60 * 1000;
+const MIN_CHECK_INTERVAL_MS = 10;
+const MAX_CHECK_INTERVAL_MS = 2_147_483_647;
+
+function resolveCheckIntervalMs(value) {
+  const configured = Number(value);
+  if (!Number.isSafeInteger(configured) || configured < MIN_CHECK_INTERVAL_MS) {
+    return DEFAULT_CHECK_INTERVAL_MS;
+  }
+  return Math.min(configured, MAX_CHECK_INTERVAL_MS);
+}
+
+const CHECK_INTERVAL_MS = resolveCheckIntervalMs(process.env.STORYBOARD_JOB_CHECK_INTERVAL_MS);
 
 function parseDailyTrigger(trigger) {
   const match = /^daily@(\d{1,2}):(\d{2})$/.exec(String(trigger || "").trim());
@@ -51,39 +73,134 @@ function shouldRunNow(workflow, now) {
   return true;
 }
 
-function checkSchedules(now = new Date()) {
-  const db = readDatabase();
-  const due = db.workflows.filter((workflow) => shouldRunNow(workflow, now));
+function safeScheduleId(value) {
+  const id = String(value || "");
+  return /^[a-z0-9_-]{1,100}$/i.test(id) ? id : "unknown-schedule";
+}
 
-  return due.map((workflow) => {
-    validateScheduledWorkflow(db, workflow);
-    transaction((nextDb) => {
-      const nextWorkflow = nextDb.workflows.find((item) => item.id === workflow.id);
-      if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
-    });
-    return jobs.createJob({
-      type: "workflow.run",
-      projectId: workflow.projectId,
-      payload: {
-        workflowId: workflow.id,
-        platforms: workflow.targetPlatforms,
-        userId: workflow.ownerId || "",
-        reviewerName: "定时任务"
-      }
-    });
-  });
+function checkSchedules(now = new Date(), dependencies = {}) {
+  const load = dependencies.readDatabase || readDatabase;
+  const transact = dependencies.transaction || transaction;
+  const createJob = dependencies.createJob || jobs.createJob;
+  const queueM3Job = dependencies.queueStoryboardJob || queueStoryboardJob;
+  const logFailure = dependencies.logFailure
+    || ((failure) => console.error("Scheduled workflow failed", failure));
+  const db = load();
+  const created = [];
+
+  for (const workflow of Array.isArray(db.workflows) ? db.workflows : []) {
+    try {
+      if (!shouldRunNow(workflow, now)) continue;
+      validateScheduledWorkflow(db, workflow);
+      transact((nextDb) => {
+        const nextWorkflow = nextDb.workflows.find((item) => item?.id === workflow.id);
+        if (nextWorkflow) nextWorkflow.lastScheduledRunAt = now.toISOString();
+      });
+      const delivery = workflow.m3?.enabled === true
+        ? buildWorkflowRunDelivery(db, workflow, {
+            platforms: workflow.targetPlatforms,
+            userId: workflow.ownerId || "",
+            reviewerName: "定时任务"
+          }, { id: workflow.ownerId || "" })
+        : {
+            type: "workflow.run",
+            projectId: workflow.projectId,
+            payload: {
+              executionMode: "legacy",
+              workflowId: workflow.id,
+              platforms: workflow.targetPlatforms,
+              userId: workflow.ownerId || "",
+              reviewerName: "定时任务"
+            }
+          };
+      created.push(createJob(delivery));
+    } catch {
+      try {
+        logFailure({ scheduleId: safeScheduleId(workflow?.id), error: "scheduled workflow failed" });
+      } catch {}
+    }
+  }
+  for (const schedule of Array.isArray(db.storyboardSchedules) ? db.storyboardSchedules : []) {
+    try {
+      if (!shouldRunNow(schedule, now)) continue;
+      const queued = transact((nextDb) => {
+        const nextSchedule = (nextDb.storyboardSchedules || [])
+          .find((item) => item?.id === schedule.id);
+        if (!nextSchedule) throw new Error("Storyboard schedule is not available");
+        const job = queueM3Job(
+          nextDb,
+          { projectId: nextSchedule.projectId, videoProjectId: nextSchedule.videoProjectId },
+          nextSchedule.type,
+          nextSchedule.input || {},
+          { id: nextSchedule.actorId || nextSchedule.ownerId || "" }
+        );
+        nextSchedule.lastScheduledRunAt = now.toISOString();
+        return job;
+      });
+      created.push(queued);
+    } catch {
+      try {
+        logFailure({ scheduleId: safeScheduleId(schedule?.id), error: "scheduled storyboard failed" });
+      } catch {}
+    }
+  }
+  return created;
+}
+
+async function checkStoryboardJobs(dependencies = {}) {
+  const load = dependencies.readDatabase || readDatabase;
+  const processor = dependencies.processStoryboardJob || processStoryboardJob;
+  const logFailure = dependencies.logFailure
+    || ((failure) => console.error("Storyboard job failed", failure));
+  const db = load();
+  const nowValue = typeof dependencies.now === "function" ? dependencies.now() : new Date();
+  const now = nowValue instanceof Date ? nowValue : new Date(nowValue);
+  const supported = new Set(STORYBOARD_JOB_TYPES);
+  const pending = (Array.isArray(db.jobs) ? db.jobs : [])
+    .filter((job) => job && supported.has(job.type) && isRecoverableStoryboardJob(job, now))
+    .map((job) => ({
+      id: job.id,
+      type: job.type,
+      projectId: job.projectId,
+      videoProjectId: job.videoProjectId,
+      idempotencyKey: job.idempotencyKey
+    }));
+  const completed = [];
+  for (const job of pending) {
+    try {
+      completed.push(await processor(job, dependencies));
+    } catch {
+      try {
+        logFailure({ jobId: safeScheduleId(job.id), error: "storyboard job failed" });
+      } catch {}
+    }
+  }
+  return completed;
 }
 
 function validateScheduledWorkflow(db, workflow) {
+  if (workflow.m3?.enabled === true) {
+    return validateM3WorkflowRuntime(db, workflow, { id: workflow.ownerId || "" });
+  }
   validateWorkflowExecutionAccounts(db, workflow);
   return validateWorkflowExecutionCharacter(db, workflow, workflow.platformAccountIds?.[0]);
 }
 
 let intervalHandle = null;
 
+async function runTick() {
+  try {
+    checkSchedules();
+  } catch {}
+  try {
+    await checkStoryboardJobs();
+  } catch {}
+}
+
 function start() {
   if (intervalHandle) return;
-  intervalHandle = setInterval(() => checkSchedules(), CHECK_INTERVAL_MS);
+  void checkStoryboardJobs().catch(() => {});
+  intervalHandle = setInterval(() => { void runTick(); }, CHECK_INTERVAL_MS);
 }
 
 function stop() {
@@ -91,4 +208,14 @@ function stop() {
   intervalHandle = null;
 }
 
-module.exports = { start, stop, checkSchedules, shouldRunNow, parseDailyTrigger, parseCronTrigger, validateScheduledWorkflow };
+module.exports = {
+  start,
+  stop,
+  checkSchedules,
+  checkStoryboardJobs,
+  resolveCheckIntervalMs,
+  shouldRunNow,
+  parseDailyTrigger,
+  parseCronTrigger,
+  validateScheduledWorkflow
+};

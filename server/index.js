@@ -12,22 +12,45 @@ const rateLimit = require("./rateLimit");
 const { ROLES, requireRole, canAccessProject, accessibleProjectIds } = require("./permissions");
 const jobs = require("./jobs");
 const scheduler = require("./scheduler");
+const {
+  STORYBOARD_JOB_TYPES,
+  registerStoryboardJobHandlers,
+  storyboardJobDto
+} = require("./storyboardJobs");
 const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
 const { handleAiConfigRoutes } = require("./routes/aiConfigRoutes");
 const { handleCharacterRoutes } = require("./routes/characterRoutes");
-const { executeWorkflowNode, resolveWorkflowAccounts, validateWorkflowExecutionAccounts } = require("./workflowAi");
+const { handleStoryboardRoutes } = require("./routes/storyboardRoutes");
+const {
+  M3_WORKFLOW_RUN_JOB_TYPE,
+  M3_WORKFLOW_NODES,
+  buildWorkflowRunDelivery,
+  executeM3WorkflowDelivery,
+  executeWorkflowNode,
+  normalizeM3WorkflowConfiguration,
+  resolveWorkflowAccounts,
+  validateM3WorkflowActorAccount,
+  validateM3WorkflowRuntime,
+  validateWorkflowExecutionAccounts
+} = require("./workflowAi");
 const {
   resolveWorkflowCharacterSelection,
   validateWorkflowExecutionCharacter
 } = require("./characterPrompt");
+const {
+  attachRawSensitiveNumericLexemes,
+  collectRawSensitiveNumericLexemes
+} = require("./characterSnapshot");
 const { sanitizeSensitive } = require("./sanitize");
 const { runContentRevision } = require("./contentRevision");
+const { resumePendingCharacterReferenceCleanups } = require("./characterReferences");
 const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
-  finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 } = require("./projectDeletion");
@@ -233,6 +256,7 @@ async function route(req, res, cors) {
   if (await handleAiConfigRoutes(req, res, cors, user, url)) return;
   if (await handlePlatformAccountRoutes(req, res, cors, user, pathname)) return;
   if (await handleCharacterRoutes(req, res, cors, user, url)) return;
+  if (await handleStoryboardRoutes(req, res, cors, user, url)) return;
 
   // 任何登录用户都能改自己的密码：校验旧密码 + 新密码强度。
   if (req.method === "POST" && pathname === "/api/me/password") {
@@ -393,7 +417,9 @@ async function route(req, res, cors) {
       forbidden(res, cors, user, "job:view", "job", job.projectId, req.socket.remoteAddress);
       return;
     }
-    sendJson(res, 200, { job }, cors);
+    sendJson(res, 200, {
+      job: STORYBOARD_JOB_TYPES.includes(job.type) ? storyboardJobDto(job) : jobs.workflowJobDto(job)
+    }, cors);
     return;
   }
 
@@ -812,20 +838,13 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
       notFound(res, cors);
       return;
     }
-    let assetCleanupPending = false;
-    try {
-      finalizeProjectAssetCleanup(cleanupPlan);
-    } catch (error) {
-      assetCleanupPending = true;
-      transaction((db) => {
+    const cleanup = finalizeProjectAssetCleanupDurably(cleanupPlan, {
+      persistRetry: (retryRecord) => transaction((db) => {
         db.assetCleanupTasks ||= [];
-        db.assetCleanupTasks.push({
-          id: id("asset_cleanup"), projectId, stagedName: cleanupPlan.stagedName,
-          status: "pending", error: String(error.message || "asset cleanup failed").slice(0, 300),
-          createdAt: new Date().toISOString()
-        });
-      });
-    }
+        db.assetCleanupTasks.push(retryRecord);
+      })
+    });
+    const assetCleanupPending = cleanup.pending;
     auditLog({ userId: user.id, action: "delete", resourceType: "project", resourceId: projectId, projectId, ip: req.socket.remoteAddress });
     sendJson(res, 200, { ok: true, assetCleanupPending }, cors);
     return;
@@ -978,22 +997,35 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
     if (collection === "workflows") {
       const workflowDb = readDatabase();
       const existing = workflowDb.workflows.find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
+      if (existing?.m3?.enabled === true) {
+        validateM3WorkflowActorAccount(workflowDb, existing, user);
+      }
       const requestedCharacterUpdate = Object.hasOwn(body, "characterId");
       delete body.characterSnapshot;
       delete body.promptSnapshot;
+      if (body.m3 && typeof body.m3 === "object") {
+        delete body.m3.characterSnapshot;
+        delete body.m3.platformAccounts;
+        delete body.m3.snapshot;
+      }
       if (Array.isArray(body.platformAccountIds)) {
         const resolved = resolveWorkflowAccounts(workflowDb, projectId, body.platformAccountIds);
         body.platformAccountIds = resolved.platformAccountIds;
         body.platformAccounts = resolved.platformAccounts;
       }
       if (existing) {
-        const prospective = { ...existing, ...body };
+        const prospective = {
+          ...existing,
+          ...body,
+          nodeAiConfig: { ...(existing.nodeAiConfig || {}), ...(body.nodeAiConfig || {}) }
+        };
         if (prospective.characterId) {
           Object.assign(body, resolveWorkflowCharacterSelection(workflowDb, prospective));
         } else if (requestedCharacterUpdate) {
           body.characterId = "";
           body.characterSnapshot = null;
         }
+        if (prospective.m3) Object.assign(body, normalizeM3WorkflowConfiguration(workflowDb, prospective));
       }
     }
     if (collection === "contents" && RESTRICTED_CONTENT_STATUSES.includes(body.status) && !requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
@@ -1010,7 +1042,31 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
     const item = transaction((db) => {
       const row = db[dbKey].find((candidate) => candidate.id === itemId && candidate.projectId === projectId);
       if (!row) return null;
-      patchCollectionItem(collection, row, body);
+      let commitBody = body;
+      if (collection === "workflows") {
+        commitBody = structuredClone(body);
+        if (row.m3?.enabled === true) {
+          validateM3WorkflowActorAccount(db, row, user);
+        }
+        if (Array.isArray(commitBody.platformAccountIds)) {
+          const resolved = resolveWorkflowAccounts(db, projectId, commitBody.platformAccountIds);
+          commitBody.platformAccountIds = resolved.platformAccountIds;
+          commitBody.platformAccounts = resolved.platformAccounts;
+        }
+        const prospective = {
+          ...row,
+          ...commitBody,
+          nodeAiConfig: { ...(row.nodeAiConfig || {}), ...(commitBody.nodeAiConfig || {}) }
+        };
+        if (prospective.characterId) {
+          Object.assign(commitBody, resolveWorkflowCharacterSelection(db, prospective));
+        }
+        if (prospective.m3) {
+          Object.assign(commitBody, normalizeM3WorkflowConfiguration(db, prospective));
+          validateM3WorkflowActorAccount(db, { ...prospective, ...commitBody }, user);
+        }
+      }
+      patchCollectionItem(collection, row, commitBody);
       row.updatedAt = new Date().toISOString();
       return row;
     });
@@ -1046,7 +1102,12 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
 }
 
 async function routeWorkflowRun(req, res, cors, user, workflowId) {
-  const body = await parseBody(req);
+  const body = await parseBody(req, undefined, {
+    captureRawContext: collectRawSensitiveNumericLexemes,
+    applyRawContext: (parsed, lexemes) => {
+      attachRawSensitiveNumericLexemes(parsed?.instructions, lexemes);
+    }
+  });
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) {
@@ -1058,25 +1119,34 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
     return;
   }
 
-  resolveWorkflowAccounts(
-    db,
-    workflow.projectId,
-    Array.isArray(workflow.platformAccountIds) ? workflow.platformAccountIds : undefined,
-    Array.isArray(workflow.platformAccounts) ? workflow.platformAccounts : []
-  );
-  validateWorkflowExecutionCharacter(
-    db,
-    workflow,
-    workflow.platformAccountIds?.[0] || ""
-  );
+  const isM3Workflow = workflow.m3?.enabled === true;
+  if (isM3Workflow) {
+    validateM3WorkflowRuntime(db, workflow, user);
+  } else {
+    resolveWorkflowAccounts(
+      db,
+      workflow.projectId,
+      Array.isArray(workflow.platformAccountIds) ? workflow.platformAccountIds : undefined,
+      Array.isArray(workflow.platformAccounts) ? workflow.platformAccounts : []
+    );
+    validateWorkflowExecutionCharacter(
+      db,
+      workflow,
+      workflow.platformAccountIds?.[0] || ""
+    );
+  }
 
-  const job = jobs.createJob({
-    type: workflow.type === "数据复盘" ? "retro.run" : "workflow.run",
-    projectId: workflow.projectId,
-    payload: { workflowId, platforms: body.platforms, userId: user.id, reviewerName: user.name }
-  });
+  const job = jobs.createJob(buildWorkflowRunDelivery(db, workflow, {
+    platforms: body.platforms,
+    userId: user.id,
+    reviewerName: user.name,
+    videoProjectId: body.videoProjectId,
+    jobType: body.jobType,
+    shotId: body.shotId,
+    instructions: body.instructions
+  }, user));
 
-  transaction((nextDb) => {
+  if (!isM3Workflow) transaction((nextDb) => {
     const nextWorkflow = nextDb.workflows.find((item) => item.id === workflowId);
     if (nextWorkflow) {
       nextWorkflow.status = "排队中";
@@ -1090,10 +1160,19 @@ async function routeWorkflowRun(req, res, cors, user, workflowId) {
 }
 
 jobs.registerHandler("workflow.run", async (job, reportProgress) => {
+  if (job.payload?.executionMode && job.payload.executionMode !== "legacy") {
+    throw new Error("Queued workflow delivery intent is invalid");
+  }
   const { workflowId } = job.payload;
   const db = readDatabase();
   const workflow = db.workflows.find((item) => item.id === workflowId);
   if (!workflow) throw new Error("工作流不存在");
+  const hasUnstampedM3Evidence = Object.hasOwn(workflow, "m3")
+    || ["m3SnapshotId", "videoProjectId", "storyboardJobType", "storyboardInstructions", "storyboardInput"]
+      .some((field) => Object.hasOwn(job.payload, field));
+  if (!job.payload?.executionMode && hasUnstampedM3Evidence) {
+    throw new Error("Queued workflow delivery intent is ambiguous");
+  }
   validateWorkflowExecutionAccounts(db, workflow);
   validateWorkflowExecutionCharacter(
     db,
@@ -1308,6 +1387,12 @@ jobs.registerHandler("workflow.run", async (job, reportProgress) => {
 
   return { generatedContentIds, failures, runId: run.id };
 });
+
+jobs.registerHandler(M3_WORKFLOW_RUN_JOB_TYPE, async (job) => transaction((db) => (
+  executeM3WorkflowDelivery(db, job)
+)));
+
+registerStoryboardJobHandlers(jobs);
 
 const REVIEW_RISK_WEIGHT = { 高风险: 0, 中风险: 1, 低风险: 2 };
 
@@ -2190,7 +2275,7 @@ function createCollectionItem(collection, projectId, body, user, database) {
           characterId: body.characterId
         })
       : null;
-    return {
+    const workflowItem = {
       id: id("workflow"),
       projectId,
       name: required(body.name, "name"),
@@ -2256,7 +2341,10 @@ function createCollectionItem(collection, projectId, body, user, database) {
         material: { executionMode: body.materialAiExecutionMode || "使用项目默认AI", agentId: body.materialAgentId || "", modelId: body.materialModelId || "" },
         content: { executionMode: body.contentAiExecutionMode || "按平台Agent", agentId: body.contentAgentId || "", modelId: body.contentModelId || "" },
         review: { executionMode: body.reviewAiExecutionMode || "内容审核Agent", agentId: body.reviewAgentId || "", modelId: body.reviewModelId || "" },
-        retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "" }
+        retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "" },
+        ...Object.fromEntries(M3_WORKFLOW_NODES.flatMap((nodeType) => (
+          body.nodeAiConfig?.[nodeType] ? [[nodeType, structuredClone(body.nodeAiConfig[nodeType])]] : []
+        )))
       },
       targetPlatforms,
       platformAccountIds: resolvedAccounts.platformAccountIds,
@@ -2269,9 +2357,16 @@ function createCollectionItem(collection, projectId, body, user, database) {
       materialPackIds: [],
       generatedContentIds: [],
       auditSummary: "",
+      ...(Object.hasOwn(body, "m3") ? { m3: structuredClone(body.m3) } : {}),
       createdAt: now,
       updatedAt: now
     };
+    if (workflowItem.m3) {
+      Object.assign(workflowItem, normalizeM3WorkflowConfiguration(database || readDatabase(), workflowItem));
+      validateM3WorkflowActorAccount(database || readDatabase(), workflowItem, user);
+      workflowItem.status = workflowItem.m3.enabled ? "active" : workflowItem.status;
+    }
+    return workflowItem;
   }
   if (collection === "metrics") {
     return {
@@ -2323,7 +2418,7 @@ function patchCollectionItem(collection, row, body) {
     leads: ["sourcePlatform", "leadType", "demand", "contact", "status", "owner", "notes"],
     assets: ["assetType", "title", "category", "usageRight", "isPublic", "tags"],
     costs: ["taskType", "modelName", "tokens", "cost"],
-    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccountIds", "platformAccounts", "characterId", "characterSnapshot", "status"],
+    workflows: ["name", "type", "purpose", "runMode", "description", "tags", "trigger", "triggerConfig", "topicCount", "finalTopicCount", "topicIds", "topicConfig", "materialConfig", "contentConfig", "reviewConfig", "publishConfig", "exceptionConfig", "nodeAiConfig", "targetPlatforms", "platformAccountIds", "platformAccounts", "characterId", "characterSnapshot", "m3", "status"],
     metrics: ["platform", "date", "metrics"],
     materials: ["package", "status", "reviewNote"],
     "pending-knowledge": ["title", "category", "categoryLevel1", "categoryLevel2", "knowledgeType", "question", "answer", "summary", "keywords", "tags", "riskLevel", "importance", "allowRewrite", "allowExpand", "mustQuoteOriginal", "status", "reviewStatus"],
@@ -2677,9 +2772,11 @@ function resumePendingAssetCleanups() {
       const result = byId.get(task.id);
       if (!result) return [task];
       if (result.ok) return [];
+      const attempts = Math.min(Number(task.attempts || 0) + 1, MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS);
       return [{
         ...task,
-        attempts: Number(task.attempts || 0) + 1,
+        status: result.exhausted ? "failed" : "pending",
+        attempts,
         error: result.error,
         lastAttemptAt: new Date().toISOString()
       }];
@@ -2693,6 +2790,7 @@ server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
   resumePendingAssetCleanups();
+  resumePendingCharacterReferenceCleanups();
   jobs.resumeStaleJobs();
   scheduler.start();
 });

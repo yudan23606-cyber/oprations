@@ -13,7 +13,8 @@ const {
 const { executeWorkflowNode } = require("../server/workflowAi");
 const { callRealModel } = require("../server/modelGateway");
 const { runContentRevision } = require("../server/contentRevision");
-const { validateScheduledWorkflow } = require("../server/scheduler");
+const { safeCharacterExecutionSnapshot } = require("../server/characterSnapshot");
+const { checkSchedules, validateScheduledWorkflow } = require("../server/scheduler");
 const { createTempDataDir } = require("./helpers/temp-db");
 
 function model(id) {
@@ -313,6 +314,62 @@ test("resolves the current character version and access at workflow execution ti
   );
 });
 
+test("execution snapshot preserves safe prompt text while redacting credentials and paths hidden in free text", () => {
+  const snapshot = safeCharacterExecutionSnapshot({
+    character: {
+      id: "character-safe-snapshot",
+      name: "Safe character",
+      visualIdentity: {
+        appearance: "calm sk-live-supersecret private/voice.wav",
+        clothing: { description: "blue", note: "private/voice.wav" },
+        unrestricted: "must not be copied"
+      },
+      voiceConfig: {
+        style: "warm sk-live-supersecret",
+        provider: "test",
+        unrestricted: "must not be copied"
+      },
+      prohibitedExpressions: ["avoid sk-live-supersecret", "avoid private/voice.wav"]
+    },
+    promptVersion: { id: "prompt-safe-snapshot", prompt: "safe prompt text" },
+    ownerAccount: { id: "owner-safe-snapshot", apiToken: "sk-live-supersecret" }
+  });
+
+  assert.equal(snapshot.prompt, "safe prompt text");
+  assert.equal(JSON.stringify(snapshot).includes("sk-live"), false);
+  assert.equal(JSON.stringify(snapshot).includes("private/voice.wav"), false);
+  assert.equal(JSON.stringify(snapshot).includes("unrestricted"), false);
+});
+
+test("execution snapshot rejects unsafe top-level identifiers while preserving normal identifiers", () => {
+  const access = {
+    character: { id: "character-safe", name: "Safe", visualIdentity: {}, voiceConfig: {}, prohibitedExpressions: [] },
+    promptVersion: { id: "prompt-safe", prompt: "safe prompt text" },
+    ownerAccount: { id: "account-safe" }
+  };
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(safeCharacterExecutionSnapshot(access))
+      .filter(([key]) => ["characterId", "promptVersionId", "ownerAccountId", "prompt"].includes(key))),
+    {
+      characterId: "character-safe",
+      promptVersionId: "prompt-safe",
+      ownerAccountId: "account-safe",
+      prompt: "safe prompt text"
+    }
+  );
+
+  for (const [pathName, unsafeId] of [
+    ["character", "sk-live-character-secret"],
+    ["promptVersion", "private/voice.wav"],
+    ["ownerAccount", "C:\\private\\account.json"],
+    ["character", "credential-secret-value"]
+  ]) {
+    const poisoned = structuredClone(access);
+    poisoned[pathName].id = unsafeId;
+    assert.throws(() => safeCharacterExecutionSnapshot(poisoned), /unsafe snapshot identifier/i);
+  }
+});
+
 test("character workflow selection and runtime require the sole target platform to match its account", () => {
   const db = fixtureDb();
   for (const targetPlatforms of [[], ["web"], ["wechat", "web"]]) {
@@ -472,6 +529,376 @@ test("default real gateway sends only the consumer-safe character projection", a
   assert.match(serializedMessages, /CONSUMER BRAND/);
 });
 
+test("default M1 workflow keeps completed provider responses without usage explicitly unreported", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "unreported-gateway-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-unreported", title: "Safe topic" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok","body":"","script":"","coverPrompt":"","assetSuggestion":""}' } }]
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(providerCalls, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "success");
+  assert.equal(db.aiExecutionLogs[0].tokenUsage, null);
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "unreported",
+    pricingStatus: "estimated",
+    tokens: null,
+    cost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+  assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost >= 0);
+  assert.equal(db.aiCostLogs.reduce((sum, item) => sum + Number(item.cost || 0), 0), 0);
+  assert.equal(db.characterUsageLogs.length, 1);
+});
+
+test("default M1 workflow records usage-only missing pricing as estimate-only", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  const result = await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "missing-pricing-gateway-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-missing-pricing", title: "Safe topic" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok"}' } }],
+            usage: { total_tokens: 100 }
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(providerCalls, 1);
+  assert.equal(result.cost, null);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedTokens: db.aiCostLogs[0].estimatedTokens,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    tokens: 100,
+    cost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
+  });
+  assert.equal(db.aiCostLogs.reduce((sum, item) => sum + Number(item.cost || 0), 0), 0);
+  assert.equal(db.characterUsageLogs.length, 1);
+});
+
+test("default M1 workflow preserves a top-level provider cost without fabricating token totals", async () => {
+  const db = fixtureDb();
+
+  await executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "top-level-cost-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-cost-only" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"title":"ok"}' } }],
+          cost: 0.75
+        })
+      })
+    },
+    persistDatabase: () => {}
+  });
+
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    pricingStatus: "reported",
+    tokens: null,
+    cost: 0.75,
+    estimatedCost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+});
+
+test("default M1 workflow honors zero and positive live unit-cost boundaries", async () => {
+  for (const { unitCost, expectedCost } of [
+    { unitCost: 0, expectedCost: 0 },
+    { unitCost: 2, expectedCost: 0.2 }
+  ]) {
+    const db = fixtureDb();
+    db.aiModels.find((item) => item.id === "consumer-model").unitCost = unitCost;
+
+    await executeWorkflowNode({
+      db,
+      workflow: characterWorkflow(),
+      workflowRunId: `unit-cost-${unitCost}-run`,
+      accountId: "consumer-account",
+      nodeKey: "content",
+      taskType: "copy",
+      capability: "text_generation",
+      input: { topic: { id: `topic-unit-cost-${unitCost}` }, platform: "wechat" },
+      providerTransport: {
+        providerApiKey: "test-key",
+        providerBaseUrl: "https://model.test/v1",
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"title":"ok"}' } }],
+            usage: { total_tokens: 100 }
+          })
+        })
+      },
+      persistDatabase: () => {}
+    });
+
+    assert.equal(db.aiExecutionLogs.length, 1);
+    assert.equal(db.aiCostLogs.length, 1);
+    assert.deepEqual({
+      usageStatus: db.aiCostLogs[0].usageStatus,
+      pricingStatus: db.aiCostLogs[0].pricingStatus,
+      tokens: db.aiCostLogs[0].tokens,
+      cost: db.aiCostLogs[0].cost,
+      estimatedCost: db.aiCostLogs[0].estimatedCost
+    }, {
+      usageStatus: "reported",
+      pricingStatus: "reported",
+      tokens: 100,
+      cost: expectedCost,
+      estimatedCost: null
+    });
+  }
+});
+
+test("default M1 workflow records malformed completed responses with and without provider usage", async () => {
+  for (const { usage, usageStatus, tokens, cost } of [
+    { usage: { total_tokens: 100 }, usageStatus: "reported", tokens: 100, cost: 0.2 },
+    { usage: undefined, usageStatus: "unreported", tokens: null, cost: null }
+  ]) {
+    const db = fixtureDb();
+    db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
+    let providerCalls = 0;
+    let failure;
+
+    await assert.rejects(executeWorkflowNode({
+      db,
+      workflow: characterWorkflow(),
+      workflowRunId: "malformed-gateway-run",
+      accountId: "consumer-account",
+      nodeKey: "content",
+      taskType: "copy",
+      capability: "text_generation",
+      input: { topic: { id: "topic-malformed", title: "Safe topic" }, platform: "wechat" },
+      providerTransport: {
+        providerApiKey: "test-key",
+        providerBaseUrl: "https://model.test/v1",
+        fetchImpl: async () => {
+          providerCalls += 1;
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{ message: { content: '{"secret":MALFORMED_M1_RAW_SECRET}' } }],
+              ...(usage ? { usage } : {})
+            })
+          };
+        }
+      },
+      persistDatabase: () => {}
+    }), (error) => {
+      failure = error;
+      assert.match(error.message, /model attempts failed|valid json/i);
+      return true;
+    });
+
+    assert.equal(providerCalls, 1);
+    assert.equal(db.aiExecutionLogs.length, 1);
+    assert.equal(db.aiExecutionLogs[0].status, "failed");
+    assert.equal(db.aiExecutionLogs[0].outputSnapshot, null);
+    assert.equal(db.aiExecutionLogs[0].error.message, "模型返回不是有效 JSON");
+    assert.equal(db.aiCostLogs.length, 1);
+    assert.deepEqual({
+      invocationId: db.aiCostLogs[0].invocationId,
+      usageStatus: db.aiCostLogs[0].usageStatus,
+      tokens: db.aiCostLogs[0].tokens,
+      cost: db.aiCostLogs[0].cost
+    }, {
+      invocationId: db.aiExecutionLogs[0].invocationId,
+      usageStatus,
+      tokens,
+      cost
+    });
+    if (usageStatus === "unreported") {
+      assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+      assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost > 0);
+    }
+    assert.equal(db.characterUsageLogs.length, 0);
+    assert.doesNotMatch(JSON.stringify({ failure, logs: db.aiExecutionLogs, costs: db.aiCostLogs }), /MALFORMED_M1_RAW_SECRET/);
+  }
+});
+
+test("default M1 malformed usage-only response keeps missing pricing estimate-only", async () => {
+  const db = fixtureDb();
+  let providerCalls = 0;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "malformed-missing-pricing-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-malformed-missing-pricing" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => {
+        providerCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { content: '{"secret":MALFORMED_MISSING_PRICING_RAW_SECRET}' } }],
+            usage: { total_tokens: 100 }
+          })
+        };
+      }
+    },
+    persistDatabase: () => {}
+  }), /model attempts failed|valid json/i);
+
+  assert.equal(providerCalls, 1);
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "failed");
+  assert.equal(db.aiExecutionLogs[0].cost, null);
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    pricingStatus: db.aiCostLogs[0].pricingStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost,
+    estimatedTokens: db.aiCostLogs[0].estimatedTokens,
+    estimatedCost: db.aiCostLogs[0].estimatedCost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "reported",
+    pricingStatus: "estimated",
+    tokens: 100,
+    cost: null,
+    estimatedTokens: null,
+    estimatedCost: 0.001
+  });
+  assert.equal(db.characterUsageLogs.length, 0);
+  assert.doesNotMatch(
+    JSON.stringify({ logs: db.aiExecutionLogs, costs: db.aiCostLogs }),
+    /MALFORMED_MISSING_PRICING_RAW_SECRET/
+  );
+});
+
+test("default M1 workflow treats a null HTTP 200 payload as a completed unreported response", async () => {
+  const db = fixtureDb();
+  db.aiModels.find((item) => item.id === "consumer-model").unitCost = 2;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "null-payload-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "topic-null-payload" }, platform: "wechat" },
+    providerTransport: {
+      providerApiKey: "test-key",
+      providerBaseUrl: "https://model.test/v1",
+      fetchImpl: async () => ({ ok: true, json: async () => null })
+    },
+    persistDatabase: () => {}
+  }));
+
+  assert.equal(db.aiExecutionLogs.length, 1);
+  assert.equal(db.aiExecutionLogs[0].status, "failed");
+  assert.equal(db.aiCostLogs.length, 1);
+  assert.deepEqual({
+    invocationId: db.aiCostLogs[0].invocationId,
+    usageStatus: db.aiCostLogs[0].usageStatus,
+    tokens: db.aiCostLogs[0].tokens,
+    cost: db.aiCostLogs[0].cost
+  }, {
+    invocationId: db.aiExecutionLogs[0].invocationId,
+    usageStatus: "unreported",
+    tokens: null,
+    cost: null
+  });
+  assert.ok(Number.isInteger(db.aiCostLogs[0].estimatedTokens) && db.aiCostLogs[0].estimatedTokens > 0);
+  assert.ok(Number.isFinite(db.aiCostLogs[0].estimatedCost) && db.aiCostLogs[0].estimatedCost > 0);
+  assert.equal(db.characterUsageLogs.length, 0);
+});
+
 test("creates usage before first persistence and replaying that invocation persistence does not duplicate it", async () => {
   const db = fixtureDb();
   let failPersistence = true;
@@ -533,6 +960,45 @@ test("records separate linked usage for two successful provider invocations with
     assert.equal(db.aiExecutionLogs.filter((item) => item.invocationId === invocationId).length, 1);
     assert.equal(db.aiCostLogs.filter((item) => item.invocationId === invocationId).length, 1);
   }
+});
+
+test("M1 primary and fallback provider failures persist only stable safe error projections", async () => {
+  const db = fixtureDb();
+  db.accountAiConfigs[1].defaults.text_generation.fallbackModelId = "owner-model";
+  const rawFailures = [
+    "primary raw body Bearer PRIMARY_SECRET_123 at C:/private/primary.json",
+    "fallback prompt sk-fallback-secret-123456 at ../private/fallback.json"
+  ];
+  let calls = 0;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "safe-error-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "safe-error-topic" }, platform: "wechat" },
+    invoke: async () => { throw new Error(rawFailures[calls++]); },
+    persistDatabase: () => {}
+  }), /model attempts failed/i);
+
+  assert.equal(calls, 2);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  for (const log of db.aiExecutionLogs) {
+    assert.deepEqual(log.error, {
+      name: "Error",
+      category: "provider_error",
+      code: "AI_PROVIDER_ERROR",
+      statusCode: null,
+      message: "AI provider request failed"
+    });
+  }
+  assert.doesNotMatch(
+    JSON.stringify(db.aiExecutionLogs.map((item) => item.error)),
+    /PRIMARY_SECRET|fallback-secret|private|raw body|prompt/i
+  );
 });
 
 test("revalidates before each retry and logs the prompt version used by the successful attempt", async () => {
@@ -718,6 +1184,116 @@ test("content revision uses the legacy direct path only when content has no work
   await assert.rejects(runContentRevision({
     db, original: { ...original, workflowId: "missing-workflow" }, note: "unsafe fallback", workflowRunId: "missing"
   }), /工作流不存在/);
+});
+
+test("workflow-linked revision resolves one live matching account before invoking each node once", async () => {
+  const db = fixtureDb();
+  const workflow = characterWorkflow({ characterId: "", characterSnapshot: null });
+  db.workflows = [workflow];
+  const original = {
+    id: "account-safe-revision", projectId: "consumer-project", topicId: "missing",
+    workflowId: workflow.id, platform: "wechat", title: "Old", body: "Body"
+  };
+  const calls = [];
+  const executeNode = async (options) => {
+    calls.push({ nodeKey: options.nodeKey, accountId: options.accountId });
+    return options.nodeKey === "content"
+      ? { output: { title: "New", body: "Safe" } }
+      : { output: { riskLevel: "low", summary: "safe" } };
+  };
+
+  await runContentRevision({ db, original, note: "revise", workflowRunId: "account-safe" }, { executeNode });
+  assert.deepEqual(calls, [
+    { nodeKey: "content", accountId: "consumer-account" },
+    { nodeKey: "review", accountId: "consumer-account" }
+  ]);
+
+  calls.length = 0;
+  await assert.rejects(
+    runContentRevision({
+      db,
+      original: { ...original, platform: "web" },
+      note: "mismatch",
+      workflowRunId: "account-mismatch"
+    }, { executeNode }),
+    /platform/i
+  );
+  assert.equal(calls.length, 0);
+
+  workflow.platformAccountIds = ["missing-account"];
+  await assert.rejects(
+    runContentRevision({ db, original, note: "missing", workflowRunId: "account-missing" }, { executeNode }),
+    /account/i
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("scheduler isolates one invalid workflow and logs only sanitized failure data", () => {
+  const now = new Date("2026-07-29T05:30:00.000Z");
+  const db = fixtureDb();
+  db.workflows = [
+    characterWorkflow({
+      id: "invalid-schedule",
+      characterId: "",
+      platformAccountIds: ["sk-live-do-not-log"],
+      targetPlatforms: ["private/voice.wav"],
+      trigger: "* * * * *"
+    }),
+    characterWorkflow({ id: "valid-schedule-a", characterId: "", trigger: "* * * * *" }),
+    characterWorkflow({ id: "valid-schedule-b", characterId: "", trigger: "* * * * *" })
+  ];
+  const created = [];
+  const failures = [];
+
+  const results = checkSchedules(now, {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    createJob: (job) => {
+      created.push(job.payload.workflowId);
+      return { id: `job-${job.payload.workflowId}` };
+    },
+    logFailure: (failure) => failures.push(failure)
+  });
+
+  assert.deepEqual(created, ["valid-schedule-a", "valid-schedule-b"]);
+  assert.equal(results.length, 2);
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].scheduleId, "invalid-schedule");
+  assert.equal(JSON.stringify(failures).includes("sk-live"), false);
+  assert.equal(JSON.stringify(failures).includes("private/voice.wav"), false);
+});
+
+test("scheduler isolates invalid due-state data, malformed workflows, and a throwing failure logger", () => {
+  const now = new Date("2026-07-29T05:30:00.000Z");
+  const db = fixtureDb();
+  db.workflows = [
+    characterWorkflow({
+      id: "invalid-last-run",
+      characterId: "",
+      trigger: "* * * * *",
+      lastScheduledRunAt: "not-a-date"
+    }),
+    null,
+    characterWorkflow({ id: "valid-after-invalid", characterId: "", trigger: "* * * * *" })
+  ];
+  const created = [];
+  let logAttempts = 0;
+
+  assert.doesNotThrow(() => checkSchedules(now, {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    createJob: (job) => {
+      created.push(job.payload.workflowId);
+      return { id: `job-${job.payload.workflowId}` };
+    },
+    logFailure: () => {
+      logAttempts += 1;
+      throw new Error("C:\\private\\logger.txt sk-live-logger-secret");
+    }
+  }));
+
+  assert.equal(logAttempts, 2);
+  assert.deepEqual(created, ["valid-after-invalid"]);
 });
 
 test("the default workflow persistence writes character usage to disk", () => {

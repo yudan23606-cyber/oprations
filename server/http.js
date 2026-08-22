@@ -17,7 +17,7 @@ function notFound(res, headers = {}) {
 
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-function parseBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
+function parseBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES, options = {}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -43,9 +43,16 @@ function parseBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
       }
       const raw = Buffer.concat(chunks).toString("utf8");
       try {
-        resolve(JSON.parse(raw));
+        const rawContext = typeof options.captureRawContext === "function"
+          ? options.captureRawContext(raw)
+          : undefined;
+        const parsed = JSON.parse(raw);
+        if (typeof options.applyRawContext === "function") {
+          options.applyRawContext(parsed, rawContext);
+        }
+        resolve(parsed);
       } catch (error) {
-        reject(new Error("Invalid JSON body"));
+        reject(error?.statusCode ? error : new Error("Invalid JSON body"));
       }
     });
     req.on("error", (error) => {

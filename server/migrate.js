@@ -7,7 +7,21 @@ const CHARACTER_COLLECTIONS = [
   "characterPromptVersions",
   "characterReferences",
   "characterGrants",
-  "characterUsageLogs"
+  "characterUsageLogs",
+  "characterReferenceCleanupTasks"
+];
+
+const STORYBOARD_COLLECTIONS = [
+  "videoProjects",
+  "scriptVersions",
+  "storyboards",
+  "shots",
+  "shotVersions",
+  "assetCandidates",
+  "assetConfirmations",
+  "assetRequirements",
+  "storyboardReviews",
+  "storyboardReviewPolicies"
 ];
 
 function countLegacyState(db) {
@@ -27,7 +41,9 @@ function migrateDatabase(db) {
   const legacyBefore = countLegacyState(db);
   const createdCharacterCollections = CHARACTER_COLLECTIONS
     .filter((name) => !Array.isArray(db[name])).length;
-  for (const name of CHARACTER_COLLECTIONS) {
+  const createdStoryboardCollections = STORYBOARD_COLLECTIONS
+    .filter((name) => !Array.isArray(db[name])).length;
+  for (const name of [...CHARACTER_COLLECTIONS, ...STORYBOARD_COLLECTIONS]) {
     if (db[name] != null && !Array.isArray(db[name])) {
       throw new Error(`${name} must be an array`);
     }
@@ -84,26 +100,85 @@ function migrateDatabase(db) {
     }
   }
 
+  let normalizedVideoProjects = 0;
+  let repairedStoryboardPointers = 0;
+  for (const videoProject of db.videoProjects) {
+    if (!videoProject || typeof videoProject !== "object" || Array.isArray(videoProject)) continue;
+    let normalized = false;
+    for (const [field, safeDefault] of [
+      ["aspectRatio", "9:16"],
+      ["status", "DRAFT"],
+      ["reviewPolicySnapshot", "manual"]
+    ]) {
+      if (videoProject[field] == null) {
+        videoProject[field] = safeDefault;
+        normalized = true;
+      }
+    }
+
+    const scriptPointer = videoProject.currentScriptVersionId;
+    const scriptIsValid = scriptPointer === null || (typeof scriptPointer === "string" && scriptPointer
+      && db.scriptVersions.some((item) => item?.id === scriptPointer
+        && item.videoProjectId === videoProject.id));
+    if (!scriptIsValid) {
+      videoProject.currentScriptVersionId = null;
+      repairedStoryboardPointers += 1;
+    }
+
+    const storyboardPointer = videoProject.storyboardId;
+    const board = typeof storyboardPointer === "string" && storyboardPointer
+      ? db.storyboards.find((item) => item?.id === storyboardPointer
+        && item.videoProjectId === videoProject.id)
+      : null;
+    const boardIsValid = storyboardPointer === null || Boolean(board
+      && (board.scriptVersionId == null || board.scriptVersionId === videoProject.currentScriptVersionId));
+    if (!boardIsValid) {
+      videoProject.storyboardId = null;
+      repairedStoryboardPointers += 1;
+    }
+    if (normalized) normalizedVideoProjects += 1;
+  }
+
+  for (const shot of db.shots) {
+    if (!shot || typeof shot !== "object" || Array.isArray(shot)) continue;
+    const pointer = shot.currentVersionId;
+    const pointerIsValid = pointer === null || (typeof pointer === "string" && pointer
+      && db.shotVersions.some((item) => item?.id === pointer && item.shotId === shot.id));
+    if (!pointerIsValid) {
+      shot.currentVersionId = null;
+      repairedStoryboardPointers += 1;
+    }
+  }
+
   return {
     createdAccounts,
     backfilledReferences,
     createdCharacterCollections,
     normalizedCharacters,
-    repairedPromptPointers
+    repairedPromptPointers,
+    createdStoryboardCollections,
+    normalizedVideoProjects,
+    repairedStoryboardPointers
   };
 }
 
-function migrate() {
-  const existed = fs.existsSync(dbPath);
-  const backupPath = existed ? backupDatabase() : null;
-  const db = existed ? JSON.parse(fs.readFileSync(dbPath, "utf8")) : defaultDatabase();
+function migrate(dependencies = {}) {
+  const targetPath = dependencies.dbPath || dbPath;
+  const exists = dependencies.existsSync || fs.existsSync;
+  const read = dependencies.readFileSync || fs.readFileSync;
+  const backup = dependencies.backupDatabase || backupDatabase;
+  const write = dependencies.writeDatabase || writeDatabase;
+  const log = dependencies.log || console.log;
+  const existed = exists(targetPath);
+  const backupPath = existed ? backup() : null;
+  const db = existed ? JSON.parse(read(targetPath, "utf8")) : defaultDatabase();
   const counts = migrateDatabase(db);
-  writeDatabase(db);
+  write(db);
   const result = { ok: true, ...counts, backupPath };
-  console.log(JSON.stringify(result, null, 2));
+  log(JSON.stringify(result, null, 2));
   return result;
 }
 
 if (require.main === module) migrate();
 
-module.exports = { countLegacyState, migrate, migrateDatabase };
+module.exports = { CHARACTER_COLLECTIONS, STORYBOARD_COLLECTIONS, countLegacyState, migrate, migrateDatabase };

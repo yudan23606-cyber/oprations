@@ -12,6 +12,8 @@ const {
   cascadeProjectData,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   projectAssetRoot,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
@@ -50,6 +52,55 @@ function fixture() {
   };
 }
 
+function addM3State(db) {
+  db.videoProjects = [
+    { id: "video-owner", projectId: "owner", storyboardId: "board-owner" },
+    { id: "video-consumer", projectId: "consumer", storyboardId: "board-consumer" }
+  ];
+  db.scriptVersions = [
+    { id: "script-owner", videoProjectId: "video-owner" },
+    { id: "script-consumer", videoProjectId: "video-consumer" }
+  ];
+  db.storyboards = [
+    { id: "board-owner", videoProjectId: "video-owner" },
+    { id: "board-consumer", videoProjectId: "video-consumer" }
+  ];
+  db.shots = [
+    { id: "shot-owner", videoProjectId: "video-owner", storyboardId: "board-owner" },
+    { id: "shot-consumer", videoProjectId: "video-consumer", storyboardId: "board-consumer" }
+  ];
+  db.shotVersions = [
+    { id: "shot-version-owner", shotId: "shot-owner" },
+    { id: "shot-version-consumer", shotId: "shot-consumer" }
+  ];
+  for (const key of ["assetCandidates", "assetConfirmations", "assetRequirements"]) {
+    db[key] = [
+      { id: `${key}-owner`, videoProjectId: "video-owner", storyboardId: "board-owner", shotId: "shot-owner", shotVersionId: "shot-version-owner" },
+      { id: `${key}-consumer`, videoProjectId: "video-consumer", storyboardId: "board-consumer", shotId: "shot-consumer", shotVersionId: "shot-version-consumer" }
+    ];
+  }
+  db.storyboardReviews = [
+    { id: "review-owner", videoProjectId: "video-owner", storyboardId: "board-owner" },
+    { id: "review-consumer", videoProjectId: "video-consumer", storyboardId: "board-consumer" }
+  ];
+  db.storyboardReviewPolicies = [
+    { id: "policy-owner", platformAccountId: "owner-account" },
+    { id: "policy-consumer", platformAccountId: "consumer-account" }
+  ];
+  db.jobs = [
+    {
+      id: "job-owner", type: "video.assets.plan",
+      payload: { context: { projectId: "owner", videoProjectId: "video-owner", storyboardId: "board-owner" } },
+      providerResultCheckpoints: [{ shotId: "shot-owner", shotVersionId: "shot-version-owner" }]
+    },
+    {
+      id: "job-consumer", type: "video.assets.plan",
+      payload: { context: { projectId: "consumer", videoProjectId: "video-consumer", storyboardId: "board-consumer" } },
+      providerResultCheckpoints: [{ shotId: "shot-consumer", shotVersionId: "shot-version-consumer" }]
+    }
+  ];
+}
+
 test("project cascade removes M1/M2 executable state and retains immutable audit history", () => {
   const db = fixture();
   assert.equal(cascadeProjectData(db, "owner"), true);
@@ -63,6 +114,22 @@ test("project cascade removes M1/M2 executable state and retains immutable audit
   assert.deepEqual(db.aiCostLogs.map((item) => item.id), ["cost-audit"]);
   assert.deepEqual(db.auditLogs.map((item) => item.id), ["audit"]);
   assert.equal(cascadeProjectData(db, "owner"), false);
+});
+
+test("project cascade removes every owned M3 root and descendant without crossing projects", () => {
+  const db = fixture();
+  addM3State(db);
+
+  assert.equal(cascadeProjectData(db, "owner"), true);
+
+  for (const key of [
+    "videoProjects", "scriptVersions", "storyboards", "shots", "shotVersions",
+    "assetCandidates", "assetConfirmations", "assetRequirements", "storyboardReviews",
+    "storyboardReviewPolicies", "jobs"
+  ]) {
+    assert.equal(db[key].length, 1, key);
+    assert.match(db[key][0].id, /consumer/, key);
+  }
 });
 
 test("project asset cleanup is bounded, staged, compensatable, and purgeable", () => {
@@ -95,4 +162,35 @@ test("pending project asset compensation retries only controlled staging names",
     ["cleanup-valid", true], ["cleanup-invalid", false]
   ]);
   assert.equal(fs.existsSync(staged.stagedPath), false);
+});
+
+test("failed project cleanup persists a bounded safe retry record and persistence failure is fatal", () => {
+  const root = projectAssetRoot("durable-owner");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "asset.bin"), "asset");
+  const staged = stageProjectAssetCleanup("durable-owner");
+  let retryRecord;
+
+  const result = finalizeProjectAssetCleanupDurably(staged, {
+    remove: () => { throw new Error("C:\\private\\asset.bin sk-live-do-not-store"); },
+    persistRetry: (record) => { retryRecord = record; }
+  });
+
+  assert.equal(result.pending, true);
+  assert.equal(retryRecord.projectId, "durable-owner");
+  assert.equal(retryRecord.stagedName, staged.stagedName);
+  assert.equal(retryRecord.attempts, 0);
+  assert.equal(retryRecord.maxAttempts, MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS);
+  assert.equal(path.isAbsolute(retryRecord.stagedName), false);
+  assert.equal(JSON.stringify(retryRecord).includes(dataDir), false);
+  assert.equal(JSON.stringify(retryRecord).includes("sk-live"), false);
+  assert.equal(JSON.stringify(retryRecord).includes("asset.bin"), false);
+
+  const secondRoot = projectAssetRoot("untracked-owner");
+  fs.mkdirSync(secondRoot, { recursive: true });
+  const second = stageProjectAssetCleanup("untracked-owner");
+  assert.throws(() => finalizeProjectAssetCleanupDurably(second, {
+    remove: () => { throw new Error("cleanup failed"); },
+    persistRetry: () => { throw new Error("database failed"); }
+  }), /retry record could not be persisted/i);
 });

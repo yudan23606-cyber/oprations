@@ -2,6 +2,7 @@ const { config } = require("./config");
 const { id, readDatabase, transaction, writeDatabase } = require("./db");
 const { goalHint } = require("./goals-catalog");
 const { executeModel } = require("./ai/modelExecutor");
+const { sanitizeUsage, totalTokenUsage } = require("./ai/executionLog");
 
 // 从生成上下文里取出本阶段短期目标（项目上选的）+ 对应的 steering 提示。
 function goalOf(input) {
@@ -43,6 +44,7 @@ function retroDirective(input) {
 
 const REQUEST_TIMEOUT_MS = 60 * 1000;
 const MAX_OUTPUT_TOKENS = 2000;
+const DEFAULT_ESTIMATED_UNIT_COST = 0.01;
 
 function routeFor(taskType) {
   const db = readDatabase();
@@ -78,35 +80,124 @@ async function runModel(options) {
   return result;
 }
 
-async function runResolvedModel({ db, context, request, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt }) {
-  const result = await executeModel({
+async function runResolvedModel({
+  db, context, request, auditRequest, invoke, now, persistDatabase = writeDatabase, onSuccessfulAttempt
+}) {
+  db.aiCostLogs ||= [];
+  return executeModel({
     db,
     context,
     request,
+    auditRequest,
     invoke,
     now,
     onSuccessfulAttempt,
-    persistAttempt: () => persistDatabase(db)
+    persistAttempt: async (_attemptDb, log, attempt) => {
+      if (attempt?.providerResponseCompleted === true) {
+        db.aiCostLogs.unshift(costLogFromExecutionLog(log, attempt, request));
+      }
+      await persistDatabase(db);
+    }
   });
-  db.aiCostLogs ||= [];
-  db.aiCostLogs.unshift({
-    id: id("cost"),
-    invocationId: result.invocationId || "",
-    projectId: context.projectId || "",
-    taskType: context.taskType || "",
-    modelName: result.model.modelName,
-    provider: result.model.provider,
-    tokens: result.usage?.total_tokens ?? result.usage?.tokens ?? 0,
-    cost: result.cost ?? 0,
-    createdAt: new Date().toISOString()
-  });
-  await persistDatabase(db);
-  return result;
 }
 
-async function buildModelResult({ taskType, input, systemContext, model }) {
+function costLogFromExecutionLog(log, attempt = {}, request = {}) {
+  const reportedTokens = totalTokenUsage(log.tokenUsage);
+  const reportedCost = safeNonNegativeNumber(log.cost);
+  const hasReportedAccounting = reportedCost !== null || Boolean(
+    log.tokenUsage
+    && typeof log.tokenUsage === "object"
+    && Object.keys(log.tokenUsage).length
+  );
+  const usageStatus = hasReportedAccounting ? "reported" : "unreported";
+  const tokens = reportedTokens;
+  const estimatedTokens = tokens === null
+    ? attempt.estimatedTokens ?? estimateTokens(request?.prompt)
+    : null;
+  const estimatedCost = reportedCost === null
+    ? attempt.estimatedCost ?? costForTokens(tokens ?? estimatedTokens, attempt.unitCost)
+    : null;
+  const pricingStatus = reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
+  return {
+    id: id("cost"),
+    invocationId: log.invocationId || "",
+    parentInvocationId: log.parentInvocationId || "",
+    rootInvocationId: log.rootInvocationId || log.invocationId || "",
+    projectId: log.projectId || "",
+    taskType: log.taskType || "",
+    modelName: log.modelName || "",
+    provider: log.provider || "",
+    tokens,
+    cost: reportedCost,
+    usageStatus,
+    pricingStatus,
+    estimatedTokens,
+    estimatedCost,
+    createdAt: log.createdAt || new Date().toISOString()
+  };
+}
+
+function safeNonNegativeNumber(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function costForTokens(tokens, unitCost) {
+  if (!Number.isFinite(tokens) || tokens < 0 || !Number.isFinite(unitCost) || unitCost < 0) return null;
+  return Number(((tokens / 1000) * unitCost).toFixed(4));
+}
+
+function providerResponseFromResult(result) {
+  if (result.usage?.usageStatus === "unreported") {
+    return {
+      output: result.output,
+      usageStatus: "unreported",
+      pricingStatus: result.usage.pricingStatus,
+      estimatedTokens: result.usage.estimatedTokens,
+      estimatedCost: result.usage.estimatedCost
+    };
+  }
+  const reportedTokens = Object.hasOwn(result.usage || {}, "reportedTokens")
+    ? result.usage.reportedTokens
+    : result.usage?.tokens;
+  const reportedCost = Object.hasOwn(result.usage || {}, "reportedCost")
+    ? result.usage.reportedCost
+    : result.usage?.cost;
+  return {
+    output: result.output,
+    usage: {
+      ...(Number.isFinite(reportedTokens)
+        ? { tokens: reportedTokens, total_tokens: reportedTokens }
+        : {}),
+      ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {})
+    },
+    ...(Number.isFinite(reportedCost) ? { cost: reportedCost } : {}),
+    ...(result.usage?.pricingStatus ? { pricingStatus: result.usage.pricingStatus } : {}),
+    ...(Number.isFinite(result.usage?.estimatedTokens)
+      ? { estimatedTokens: result.usage.estimatedTokens }
+      : {}),
+    ...(Number.isFinite(result.usage?.estimatedCost)
+      ? { estimatedCost: result.usage.estimatedCost }
+      : {})
+  };
+}
+
+async function buildModelResult({
+  taskType, input, systemContext, userPrompt, parameters, model,
+  parseOutput = true, providerTransport
+}) {
   const route = model
-    ? { ...routeFor(taskType), ...model, taskType, modelName: model.modelName, provider: model.provider }
+    ? {
+        ...routeFor(taskType),
+        ...model,
+        taskType,
+        modelName: model.modelName,
+        provider: model.provider,
+        unitCost: model.unitCost
+      }
     : routeFor(taskType);
   const providerStatus = providerRuntimeStatus(route.provider);
   const prompt = typeof input === "string" ? input : JSON.stringify(input);
@@ -114,21 +205,46 @@ async function buildModelResult({ taskType, input, systemContext, model }) {
   let output;
   let runtime = providerStatus;
   let actualTokens = null;
+  let actualCost = null;
   let source = "mock";
 
-  if (providerStatus.mode === "real-ready") {
+  if (providerStatus.mode === "real-ready" || providerTransport?.fetchImpl) {
     // 真实模式下调用失败不再静默回退 Mock：直接抛错，由调用方（job）标记失败。
-    const real = await callRealModel({ route, taskType, input, systemContext });
+    const real = await callRealModel({
+      route,
+      taskType,
+      input,
+      systemContext,
+      userPrompt,
+      parameters,
+      parseOutput,
+      ...(providerTransport || {})
+    });
     output = real.output;
-    actualTokens = real.usage?.total_tokens ?? null;
+    actualTokens = totalTokenUsage(real.usage);
+    actualCost = safeNonNegativeNumber(real.cost) ?? safeNonNegativeNumber(real.usage?.cost);
     runtime = { ...providerStatus, message: "已调用真实模型" };
     source = "real";
   } else {
     output = mockOutput(taskType, input);
   }
 
+  const liveUnitCost = safeNonNegativeNumber(route.unitCost);
+  const estimatedUnitCost = liveUnitCost ?? DEFAULT_ESTIMATED_UNIT_COST;
+  const reportedCost = actualCost ?? costForTokens(actualTokens, liveUnitCost);
+  const usageStatus = source === "real" && actualTokens === null && reportedCost === null
+    ? "unreported"
+    : "reported";
+  const estimatedCost = reportedCost === null
+    ? costForTokens(actualTokens ?? estimatedTokens, estimatedUnitCost)
+    : null;
+  const pricingStatus = source !== "real" || reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   const tokens = actualTokens ?? estimatedTokens;
-  const cost = Number(((tokens / 1000) * Number(route.unitCost || 0.01)).toFixed(4));
+  const cost = reportedCost ?? (source === "real" && liveUnitCost === null ? null : estimatedCost);
 
   return {
     source,
@@ -139,7 +255,16 @@ async function buildModelResult({ taskType, input, systemContext, model }) {
       policy: route.policy,
       runtime
     },
-    usage: { tokens, cost },
+    usage: {
+      tokens,
+      cost,
+      usageStatus,
+      pricingStatus,
+      reportedTokens: usageStatus === "reported" ? (source === "real" ? actualTokens : tokens) : null,
+      reportedCost: usageStatus === "reported" ? (source === "real" ? reportedCost : reportedCost ?? cost) : null,
+      estimatedTokens: source === "real" && actualTokens === null ? estimatedTokens : null,
+      estimatedCost: source === "real" && reportedCost === null ? estimatedCost : null
+    },
     output
   };
 }
@@ -149,6 +274,9 @@ async function callRealModel({
   taskType,
   input,
   systemContext,
+  userPrompt,
+  parameters,
+  parseOutput = true,
   fetchImpl = fetch,
   providerApiKey,
   providerBaseUrl
@@ -159,8 +287,9 @@ async function callRealModel({
   if (!apiKey) throw new Error(`${provider} API Key 未配置`);
   if (!baseUrl) throw new Error(`${provider} Base URL 未配置`);
 
+  const safeParameters = gatewayParameters(taskType, parameters);
   const controller = new AbortController();
-  const timeoutHandle = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutHandle = setTimeout(() => controller.abort(), safeParameters.timeoutMs);
   let response;
   try {
     response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -171,11 +300,11 @@ async function callRealModel({
       },
       body: JSON.stringify({
         model: route.modelName || defaultModelForProvider(provider),
-        temperature: taskType === "风险审核" ? 0.2 : 0.75,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        temperature: safeParameters.temperature,
+        max_tokens: safeParameters.maxTokens,
         messages: [
           { role: "system", content: systemContext || systemPromptForTask(taskType) },
-          { role: "user", content: userPromptForTask(taskType, input) }
+          { role: "user", content: typeof userPrompt === "string" ? userPrompt : userPromptForTask(taskType, input) }
         ],
         response_format: { type: "json_object" }
       }),
@@ -183,20 +312,100 @@ async function callRealModel({
     });
   } catch (error) {
     if (error.name === "AbortError") {
-      throw new Error(`${provider} 模型调用超时（超过 ${REQUEST_TIMEOUT_MS / 1000} 秒）`);
+      throw new Error(`${provider} 模型调用超时（超过 ${safeParameters.timeoutMs / 1000} 秒）`);
     }
     throw error;
   } finally {
     clearTimeout(timeoutHandle);
   }
 
-  const payload = await response.json().catch(() => ({}));
+  const decodedPayload = await response.json().catch(() => ({}));
+  const payload = decodedPayload && typeof decodedPayload === "object" && !Array.isArray(decodedPayload)
+    ? decodedPayload
+    : {};
   if (!response.ok) {
-    throw new Error(payload.error?.message || `${response.status} ${response.statusText}`);
+    const error = new Error(payload.error?.message || `${response.status} ${response.statusText}`);
+    if (Number.isInteger(response.status) && response.status >= 400 && response.status <= 599) {
+      error.statusCode = response.status;
+    }
+    throw error;
   }
   const content = payload.choices?.[0]?.message?.content;
-  if (!content) throw new Error("模型没有返回内容");
-  return { output: parseJsonObject(content), usage: payload.usage };
+  if (!content) {
+    throw completedProviderResponseError(
+      new Error("模型没有返回内容"),
+      { route, input, usage: payload.usage, cost: payload.cost }
+    );
+  }
+  const boundedContent = String(content).slice(0, 12000);
+  if (!parseOutput) {
+    return { output: boundedContent, usage: payload.usage, cost: safeNonNegativeNumber(payload.cost) };
+  }
+  try {
+    return {
+      output: parseJsonObject(boundedContent),
+      usage: payload.usage,
+      cost: safeNonNegativeNumber(payload.cost)
+    };
+  } catch (error) {
+    throw completedProviderResponseError(error, {
+      route,
+      input,
+      usage: payload.usage,
+      cost: payload.cost
+    });
+  }
+}
+
+function completedProviderResponseError(error, { route, input, usage, cost }) {
+  const safeUsage = sanitizeUsage(usage);
+  const reportedTokens = totalTokenUsage(safeUsage);
+  const unitCost = safeNonNegativeNumber(route?.unitCost);
+  const reportedCost = safeNonNegativeNumber(cost)
+    ?? safeNonNegativeNumber(safeUsage.cost)
+    ?? costForTokens(reportedTokens, unitCost);
+  const estimatedTokens = reportedTokens === null
+    ? estimateTokens(typeof input === "string" ? input : JSON.stringify(input))
+    : null;
+  const estimatedCost = reportedCost === null
+    ? costForTokens(reportedTokens ?? estimatedTokens, unitCost ?? DEFAULT_ESTIMATED_UNIT_COST)
+    : null;
+  const hasReportedUsage = Object.keys(safeUsage).length > 0;
+  const pricingStatus = reportedCost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
+  const attemptResponse = {
+    ...(hasReportedUsage ? { usage: safeUsage } : {}),
+    ...(reportedCost !== null ? { cost: reportedCost } : {}),
+    ...(!hasReportedUsage && reportedCost === null ? { usageStatus: "unreported" } : {}),
+    pricingStatus,
+    ...(estimatedTokens !== null ? { estimatedTokens } : {}),
+    ...(estimatedCost !== null ? { estimatedCost } : {})
+  };
+  Object.defineProperties(error, {
+    recordModelAttempt: { value: true, enumerable: false, writable: true, configurable: true },
+    attemptResponse: { value: attemptResponse, enumerable: false, writable: true, configurable: true },
+    executedModel: { value: route, enumerable: false, writable: true, configurable: true }
+  });
+  return error;
+}
+
+function gatewayParameters(taskType, parameters = {}) {
+  const supplied = parameters && typeof parameters === "object" ? parameters : {};
+  const defaultTemperature = taskType === "风险审核" ? 0.2 : 0.75;
+  const temperature = Number.isFinite(supplied.temperature)
+    && supplied.temperature >= 0 && supplied.temperature <= 2
+    ? supplied.temperature
+    : defaultTemperature;
+  const maxTokens = Number.isInteger(supplied.maxTokens) && supplied.maxTokens > 0
+    ? Math.min(supplied.maxTokens, 16000)
+    : MAX_OUTPUT_TOKENS;
+  const timeoutMs = Number.isInteger(supplied.timeoutMs) && supplied.timeoutMs >= 1000
+    ? Math.min(supplied.timeoutMs, 120000)
+    : REQUEST_TIMEOUT_MS;
+  return { temperature, maxTokens, timeoutMs };
 }
 
 function systemPromptForTask(taskType) {
@@ -265,7 +474,11 @@ function parseJsonObject(text) {
     return JSON.parse(raw);
   } catch {
     const match = raw.match(/\{[\s\S]*\}/);
-    if (match) return JSON.parse(match[0]);
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {}
+    }
     throw new Error("模型返回不是有效 JSON");
   }
 }
@@ -323,14 +536,40 @@ function isProviderKeyConfigured(provider) {
 }
 
 function costLogFromResult(projectId, result) {
+  const usageStatus = result.usage?.usageStatus === "unreported" ? "unreported" : "reported";
+  const hasReportedTokens = Object.hasOwn(result.usage || {}, "reportedTokens");
+  const hasReportedCost = Object.hasOwn(result.usage || {}, "reportedCost");
+  const tokens = usageStatus === "reported"
+    ? hasReportedTokens
+      ? safeNonNegativeNumber(result.usage?.reportedTokens)
+      : safeNonNegativeNumber(result.usage?.tokens)
+    : null;
+  const cost = usageStatus === "reported"
+    ? hasReportedCost
+      ? safeNonNegativeNumber(result.usage?.reportedCost)
+      : safeNonNegativeNumber(result.usage?.cost)
+    : null;
+  const estimatedTokens = safeNonNegativeNumber(result.usage?.estimatedTokens)
+    ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.tokens) : null);
+  const estimatedCost = safeNonNegativeNumber(result.usage?.estimatedCost)
+    ?? (usageStatus === "unreported" ? safeNonNegativeNumber(result.usage?.cost) : null);
+  const pricingStatus = cost !== null
+    ? "reported"
+    : estimatedCost !== null
+      ? "estimated"
+      : "unreported";
   return {
     id: id("cost"),
     projectId,
     taskType: result.route.taskType,
     modelName: result.route.modelName,
     provider: result.route.provider,
-    tokens: result.usage.tokens,
-    cost: result.usage.cost,
+    tokens,
+    cost,
+    usageStatus,
+    pricingStatus,
+    estimatedTokens,
+    estimatedCost,
     createdAt: new Date().toISOString()
   };
 }
@@ -475,6 +714,7 @@ module.exports = {
   buildModelResult,
   callRealModel,
   costLogFromResult,
+  providerResponseFromResult,
   providerRuntimeStatus,
   routeFor,
   runModel,

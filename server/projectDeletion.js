@@ -8,8 +8,10 @@ const PROJECT_COLLECTIONS = [
   "knowledgeBase", "topics", "contentItems", "leads", "assets", "sourceDocuments",
   "pendingKnowledgeItems", "materialPacks", "reviewRecords", "exceptionTasks", "agents",
   "jobs", "ingestKeys", "workflows", "workflowRuns", "metricSnapshots", "publishRecords",
+  "characterReferenceCleanupTasks",
   "retroReports"
 ];
+const MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS = 5;
 
 function safeProjectId(value) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -55,11 +57,52 @@ function finalizeProjectAssetCleanup(plan) {
   fs.rmSync(plan.stagedPath, { recursive: true, force: true });
 }
 
+function projectAssetCleanupRetryRecord(plan) {
+  return {
+    id: `asset_cleanup_${crypto.randomUUID()}`,
+    projectId: safeProjectId(plan.projectId),
+    stagedName: safeProjectId(plan.stagedName),
+    status: "pending",
+    attempts: 0,
+    maxAttempts: MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+    error: "project asset cleanup failed",
+    createdAt: new Date().toISOString()
+  };
+}
+
+function finalizeProjectAssetCleanupDurably(plan, dependencies = {}) {
+  const remove = dependencies.remove || (() => finalizeProjectAssetCleanup(plan));
+  try {
+    remove(plan.stagedPath, plan);
+    return { pending: false, retryRecord: null };
+  } catch (cleanupError) {
+    const retryRecord = projectAssetCleanupRetryRecord(plan);
+    if (typeof dependencies.persistRetry !== "function") {
+      throw new AggregateError(
+        [cleanupError],
+        "Project asset cleanup failed and retry record could not be persisted"
+      );
+    }
+    try {
+      dependencies.persistRetry(retryRecord);
+    } catch (persistenceError) {
+      throw new AggregateError(
+        [cleanupError, persistenceError],
+        "Project asset cleanup failed and retry record could not be persisted"
+      );
+    }
+    return { pending: true, retryRecord };
+  }
+}
+
 function retryPendingProjectAssetCleanups(tasks) {
   const stagingRoot = path.resolve(config.dataDir, "assets", ".project-deletion-staging");
   return (Array.isArray(tasks) ? tasks : [])
     .filter((task) => task?.status === "pending")
     .map((task) => {
+      if (Number(task.attempts || 0) >= MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS) {
+        return { id: task.id, ok: false, exhausted: true, error: "project asset cleanup retry limit reached" };
+      }
       try {
         const stagedName = safeProjectId(task.stagedName);
         const stagedPath = path.resolve(stagingRoot, stagedName);
@@ -69,10 +112,69 @@ function retryPendingProjectAssetCleanups(tasks) {
         }
         fs.rmSync(stagedPath, { recursive: true, force: true });
         return { id: task.id, ok: true, error: "" };
-      } catch (error) {
-        return { id: task.id, ok: false, error: String(error.message || "asset cleanup retry failed").slice(0, 300) };
+      } catch {
+        return {
+          id: task.id,
+          ok: false,
+          exhausted: Number(task.attempts || 0) + 1 >= MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+          error: "project asset cleanup retry failed"
+        };
       }
     });
+}
+
+function explicitlyOwnedByOtherProject(item, projectId) {
+  return typeof item?.projectId === "string" && item.projectId && item.projectId !== projectId;
+}
+
+function removeM3ProjectData(db, projectId, accountIds) {
+  const videoProjectIds = new Set((db.videoProjects || [])
+    .filter((item) => item?.projectId === projectId)
+    .map((item) => item.id));
+  const storyboardIds = new Set((db.storyboards || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId)
+      && videoProjectIds.has(item?.videoProjectId))
+    .map((item) => item.id));
+  const shotIds = new Set((db.shots || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId)
+      && (videoProjectIds.has(item?.videoProjectId) || storyboardIds.has(item?.storyboardId)))
+    .map((item) => item.id));
+  const shotVersionIds = new Set((db.shotVersions || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId) && shotIds.has(item?.shotId))
+    .map((item) => item.id));
+
+  const ownedM3Item = (item) => {
+    if (explicitlyOwnedByOtherProject(item, projectId)) return false;
+    return item?.projectId === projectId
+      || accountIds.has(item?.platformAccountId)
+      || videoProjectIds.has(item?.videoProjectId)
+      || storyboardIds.has(item?.storyboardId)
+      || shotIds.has(item?.shotId)
+      || shotVersionIds.has(item?.shotVersionId);
+  };
+  const ownedM3Job = (job) => {
+    const scopes = [job, job?.snapshot, job?.context, job?.payload?.context]
+      .filter((item) => item && typeof item === "object" && !Array.isArray(item));
+    if (scopes.some((item) => explicitlyOwnedByOtherProject(item, projectId))) return false;
+    return scopes.some((item) => ownedM3Item(item) || item.projectId === projectId
+      || videoProjectIds.has(item.videoProjectId)
+      || storyboardIds.has(item.storyboardId)
+      || shotIds.has(item.shotId)
+      || shotVersionIds.has(item.shotVersionId));
+  };
+
+  db.videoProjects = (db.videoProjects || []).filter((item) => !videoProjectIds.has(item.id));
+  db.scriptVersions = (db.scriptVersions || []).filter((item) => !ownedM3Item(item));
+  db.storyboards = (db.storyboards || []).filter((item) => !storyboardIds.has(item.id));
+  db.shots = (db.shots || []).filter((item) => !shotIds.has(item.id));
+  db.shotVersions = (db.shotVersions || []).filter((item) => !shotVersionIds.has(item.id));
+  for (const key of [
+    "assetCandidates", "assetConfirmations", "assetRequirements", "storyboardReviews",
+    "storyboardReviewPolicies"
+  ]) {
+    db[key] = (db[key] || []).filter((item) => !ownedM3Item(item));
+  }
+  db.jobs = (db.jobs || []).filter((job) => !ownedM3Job(job));
 }
 
 function cascadeProjectData(db, projectId) {
@@ -83,6 +185,7 @@ function cascadeProjectData(db, projectId) {
   const characterIds = new Set((db.characters || [])
     .filter((item) => item.projectId === projectId).map((item) => item.id));
 
+  removeM3ProjectData(db, projectId, accountIds);
   db.projects = (db.projects || []).filter((item) => item.id !== projectId);
   for (const key of PROJECT_COLLECTIONS) {
     db[key] = (db[key] || []).filter((item) => item.projectId !== projectId);
@@ -103,6 +206,8 @@ module.exports = {
   cascadeProjectData,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
+  finalizeProjectAssetCleanupDurably,
+  MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
   projectAssetRoot,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup

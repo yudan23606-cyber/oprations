@@ -24,6 +24,12 @@ export const state = {
   workflowCharactersBySelection: {},
   characterDetails: {},
   characterGrantDirectoriesByProject: {},
+  videoProjectsByProject: {},
+  videoProjectDetails: {},
+  scriptsByVideo: {},
+  storyboardsByVideo: {},
+  shotWorkspaces: {},
+  storyboardReviewPoliciesByAccount: {},
   projectMembers: [],
   users: [],
   knowledgeBase: [],
@@ -108,7 +114,10 @@ async function request(path, options = {}) {
       setToken("");
       session.connected = false;
     }
-    throw new Error(payload.error || `${response.status} ${response.statusText}`);
+    const error = new Error(payload.error || `${response.status} ${response.statusText}`);
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
   }
   return payload;
 }
@@ -124,6 +133,7 @@ export async function logout() {
     if (token()) await request("/api/auth/logout", { method: "POST" });
   } finally {
     resetCharacterSessionData();
+    resetVideoPlanningSessionData();
     setToken("");
     session.connected = false;
   }
@@ -132,6 +142,7 @@ export async function logout() {
 export async function loadBootstrap() {
   const payload = await request("/api/bootstrap");
   resetCharacterSessionData();
+  resetVideoPlanningSessionData();
   Object.assign(state, {
     user: payload.user,
     projects: payload.projects || [],
@@ -141,6 +152,12 @@ export async function loadBootstrap() {
     workflowCharactersBySelection: {},
     characterDetails: {},
     characterGrantDirectoriesByProject: {},
+    videoProjectsByProject: {},
+    videoProjectDetails: {},
+    scriptsByVideo: {},
+    storyboardsByVideo: {},
+    shotWorkspaces: {},
+    storyboardReviewPoliciesByAccount: {},
     projectMembers: payload.projectMembers || [],
     users: payload.users || [],
     knowledgeBase: payload.knowledgeBase || [],
@@ -181,6 +198,7 @@ export function currentProject() {
 }
 
 export function setCurrentProject(projectId) {
+  if (ui.projectId !== projectId) videoProjectGeneration += 1;
   ui.projectId = projectId;
   saveUiPrefs();
 }
@@ -225,6 +243,302 @@ export const api = {
   patch: (path, body) => request(path, { method: "PATCH", body: JSON.stringify(body || {}) }),
   delete: (path) => request(path, { method: "DELETE" })
 };
+
+export const videoProjectListLoads = new Map();
+export const videoProjectDetailLoads = new Map();
+export const videoScriptLoads = new Map();
+export const storyboardLoads = new Map();
+export const shotWorkspaceLoads = new Map();
+export const storyboardPolicyLoads = new Map();
+const videoProjectListEpochs = new Map();
+const videoProjectDetailEpochs = new Map();
+const videoScriptEpochs = new Map();
+const storyboardEpochs = new Map();
+const shotWorkspaceEpochs = new Map();
+const storyboardPolicyEpochs = new Map();
+let videoSessionGeneration = 0;
+let videoProjectGeneration = 0;
+
+export function getVideoPlanningGeneration() {
+  return Object.freeze({
+    session: videoSessionGeneration,
+    project: videoProjectGeneration,
+    projectId: ui.projectId
+  });
+}
+
+function videoKey(projectId, videoProjectId) {
+  return JSON.stringify([projectId, videoProjectId]);
+}
+
+function shotKey(projectId, videoProjectId, shotId) {
+  return JSON.stringify([projectId, videoProjectId, shotId]);
+}
+
+function accountKey(projectId, accountId) {
+  return JSON.stringify([projectId, accountId]);
+}
+
+function currentVideoGeneration(projectId) {
+  return {
+    session: videoSessionGeneration,
+    project: videoProjectGeneration,
+    projectId
+  };
+}
+
+function isCurrentVideoGeneration(snapshot) {
+  return snapshot.session === videoSessionGeneration
+    && snapshot.project === videoProjectGeneration
+    && ui.projectId === snapshot.projectId;
+}
+
+function resetVideoPlanningSessionData() {
+  videoSessionGeneration += 1;
+  videoProjectGeneration += 1;
+  state.videoProjectsByProject = {};
+  state.videoProjectDetails = {};
+  state.scriptsByVideo = {};
+  state.storyboardsByVideo = {};
+  state.shotWorkspaces = {};
+  state.storyboardReviewPoliciesByAccount = {};
+  videoProjectListLoads.clear();
+  videoProjectDetailLoads.clear();
+  videoScriptLoads.clear();
+  storyboardLoads.clear();
+  shotWorkspaceLoads.clear();
+  storyboardPolicyLoads.clear();
+  videoProjectListEpochs.clear();
+  videoProjectDetailEpochs.clear();
+  videoScriptEpochs.clear();
+  storyboardEpochs.clear();
+  shotWorkspaceEpochs.clear();
+  storyboardPolicyEpochs.clear();
+}
+
+function currentScopeEpoch(epochs, key) {
+  return epochs.get(key) || 0;
+}
+
+function retireScope(inFlight, epochs, key) {
+  epochs.set(key, currentScopeEpoch(epochs, key) + 1);
+  inFlight.delete(key);
+}
+
+function retireMatchingScopes(inFlight, epochs, matches) {
+  const keys = new Set([...inFlight.keys(), ...epochs.keys()]);
+  for (const key of keys) if (matches(key)) retireScope(inFlight, epochs, key);
+}
+
+function scopedLoad({ cache, inFlight, epochs, key, projectId, force, load, commit }) {
+  const epoch = currentScopeEpoch(epochs, key);
+  const current = inFlight.get(key);
+  if (current?.generation.session === videoSessionGeneration
+    && current.generation.project === videoProjectGeneration
+    && current.epoch === epoch) return current.promise;
+  if (!force && Object.hasOwn(cache, key)) return Promise.resolve(cache[key]);
+
+  const generation = currentVideoGeneration(projectId);
+  const entry = { generation, epoch, promise: null };
+  const promise = Promise.resolve().then(load).then((value) => {
+    if (isCurrentVideoGeneration(generation)
+      && currentScopeEpoch(epochs, key) === epoch
+      && inFlight.get(key) === entry) commit(value);
+    return value;
+  }).finally(() => {
+    if (inFlight.get(key) === entry) inFlight.delete(key);
+  });
+  entry.promise = promise;
+  inFlight.set(key, entry);
+  return promise;
+}
+
+export function loadVideoProjects(projectId, { get = api.get, force = false } = {}) {
+  if (!projectId) return Promise.reject(new Error("projectId is required"));
+  return scopedLoad({
+    cache: state.videoProjectsByProject,
+    inFlight: videoProjectListLoads,
+    epochs: videoProjectListEpochs,
+    key: projectId,
+    projectId,
+    force,
+    load: async () => (await get(`/api/projects/${projectId}/video-projects`)).items || [],
+    commit: (items) => { state.videoProjectsByProject[projectId] = items; }
+  });
+}
+
+export function loadVideoProjectDetail(projectId, videoProjectId, { get = api.get, force = false } = {}) {
+  if (!projectId || !videoProjectId) return Promise.reject(new Error("projectId and videoProjectId are required"));
+  const key = videoKey(projectId, videoProjectId);
+  return scopedLoad({
+    cache: state.videoProjectDetails,
+    inFlight: videoProjectDetailLoads,
+    epochs: videoProjectDetailEpochs,
+    key,
+    projectId,
+    force,
+    load: async () => (await get(`/api/projects/${projectId}/video-projects/${videoProjectId}`)).item,
+    commit: (item) => { state.videoProjectDetails[key] = item; }
+  });
+}
+
+export function loadVideoScripts(projectId, videoProjectId, { get = api.get, force = false } = {}) {
+  if (!projectId || !videoProjectId) return Promise.reject(new Error("projectId and videoProjectId are required"));
+  const key = videoKey(projectId, videoProjectId);
+  return scopedLoad({
+    cache: state.scriptsByVideo,
+    inFlight: videoScriptLoads,
+    epochs: videoScriptEpochs,
+    key,
+    projectId,
+    force,
+    load: async () => (await get(`/api/projects/${projectId}/video-projects/${videoProjectId}/scripts`)).items || [],
+    commit: (items) => { state.scriptsByVideo[key] = items; }
+  });
+}
+
+export function loadStoryboard(projectId, videoProjectId, { get = api.get, force = false } = {}) {
+  if (!projectId || !videoProjectId) return Promise.reject(new Error("projectId and videoProjectId are required"));
+  const key = videoKey(projectId, videoProjectId);
+  return scopedLoad({
+    cache: state.storyboardsByVideo,
+    inFlight: storyboardLoads,
+    epochs: storyboardEpochs,
+    key,
+    projectId,
+    force,
+    load: async () => (await get(`/api/projects/${projectId}/video-projects/${videoProjectId}/storyboard`)).item,
+    commit: (item) => { state.storyboardsByVideo[key] = item; }
+  });
+}
+
+export function loadShotWorkspace(projectId, videoProjectId, shotId, { get = api.get, force = false } = {}) {
+  if (!projectId || !videoProjectId || !shotId) {
+    return Promise.reject(new Error("projectId, videoProjectId and shotId are required"));
+  }
+  const key = shotKey(projectId, videoProjectId, shotId);
+  const query = `?videoProjectId=${encodeURIComponent(videoProjectId)}`;
+  return scopedLoad({
+    cache: state.shotWorkspaces,
+    inFlight: shotWorkspaceLoads,
+    epochs: shotWorkspaceEpochs,
+    key,
+    projectId,
+    force,
+    load: async () => {
+      const base = `/api/projects/${projectId}/shots/${shotId}`;
+      const [versions, candidates, requirements] = await Promise.all([
+        get(`${base}/versions${query}`),
+        get(`${base}/asset-candidates${query}`),
+        get(`${base}/asset-requirements${query}`)
+      ]);
+      return {
+        versions: versions.items || [],
+        candidates: candidates.items || [],
+        requirements: requirements.items || []
+      };
+    },
+    commit: (bundle) => { state.shotWorkspaces[key] = bundle; }
+  });
+}
+
+export function loadStoryboardReviewPolicy(projectId, accountId, { get = api.get, force = false } = {}) {
+  if (!projectId || !accountId) return Promise.reject(new Error("projectId and accountId are required"));
+  const key = accountKey(projectId, accountId);
+  return scopedLoad({
+    cache: state.storyboardReviewPoliciesByAccount,
+    inFlight: storyboardPolicyLoads,
+    epochs: storyboardPolicyEpochs,
+    key,
+    projectId,
+    force,
+    load: async () => (await get(`/api/projects/${projectId}/accounts/${accountId}/storyboard-review-policy`)).item,
+    commit: (item) => { state.storyboardReviewPoliciesByAccount[key] = item; }
+  });
+}
+
+export function invalidateVideoPlanningScope({
+  projectId,
+  videoProjectId = "",
+  shotId = "",
+  scripts = false,
+  allShots = false,
+  storyboard = true,
+  detail = true,
+  list = true
+}) {
+  if (!projectId) return;
+  if (list) {
+    delete state.videoProjectsByProject[projectId];
+    retireScope(videoProjectListLoads, videoProjectListEpochs, projectId);
+  }
+  if (!videoProjectId) {
+    for (const key of Object.keys(state.videoProjectDetails)) {
+      if (JSON.parse(key)[0] === projectId) delete state.videoProjectDetails[key];
+    }
+    for (const bucket of [state.scriptsByVideo, state.storyboardsByVideo, state.shotWorkspaces]) {
+      for (const key of Object.keys(bucket)) if (JSON.parse(key)[0] === projectId) delete bucket[key];
+    }
+    const belongsToProject = (key) => JSON.parse(key)[0] === projectId;
+    retireMatchingScopes(videoProjectDetailLoads, videoProjectDetailEpochs, belongsToProject);
+    retireMatchingScopes(videoScriptLoads, videoScriptEpochs, belongsToProject);
+    retireMatchingScopes(storyboardLoads, storyboardEpochs, belongsToProject);
+    retireMatchingScopes(shotWorkspaceLoads, shotWorkspaceEpochs, belongsToProject);
+    return;
+  }
+  const key = videoKey(projectId, videoProjectId);
+  if (detail) {
+    delete state.videoProjectDetails[key];
+    retireScope(videoProjectDetailLoads, videoProjectDetailEpochs, key);
+  }
+  if (scripts) {
+    delete state.scriptsByVideo[key];
+    retireScope(videoScriptLoads, videoScriptEpochs, key);
+  }
+  if (storyboard) {
+    delete state.storyboardsByVideo[key];
+    retireScope(storyboardLoads, storyboardEpochs, key);
+  }
+  if (shotId) {
+    const workspaceKey = shotKey(projectId, videoProjectId, shotId);
+    delete state.shotWorkspaces[workspaceKey];
+    retireScope(shotWorkspaceLoads, shotWorkspaceEpochs, workspaceKey);
+  }
+  else if (allShots) {
+    for (const workspaceKey of Object.keys(state.shotWorkspaces)) {
+      const [candidateProjectId, candidateVideoProjectId] = JSON.parse(workspaceKey);
+      if (candidateProjectId === projectId && candidateVideoProjectId === videoProjectId) {
+        delete state.shotWorkspaces[workspaceKey];
+      }
+    }
+    retireMatchingScopes(shotWorkspaceLoads, shotWorkspaceEpochs, (workspaceKey) => {
+      const [candidateProjectId, candidateVideoProjectId] = JSON.parse(workspaceKey);
+      return candidateProjectId === projectId && candidateVideoProjectId === videoProjectId;
+    });
+  }
+}
+
+export function invalidateStoryboardReviewPolicy(projectId, accountId) {
+  const key = accountKey(projectId, accountId);
+  delete state.storyboardReviewPoliciesByAccount[key];
+  retireScope(storyboardPolicyLoads, storyboardPolicyEpochs, key);
+}
+
+export function getVideoProjectCacheKey(projectId, videoProjectId) {
+  return videoKey(projectId, videoProjectId);
+}
+
+export function getShotWorkspaceCacheKey(projectId, videoProjectId, shotId) {
+  return shotKey(projectId, videoProjectId, shotId);
+}
+
+export function getStoryboardPolicyCacheKey(projectId, accountId) {
+  return accountKey(projectId, accountId);
+}
+
+export function isConflictError(error) {
+  return Number(error?.status) === 409;
+}
 
 export const characterLoadsByProject = new Map();
 export const characterDetailLoads = new Map();

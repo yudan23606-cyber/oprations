@@ -3,11 +3,20 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+const { defaultDatabase } = require("./db");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
-const SECRET_SENTINEL = "m2-smoke-secret-never-persist";
-const REFERENCE_BYTES = Buffer.from("m2-smoke-reference-bytes");
+const CLEANUP_RETRY_FILE = "smoke-cleanup-retry.json";
+const CLEANUP_MAX_ATTEMPTS = 5;
+const STORYBOARD_NODE_TYPES = [
+  "video_script", "storyboard_generate", "shot_prompt_generate",
+  "shot_route", "asset_rank", "storyboard_review"
+];
+const VISUAL_ROUTES = [
+  "ai_video", "project_asset", "screen_recording", "image",
+  "ui_demo", "text_animation", "chart", "avatar"
+];
 
 async function availablePort() {
   return new Promise((resolve, reject) => {
@@ -20,8 +29,12 @@ async function availablePort() {
   });
 }
 
+function childHasExited(child) {
+  return !child || child.exitCode != null || child.signalCode != null;
+}
+
 async function waitForServer(baseUrl, child, childFailure = () => null) {
-  for (let attempt = 0; attempt < 160; attempt += 1) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     if (childFailure()) throw childFailure();
     if (childHasExited(child)) {
       throw new Error(`isolated server exited with ${child.exitCode ?? child.signalCode}`);
@@ -33,10 +46,6 @@ async function waitForServer(baseUrl, child, childFailure = () => null) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error("isolated server did not become ready");
-}
-
-function childHasExited(child) {
-  return !child || child.exitCode != null || child.signalCode != null;
 }
 
 async function waitForChildExit(child, timeoutMs) {
@@ -60,43 +69,224 @@ async function stopServer(child, {
   forceTimeoutMs = 2000,
   startupFailed = false
 } = {}) {
-  if (startupFailed || childHasExited(child)) return;
+  if (childHasExited(child)) return;
+  if (startupFailed && !(Number.isSafeInteger(child?.pid) && child.pid > 0)) return;
   child.kill("SIGTERM");
   if (await waitForChildExit(child, gracefulTimeoutMs)) return;
-
   child.kill("SIGKILL");
   if (await waitForChildExit(child, forceTimeoutMs)) return;
   throw new Error("isolated server did not exit after forced termination");
 }
 
-async function cleanupIsolatedSmoke({ child, dataDir, primaryError = null, startupFailed = false }) {
+function writeCleanupRetry(dataDir, stage, { processId = null } = {}) {
+  const retryPath = path.join(dataDir, CLEANUP_RETRY_FILE);
+  let previous = {};
+  try { previous = JSON.parse(fs.readFileSync(retryPath, "utf8")); } catch {}
+  const attempts = Math.min(
+    CLEANUP_MAX_ATTEMPTS,
+    (Number.isSafeInteger(previous.attempts) && previous.attempts >= 0 ? previous.attempts : 0) + 1
+  );
+  const retry = {
+    status: attempts >= CLEANUP_MAX_ATTEMPTS ? "failed" : "pending",
+    attempts,
+    maxAttempts: CLEANUP_MAX_ATTEMPTS,
+    stage,
+    ...(Number.isSafeInteger(processId) && processId > 0 ? { processId } : {}),
+    error: "Temporary smoke cleanup failed safely.",
+    updatedAt: new Date().toISOString()
+  };
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(retryPath, JSON.stringify(retry, null, 2));
+  return retry;
+}
+
+function sanitizedCleanupError(error, dataDir) {
+  const message = error instanceof Error ? error.message : String(error || "cleanup failed");
+  const withoutDataDir = dataDir ? message.replaceAll(dataDir, "[data-dir]") : message;
+  return new Error(withoutDataDir.replace(/(?:[a-z]:[\\/]|\/)(?:[^\s:]+[\\/])+[^\s:]*/gi, "[path]"));
+}
+
+async function cleanupIsolatedSmoke({
+  child,
+  dataDir,
+  primaryError = null,
+  startupFailed = false,
+  removeDataDir = (target) => fs.rmSync(target, { recursive: true, force: true })
+}) {
   const cleanupErrors = [];
+  let terminationConfirmed = childHasExited(child)
+    || !(Number.isSafeInteger(child?.pid) && child.pid > 0);
   try {
     await stopServer(child, { startupFailed });
+    terminationConfirmed = childHasExited(child)
+      || !(Number.isSafeInteger(child?.pid) && child.pid > 0);
   } catch (error) {
-    cleanupErrors.push(error);
-  }
-
-  if (dataDir) {
-    try {
-      fs.rmSync(dataDir, { recursive: true, force: true });
-      assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
-    } catch (error) {
-      cleanupErrors.push(error);
+    cleanupErrors.push(sanitizedCleanupError(error, dataDir));
+    terminationConfirmed = childHasExited(child);
+    if (!terminationConfirmed && dataDir) {
+      try {
+        writeCleanupRetry(dataDir, "stop-server", { processId: child?.pid });
+      } catch {
+        cleanupErrors.push(new Error("Temporary smoke shutdown retry persistence failed safely."));
+      }
     }
   }
-
+  if (dataDir && terminationConfirmed) {
+    try {
+      removeDataDir(dataDir);
+      assert.equal(fs.existsSync(dataDir), false, "temporary DATA_DIR must be removed");
+    } catch {
+      try {
+        writeCleanupRetry(dataDir, "remove-data-dir");
+        cleanupErrors.push(new Error("Temporary smoke cleanup failed; durable retry was recorded."));
+      } catch {
+        cleanupErrors.push(new Error("Temporary smoke cleanup failed and retry persistence failed safely."));
+      }
+    }
+  }
   if (cleanupErrors.length) {
     const errors = [...(primaryError ? [primaryError] : []), ...cleanupErrors];
-    const detail = errors.map((error) => error.message).join("\ncleanup error: ");
-    throw new AggregateError(errors, detail);
+    throw new AggregateError(errors, errors.map((error) => error.message).join("\ncleanup error: "));
   }
   if (primaryError) throw primaryError;
 }
 
+function nodeConfig(primaryModelId, fallbackModelId) {
+  return Object.fromEntries(STORYBOARD_NODE_TYPES.map((nodeType) => [nodeType, {
+    primaryModelId, fallbackModelId, retryCount: 0, timeoutMs: 30000
+  }]));
+}
+
+function prepareM3SmokeDatabase(dataDir) {
+  const db = defaultDatabase();
+  const admin = db.users[0];
+  const now = new Date().toISOString();
+  const seed = {
+    ownerProjectId: "smoke_role_owner",
+    consumerProjectId: "smoke_wetland_project",
+    ownerAccountId: "smoke_owner_account",
+    consumerAccountId: "smoke_consumer_account",
+    primaryCharacterId: "smoke_wetland_host",
+    supportingCharacterId: "smoke_ecology_researcher",
+    primaryGrantId: "smoke_primary_grant",
+    supportingGrantId: "smoke_supporting_grant",
+    factSourceId: "smoke_tide_fact",
+    workflowId: "smoke_storyboard_workflow"
+  };
+  db.projects.push({
+    id: seed.ownerProjectId, name: "湿地角色资产项目", type: "文旅", ownerId: admin.id,
+    status: "active", createdAt: now
+  }, {
+    id: seed.consumerProjectId, name: "海岸湿地夜游项目", type: "文旅", ownerId: admin.id,
+    description: "面向家庭游客的海岸湿地夜间自然观察导览。",
+    targetUsers: "希望了解潮汐生态的家庭游客",
+    brandTone: "自然、可信、清晰", forbiddenWords: "虚构物种、夸大安全承诺",
+    status: "active", createdAt: now
+  });
+  db.projectMembers.push({
+    id: "smoke_owner_member", projectId: seed.ownerProjectId, userId: admin.id,
+    role: "项目负责人", permissions: ["project:admin", "model:use"], createdAt: now
+  }, {
+    id: "smoke_consumer_member", projectId: seed.consumerProjectId, userId: admin.id,
+    role: "项目负责人", permissions: ["project:admin", "model:use"], createdAt: now
+  });
+  db.platformAccounts.push({
+    id: seed.ownerAccountId, projectId: seed.ownerProjectId, platform: "douyin",
+    accountName: "湿地角色账号", contentTypes: ["short_video"], status: "active",
+    operatorUserIds: [admin.id], createdAt: now, updatedAt: now
+  }, {
+    id: seed.consumerAccountId, projectId: seed.consumerProjectId, platform: "douyin",
+    accountName: "海岸湿地夜游账号", contentTypes: ["short_video"], status: "active",
+    operatorUserIds: [admin.id], createdAt: now, updatedAt: now
+  });
+  db.characterPromptVersions.push({
+    id: "smoke_primary_prompt_v1", characterId: seed.primaryCharacterId, version: 1,
+    prompt: "你是湿地夜游主持人，用清晰短句解释潮汐生态，不虚构观察结果。",
+    createdBy: admin.id, createdAt: now
+  }, {
+    id: "smoke_support_prompt_v1", characterId: seed.supportingCharacterId, version: 1,
+    prompt: "你是生态研究员，只引用项目事实来源，表达严谨而易懂。",
+    createdBy: admin.id, createdAt: now
+  });
+  db.characters.push({
+    id: seed.primaryCharacterId, projectId: seed.ownerProjectId, ownerAccountId: seed.ownerAccountId,
+    name: "潮汐向导小岚", type: "human", status: "active",
+    currentPromptVersionId: "smoke_primary_prompt_v1", visualIdentity: { style: "自然纪实" },
+    voiceConfig: { style: "温和" }, prohibitedExpressions: ["承诺一定看到珍稀动物"],
+    knowledgeRules: ["以消费项目事实为准"], createdBy: admin.id, createdAt: now, updatedAt: now
+  }, {
+    id: seed.supportingCharacterId, projectId: seed.ownerProjectId, ownerAccountId: seed.ownerAccountId,
+    name: "生态研究员周老师", type: "expert", status: "active",
+    currentPromptVersionId: "smoke_support_prompt_v1", visualIdentity: { style: "户外科普" },
+    voiceConfig: { style: "沉稳" }, prohibitedExpressions: ["编造监测数据"],
+    knowledgeRules: ["必须引用潮汐事实来源"], createdBy: admin.id, createdAt: now, updatedAt: now
+  });
+  db.characterGrants.push(...[
+    [seed.primaryGrantId, seed.primaryCharacterId],
+    [seed.supportingGrantId, seed.supportingCharacterId]
+  ].map(([id, characterId]) => ({
+    id, characterId, ownerProjectId: seed.ownerProjectId,
+    targetProjectId: seed.consumerProjectId, allowedAccountIds: [seed.consumerAccountId],
+    status: "active", startsAt: null, expiresAt: null, revokedAt: null, revokedBy: null,
+    createdBy: admin.id, createdAt: now, updatedAt: now
+  })));
+  db.knowledgeBase.push({
+    id: "smoke_wetland_knowledge", projectId: seed.consumerProjectId, category: "项目事实",
+    title: "夜游观察边界", content: "涨潮前后观察路线会调整；灯光必须避开鸟类休息区。",
+    version: 1, status: "启用", updatedAt: now
+  });
+  db.consumerFactSources = [{
+    id: seed.factSourceId, projectId: seed.consumerProjectId, title: "公开潮汐时刻表",
+    status: "active", version: 1, updatedAt: now
+  }];
+  db.storyboardReviewPolicies.push({
+    id: "smoke_review_policy", projectId: seed.consumerProjectId,
+    platformAccountId: seed.consumerAccountId, policy: "manual", createdBy: admin.id,
+    createdAt: now, updatedBy: admin.id, updatedAt: now
+  });
+  db.workflows.push({
+    id: seed.workflowId, projectId: seed.consumerProjectId, name: "湿地八路由分镜流程",
+    type: "内容生成", purpose: "日常内容运营", runMode: "半自动", status: "active",
+    version: 1, targetPlatforms: ["douyin"], platformAccountIds: [seed.consumerAccountId],
+    platformAccounts: [{
+      accountId: seed.consumerAccountId, platform: "douyin", accountName: "海岸湿地夜游账号",
+      contentType: "short_video"
+    }],
+    characterId: seed.primaryCharacterId,
+    characterSnapshot: {
+      id: seed.primaryCharacterId, name: "潮汐向导小岚", promptVersionId: "smoke_primary_prompt_v1"
+    },
+    nodeAiConfig: nodeConfig(db.aiModels[0].id, db.aiModels[1].id),
+    m3: {
+      enabled: true, platformAccountId: seed.consumerAccountId,
+      primaryCharacterId: seed.primaryCharacterId,
+      targetDurationSeconds: 40, reviewPolicyOverride: "manual"
+    },
+    topicConfig: {}, materialConfig: {}, contentConfig: {}, reviewConfig: {},
+    publishConfig: {}, exceptionConfig: {}, createdBy: admin.id, createdAt: now, updatedAt: now
+  });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, "ops-platform-db.json"), JSON.stringify(db, null, 2));
+  return seed;
+}
+
+async function migrateDataDir(dataDir) {
+  const result = spawnSync(process.execPath, ["server/migrate.js"], {
+    cwd: ROOT_DIR,
+    env: { ...process.env, DATA_DIR: dataDir },
+    encoding: "utf8",
+    timeout: 30000
+  });
+  if (result.error || result.status !== 0) throw new Error("isolated migration failed safely");
+  const payload = JSON.parse(result.stdout);
+  if (payload.ok !== true || typeof payload.backupPath !== "string") {
+    throw new Error("isolated migration result was invalid");
+  }
+  return payload;
+}
+
 function createClient(baseUrl) {
   const jsonPayloads = [];
-
   async function request(method, pathname, token = "", body) {
     const response = await fetch(`${baseUrl}${pathname}`, {
       method,
@@ -111,9 +301,8 @@ function createClient(baseUrl) {
       ? await response.json()
       : Buffer.from(await response.arrayBuffer());
     if (!Buffer.isBuffer(payload)) jsonPayloads.push(payload);
-    return { status: response.status, ok: response.ok, payload, headers: response.headers };
+    return { status: response.status, ok: response.ok, payload };
   }
-
   async function ok(method, pathname, token = "", body) {
     const response = await request(method, pathname, token, body);
     if (!response.ok) {
@@ -121,24 +310,267 @@ function createClient(baseUrl) {
     }
     return response.payload;
   }
-
   return { request, ok, jsonPayloads };
 }
 
-async function pollJob(client, jobId, token) {
-  for (let attempt = 0; attempt < 240; attempt += 1) {
+async function pollStoryboardJob(client, jobId, token) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
     const job = (await client.ok("GET", `/api/jobs/${jobId}`, token)).job;
-    if (job.status === "成功") return job;
-    if (job.status === "失败") throw new Error(`workflow job failed: ${job.error}`);
+    if (["SUCCEEDED", "COMPLETED"].includes(job.status)) return job;
+    if (["FAILED", "CANCELLED"].includes(job.status)) {
+      throw new Error(`storyboard job failed safely: ${job.error || job.status}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error(`workflow job timed out: ${jobId}`);
+  throw new Error(`storyboard job timed out: ${jobId}`);
+}
+
+function shotInput(seed, visualType, expectedRevision) {
+  const label = {
+    ai_video: "潮滩入口的夜色与潮声",
+    project_asset: "项目现有的湿地栈道素材",
+    screen_recording: "潮汐查询步骤录屏需求",
+    image: "盐沼植物科普插图需求",
+    ui_demo: "导览预约界面演示需求",
+    text_animation: "夜游安全边界文字动画",
+    chart: "公开潮汐时刻变化图表",
+    avatar: "生态研究员科普口播"
+  }[visualType];
+  const input = {
+    videoProjectId: seed.videoProjectId,
+    expectedRevision,
+    visualType,
+    durationSeconds: 5,
+    transition: "cut",
+    description: label,
+    scene: `海岸湿地夜游：${label}`,
+    action: `围绕“${label}”进行可信说明`,
+    camera: { shotSize: "medium", angle: "eye_level", movement: "static" },
+    characterBindings: visualType === "ai_video" ? [{
+      role: "primary", characterId: seed.primaryCharacterId
+    }, {
+      role: "researcher", characterId: seed.supportingCharacterId
+    }] : [{ role: "primary", characterId: seed.primaryCharacterId }]
+  };
+  if (["screen_recording", "ui_demo"].includes(visualType)) {
+    input.contentKind = "product_ui";
+    input.requiresProductUi = true;
+  }
+  if (visualType === "text_animation") input.exactText = "灯光避开鸟类休息区";
+  if (visualType === "chart") input.consumerFactSourceId = seed.factSourceId;
+  return input;
+}
+
+function containsAbsolutePath(value) {
+  if (typeof value === "string") {
+    return /(?:^|\s)(?:[a-z]:[\\/]|[/\\]{2}|\/(?:home|tmp|var|users)\/)/i.test(value);
+  }
+  if (Array.isArray(value)) return value.some(containsAbsolutePath);
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, nested]) => /path|bytes|buffer/i.test(key)
+    || containsAbsolutePath(nested));
+}
+
+function assertNoMediaOutput(dataDir, persisted, manifest, jsonPayloads, logs) {
+  const files = fs.readdirSync(dataDir, { recursive: true });
+  assert.equal(files.some((name) => /\.(?:mp4|webm|mov|avi|png|jpe?g|webp|gif|mp3|wav|aac|srt)$/i.test(name)), false);
+  assert.equal(files.some((name) => /ffmpeg|seedance|render|publish/i.test(name)), false);
+  const serialized = JSON.stringify({ persisted, manifest, jsonPayloads });
+  assert.doesNotMatch(serialized, /contentBase64|videoUrl|imageUrl|audioUrl|ffmpegOutput/i);
+  assert.doesNotMatch(logs, /ffmpeg|seedance|spawned media|publishing content/i);
+  assert.equal(containsAbsolutePath(manifest), false);
+}
+
+async function executeM3Lifecycle(client, token, seed, beforeModelJob) {
+  await client.ok(
+    "PATCH",
+    `/api/projects/${seed.consumerProjectId}/accounts/${seed.consumerAccountId}/storyboard-review-policy`,
+    token,
+    { policy: "manual" }
+  );
+  const created = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects`,
+    token,
+    {
+      platformAccountId: seed.consumerAccountId,
+      platform: "douyin", workflowId: seed.workflowId,
+      title: "潮水来临前，夜游湿地该看什么",
+      topic: "用40秒解释海岸湿地夜游如何依据潮汐调整观察路线",
+      aspectRatio: "9:16", targetDurationSeconds: 40,
+      primaryCharacterId: seed.primaryCharacterId
+    }
+  )).item;
+  seed.videoProjectId = created.id;
+  if (typeof beforeModelJob === "function") await beforeModelJob();
+  const scriptJob = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/script/generate`,
+    token,
+    { instructions: { focus: "潮汐生态与夜游观察边界" } }
+  )).job;
+  await pollStoryboardJob(client, scriptJob.id, token);
+  const storyboardJob = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard/generate`,
+    token,
+    {}
+  )).job;
+  await pollStoryboardJob(client, storyboardJob.id, token);
+  let board = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard`,
+    token
+  )).item;
+  assert.equal(board.shots.length, 1);
+  const firstShot = board.shots[0];
+  const edited = (await client.ok(
+    "PATCH",
+    `/api/projects/${seed.consumerProjectId}/shots/${firstShot.id}`,
+    token,
+    {
+      ...shotInput(seed, "ai_video", board.revision),
+      expectedCurrentVersionId: firstShot.currentVersionId
+    }
+  )).item;
+  let revision = board.revision + 1;
+  const originalShotVersion = edited.version;
+  const sourceVersionId = edited.id;
+  for (const visualType of VISUAL_ROUTES.slice(1)) {
+    await client.ok(
+      "POST",
+      `/api/projects/${seed.consumerProjectId}/shots`,
+      token,
+      shotInput(seed, visualType, revision)
+    );
+    revision += 1;
+  }
+  board = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard`,
+    token
+  )).item;
+  assert.equal(board.revision, revision);
+  const regenerate = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/shots/${firstShot.id}/regenerate`,
+    token,
+    { videoProjectId: created.id }
+  )).job;
+  await pollStoryboardJob(client, regenerate.id, token);
+  board = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard`,
+    token
+  )).item;
+  const regenerated = board.shots.find((shot) => shot.id === firstShot.id).currentVersion;
+  const rolledBack = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/shots/${firstShot.id}/rollback`,
+    token,
+    {
+      videoProjectId: created.id, sourceVersionId,
+      expectedCurrentVersionId: regenerated.id, expectedRevision: board.revision
+    }
+  )).item;
+  await client.ok(
+    "PATCH",
+    `/api/projects/${seed.ownerProjectId}/characters/${seed.supportingCharacterId}/grants/${seed.supportingGrantId}`,
+    token,
+    { status: "revoked" }
+  );
+  board = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard`,
+    token
+  )).item;
+  const blockedReview = await client.request(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard/review`,
+    token,
+    { decision: "pass", expectedRevision: board.revision }
+  );
+  assert.equal(blockedReview.ok, false);
+  await client.ok(
+    "PATCH",
+    `/api/projects/${seed.ownerProjectId}/characters/${seed.supportingCharacterId}/grants/${seed.supportingGrantId}`,
+    token,
+    { status: "active" }
+  );
+  const review = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard/review`,
+    token,
+    { decision: "pass", expectedRevision: board.revision, summary: "动态湿地分镜审核通过" }
+  )).item;
+  const assetJob = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/assets/plan`,
+    token,
+    {}
+  )).job;
+  await pollStoryboardJob(client, assetJob.id, token);
+  board = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/storyboard`,
+    token
+  )).item;
+  for (const shot of board.shots) {
+    await client.ok(
+      "POST",
+      `/api/projects/${seed.consumerProjectId}/shots/${shot.id}/asset-requirement`,
+      token,
+      {
+        videoProjectId: created.id,
+        route: shot.currentVersion.visualType,
+        notes: `为当前${shot.currentVersion.visualType}镜头准备受控素材`
+      }
+    );
+  }
+  const ready = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}`,
+    token
+  )).item;
+  const manifest = (await client.ok(
+    "POST",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/finalize`,
+    token,
+    { expectedUpdatedAt: ready.updatedAt }
+  )).item;
+  const manifestAgain = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}/manifest`,
+    token
+  )).item;
+  assert.deepEqual(manifestAgain, manifest);
+  const finalProject = (await client.ok(
+    "GET",
+    `/api/projects/${seed.consumerProjectId}/video-projects/${created.id}`,
+    token
+  )).item;
+  assert.doesNotMatch(JSON.stringify(manifest), /银行|面试|简历|bank|interview|resume/i);
+  return {
+    manifest,
+    manifestStatus: finalProject.status,
+    visualRoutes: manifest.shots.map((shot) => shot.visualType),
+    shotCount: manifest.shots.length,
+    multiRoleShotCount: manifest.shots.filter((shot) => shot.characterIds.length > 1).length,
+    authorizationRevocationBlocked: [400, 403, 409].includes(blockedReview.status),
+    authorizationRestored: review.decision === "pass",
+    originalShotVersion,
+    regeneratedShotVersion: regenerated.version,
+    rollbackShotVersion: rolledBack.version,
+    requirementSheetCount: manifest.shots.filter((shot) => shot.requirement).length
+  };
 }
 
 async function runIsolatedSmoke({
-  createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m2-smoke-")),
+  createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "ops-platform-m3-smoke-")),
   reservePort = availablePort,
-  startServer = spawn
+  startServer = spawn,
+  migrateDataDir: migrate = migrateDataDir,
+  beforeModelJob
 } = {}) {
   let dataDir = "";
   let child = null;
@@ -146,22 +578,19 @@ async function runIsolatedSmoke({
   let stdout = "";
   let stderr = "";
   let primaryError = null;
-
+  let result = null;
   try {
     dataDir = createDataDir();
+    const seed = prepareM3SmokeDatabase(dataDir);
+    await migrate(dataDir);
     const port = await reservePort();
     const baseUrl = `http://127.0.0.1:${port}`;
     child = startServer(process.execPath, ["server/index.js"], {
       cwd: ROOT_DIR,
       env: {
-        ...process.env,
-        DATA_DIR: dataDir,
-        PORT: String(port),
-        AI_PROVIDER: "mock",
-        AI_API_KEY: "",
-        OPENAI_API_KEY: "",
-        DEEPSEEK_API_KEY: "",
-        DOUBAO_API_KEY: ""
+        ...process.env, DATA_DIR: dataDir, PORT: String(port), AI_PROVIDER: "mock",
+        STORYBOARD_JOB_CHECK_INTERVAL_MS: "25",
+        AI_API_KEY: "", OPENAI_API_KEY: "", DEEPSEEK_API_KEY: "", DOUBAO_API_KEY: ""
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -169,238 +598,29 @@ async function runIsolatedSmoke({
     child.stdout?.on("data", (chunk) => { stdout += chunk; });
     child.stderr?.on("data", (chunk) => { stderr += chunk; });
     const client = createClient(baseUrl);
-
     await waitForServer(baseUrl, child, () => childError);
-    assert.equal((await client.ok("GET", "/api/health")).ok, true);
-
-    const ownerLogin = await client.ok("POST", "/api/auth/login", "", {
-      phone: "admin",
-      password: "admin123"
+    const login = await client.ok("POST", "/api/auth/login", "", {
+      phone: "admin", password: "admin123"
     });
-    const ownerToken = ownerLogin.token;
-    assert.ok(ownerToken);
-
-    await client.ok("PATCH", "/api/admin/settings", ownerToken, {
-      autoMode: true,
-      reviewGates: { topic: false, material: false, content: false, publish: false, retro: false }
-    });
-
-    const consumerUser = (await client.ok("POST", "/api/users", ownerToken, {
-      name: "M2 smoke consumer",
-      phone: `m2_smoke_${Date.now()}`,
-      password: "smoke-password-123",
-      role: "运营人员"
-    })).user;
-    const consumerLogin = await client.ok("POST", "/api/auth/login", "", {
-      phone: consumerUser.phone,
-      password: "smoke-password-123"
-    });
-    const consumerToken = consumerLogin.token;
-
-    const ownerProject = (await client.ok("POST", "/api/projects", ownerToken, {
-      name: "M2 smoke owner project"
-    })).project;
-    const consumerProject = (await client.ok("POST", "/api/projects", consumerToken, {
-      name: "M2 smoke consumer project"
-    })).project;
-
-    const ownerAccount = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/platform-accounts`,
-      ownerToken,
-      {
-        platform: "douyin",
-        accountName: "M2 owner account",
-        contentTypes: ["short_video"],
-        bearerToken: SECRET_SENTINEL
-      }
-    )).item;
-    assert.equal(ownerAccount.bearerToken, undefined);
-
-    const consumerAccounts = [];
-    for (const accountName of ["M2 consumer account A", "M2 consumer account B", "M2 restricted account"]) {
-      consumerAccounts.push((await client.ok(
-        "POST",
-        `/api/projects/${consumerProject.id}/platform-accounts`,
-        consumerToken,
-        { platform: "wechat", accountName, contentTypes: ["article"] }
-      )).item);
-    }
-
-    const character = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/characters`,
-      ownerToken,
-      {
-        ownerAccountId: ownerAccount.id,
-        name: "M2 smoke character",
-        type: "human",
-        prompt: "M2 smoke Prompt V1",
-        visualIdentity: { appearance: "professional" },
-        voiceConfig: { style: "calm", credentials: { apiToken: SECRET_SENTINEL } },
-        prohibitedExpressions: ["guarantee"],
-        knowledgeRules: ["cite sources"]
-      }
-    )).item;
-    const v1 = (await client.ok(
-      "GET",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/prompt-versions`,
-      ownerToken
-    )).items[0];
-    const v2 = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/prompt-versions`,
-      ownerToken,
-      {
-        prompt: "M2 smoke Prompt V2",
-        changeSummary: "Smoke V2",
-        expectedCurrentVersionId: v1.id,
-        accessToken: SECRET_SENTINEL
-      }
-    )).item;
-    assert.equal(v2.version, 2);
-
-    const reference = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/references`,
-      ownerToken,
-      {
-        filename: "smoke.png",
-        mimeType: "image/png",
-        referenceType: "face",
-        contentBase64: REFERENCE_BYTES.toString("base64"),
-        apiKey: SECRET_SENTINEL
-      }
-    )).item;
-    assert.equal(reference.contentBase64, undefined);
-    assert.equal(reference.relativePath, undefined);
-
-    const grant = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/grants`,
-      ownerToken,
-      {
-        targetProjectId: consumerProject.id,
-        allowedAccountIds: [consumerAccounts[0].id, consumerAccounts[1].id],
-        credentials: { token: SECRET_SENTINEL }
-      }
-    )).item;
-    assert.deepEqual(grant.allowedAccountIds, [consumerAccounts[0].id, consumerAccounts[1].id]);
-
-    const available = await client.ok(
-      "GET",
-      `/api/projects/${consumerProject.id}/available-characters?accountId=${consumerAccounts[0].id}`,
-      consumerToken
-    );
-    assert.deepEqual(available.items.map((item) => item.character.id), [character.id]);
-    const restricted = await client.ok(
-      "GET",
-      `/api/projects/${consumerProject.id}/available-characters?accountId=${consumerAccounts[2].id}`,
-      consumerToken
-    );
-    assert.deepEqual(restricted.items, []);
-    const crossProject = await client.request(
-      "GET",
-      `/api/projects/${ownerProject.id}/characters`,
-      consumerToken
-    );
-    assert.equal(crossProject.status, 403);
-
-    const sharedReference = await client.ok(
-      "GET",
-      `/api/projects/${consumerProject.id}/characters/${character.id}/references/${reference.id}/content?accountId=${consumerAccounts[0].id}`,
-      consumerToken
-    );
-    assert.deepEqual(sharedReference, REFERENCE_BYTES);
-
-    await client.ok("POST", `/api/projects/${consumerProject.id}/topics`, consumerToken, {
-      title: "M2 smoke topic",
-      targetUser: "smoke",
-      painPoint: "verify character runtime",
-      hook: "smoke",
-      cta: "smoke"
-    });
-    const workflow = (await client.ok(
-      "POST",
-      `/api/projects/${consumerProject.id}/workflows`,
-      consumerToken,
-      {
-        name: "M2 smoke character workflow",
-        topicCount: 1,
-        targetPlatforms: ["wechat"],
-        platformAccountIds: [consumerAccounts[0].id],
-        characterId: character.id
-      }
-    )).item;
-    assert.equal(workflow.characterId, character.id);
-    assert.equal(workflow.characterSnapshot.promptVersionId, v2.id);
-
-    const queued = await client.ok("POST", `/api/workflows/${workflow.id}/run`, consumerToken, {});
-    const job = await pollJob(client, queued.jobId, consumerToken);
-    assert.ok(job.result.generatedContentIds.length > 0);
-
-    const usage = await client.ok(
-      "GET",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/usage`,
-      ownerToken
-    );
-    const v2Usage = usage.items.filter((item) => item.promptVersionId === v2.id);
-    assert.ok(v2Usage.length > 0);
-    assert.ok(v2Usage.every((item) => item.consumerProjectId === consumerProject.id));
-    assert.ok(v2Usage.every((item) => item.consumerAccountId === consumerAccounts[0].id));
-
-    await client.ok(
-      "PATCH",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/grants/${grant.id}`,
-      ownerToken,
-      { status: "revoked" }
-    );
-    const blocked = await client.request("POST", `/api/workflows/${workflow.id}/run`, consumerToken, {});
-    assert.equal(blocked.ok, false);
-    assert.ok([400, 403].includes(blocked.status));
-
-    const v3 = (await client.ok(
-      "POST",
-      `/api/projects/${ownerProject.id}/characters/${character.id}/rollback`,
-      ownerToken,
-      { sourceVersionId: v1.id, expectedCurrentVersionId: v2.id }
-    )).item;
-    assert.equal(v3.version, 3);
-    assert.equal(v3.sourceVersionId, v1.id);
-
+    const lifecycle = await executeM3Lifecycle(client, login.token, seed, beforeModelJob);
     const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, "ops-platform-db.json"), "utf8"));
-    const persistedJson = JSON.stringify(persisted);
-    const responseJson = JSON.stringify(client.jsonPayloads);
-    const logs = `${stdout}\n${stderr}`;
-    for (const unsafe of [SECRET_SENTINEL, REFERENCE_BYTES.toString("base64"), dataDir]) {
-      assert.equal(persistedJson.includes(unsafe), false, `database leaked ${unsafe}`);
-      assert.equal(responseJson.includes(unsafe), false, `JSON API leaked ${unsafe}`);
-      assert.equal(logs.includes(unsafe), false, `logs leaked ${unsafe}`);
-    }
-    assert.ok(persisted.characterReferences.every((item) => !path.isAbsolute(item.relativePath || "")));
-
-    return {
-      dataDir,
-      ownerProjectId: ownerProject.id,
-      consumerProjectId: consumerProject.id,
-      characterId: character.id,
-      workflowId: workflow.id,
-      promptVersions: [v1.version, v2.version, v3.version],
-      grantedAccountCount: grant.allowedAccountIds.length,
-      v2UsageCount: v2Usage.length,
-      revokeBlockedStatus: blocked.status
+    assertNoMediaOutput(dataDir, persisted, lifecycle.manifest, client.jsonPayloads, `${stdout}\n${stderr}`);
+    result = {
+      dataDir, consumerProjectId: seed.consumerProjectId,
+      videoProjectId: lifecycle.manifest.videoProjectId,
+      ...lifecycle, mediaArtifactsCreated: false
     };
+    delete result.manifest;
   } catch (error) {
     primaryError = error;
-    error.message = `${error.message}\nserver stdout:\n${stdout}\nserver stderr:\n${stderr}`;
-  } finally {
-    await cleanupIsolatedSmoke({
-      child,
-      dataDir,
-      primaryError,
-      startupFailed: Boolean(childError)
-    });
+    const rawMessage = String(error.message || error);
+    const safeMessage = dataDir ? rawMessage.replaceAll(dataDir, "[data-dir]") : rawMessage;
+    error.message = `${safeMessage}\nserver stdout:\n${stdout}\nserver stderr:\n${stderr}`;
   }
+  await cleanupIsolatedSmoke({ child, dataDir, primaryError, startupFailed: Boolean(childError) });
+  assert.ok(result, "smoke result is required after successful cleanup");
+  result.childProcessLeak = !childHasExited(child);
+  return result;
 }
 
 async function main() {
@@ -417,4 +637,11 @@ if (require.main === module) {
   });
 }
 
-module.exports = { cleanupIsolatedSmoke, runIsolatedSmoke, stopServer };
+module.exports = {
+  cleanupIsolatedSmoke,
+  migrateDataDir,
+  prepareM3SmokeDatabase,
+  runIsolatedSmoke,
+  stopServer,
+  writeCleanupRetry
+};
