@@ -19,3 +19,8 @@ test("deployment env example keeps required M1, M2, and M3 variables active on s
   assert.equal(lines.some((line) => /^(?:SEEDANCE|VIDEO|IMAGE|AUDIO|FFMPEG)_[A-Z0-9_]+=/i.test(line)), false,
     "M3 planning must not introduce media-generation runtime credentials");
 });
+
+test("systemd deployment loads the protected application environment file", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "deploy", "deploy.sh"), "utf8");
+  assert.match(source, /^EnvironmentFile=-\$APP_DIR\/\.env$/m);
+});

@@ -58,6 +58,7 @@ After=network.target
 Type=simple
 User=$USER
 WorkingDirectory=$APP_DIR
+EnvironmentFile=-$APP_DIR/.env
 ExecStart=$NODE_BIN server/index.js
 Restart=on-failure
 RestartSec=3
