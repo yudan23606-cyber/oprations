@@ -13,13 +13,17 @@ const { sanitizeSnapshotValue } = require("../characterSnapshot");
 const { sanitize } = require("./platformAccountRoutes");
 
 const MAX_PUBLIC_LOG_TEXT_LENGTH = 200;
+const MAX_PUBLIC_LOG_BASE64_LENGTH = 256;
 const SAFE_LOG_IDENTIFIER = /^[a-z0-9][a-z0-9_.:-]{0,199}$/i;
+const SAFE_MODEL_IDENTIFIER = /^[a-z0-9][a-z0-9_.-]{0,99}(?:\/[a-z0-9][a-z0-9_.-]{0,99})?$/i;
 const SENSITIVE_LOG_VALUE_TOKENS = [
   "authorization", "credential", "password", "secret", "token", "apikey",
-  "accesstoken", "refreshtoken", "bearertoken", "privatekey", "clientsecret",
+  "accesstoken", "refreshtoken", "bearer", "bearertoken", "privatekey", "clientsecret",
   "prompt", "context", "path"
 ];
 const CREDENTIAL_SHAPED_LOG_VALUE = /\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[a-z0-9_-]{20,}|xox[baprs]-[a-z0-9-]{10,})\b/i;
+const BEARER_PREFIXED_LOG_VALUE = /(?:^|[^a-z0-9])bearer(?:[\s_:\/\\-]+)(?:token(?:[\s_:\/\\-]+))?[a-z0-9._~+/=-]{8,}/i;
+const OPAQUE_LOG_TOKEN = /^(?=.{32,200}$)(?=.*[a-z])(?=.*\d)[a-z0-9+/_=-]+$/i;
 const PUBLIC_USAGE_SCALARS = [
   "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens", "tokens",
   "cached_tokens", "reasoning_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"
@@ -33,16 +37,57 @@ const PUBLIC_USAGE_DETAILS = {
   output_tokens_details: ["reasoning_tokens", "audio_tokens"]
 };
 
-function safeLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH) {
+function decodedBase64LogText(value) {
+  if (value.length < 16 || value.length > MAX_PUBLIC_LOG_BASE64_LENGTH
+    || !/^[a-z0-9+/_-]+={0,2}$/i.test(value)) return null;
+  const standard = value.replace(/-/g, "+").replace(/_/g, "/");
+  if (standard.length % 4 === 1) return null;
+  const padded = standard.padEnd(standard.length + ((4 - (standard.length % 4)) % 4), "=");
+  const bytes = Buffer.from(padded, "base64");
+  if (!bytes.length || bytes.length > MAX_PUBLIC_LOG_BASE64_LENGTH) return null;
+  if (bytes.toString("base64").replace(/=+$/u, "") !== standard.replace(/=+$/u, "")) return null;
+  const decoded = bytes.toString("utf8");
+  if (!Buffer.from(decoded, "utf8").equals(bytes)
+    || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(decoded)) {
+    return { decoded: "", readable: false };
+  }
+  return { decoded, readable: true };
+}
+
+function unsafeLogPath(value, allowQualifiedModelId = false) {
+  if (allowQualifiedModelId && SAFE_MODEL_IDENTIFIER.test(value)) return false;
+  return /^[a-z]:[\\/]/i.test(value)
+    || /^(?:\\\\|\/\/)[^\\/]/u.test(value)
+    || /^[/\\][^/\\]/u.test(value)
+    || /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(value)
+    || /^[a-z][a-z0-9+.-]*:\/\//i.test(value)
+    || /^file:/i.test(value)
+    || /[\\/]/u.test(value);
+}
+
+function containsSensitiveLogMarker(value) {
+  const normalized = value.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return SENSITIVE_LOG_VALUE_TOKENS.some((token) => normalized.includes(token));
+}
+
+function safeLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH, options = {}) {
   const text = typeof value === "string" ? value.trim() : "";
-  if (!text) return "";
-  const sanitized = sanitizeSnapshotValue(text);
-  const normalized = text.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  if (!text || text.length > maxLength) return "";
+  const explicitModelIdentifier = options.allowQualifiedModelId && SAFE_MODEL_IDENTIFIER.test(text);
+  const sanitized = explicitModelIdentifier ? text : sanitizeSnapshotValue(text);
+  const decodedBase64 = decodedBase64LogText(text);
+  const decodedSensitive = decodedBase64?.readable
+    && (containsSensitiveLogMarker(decodedBase64.decoded)
+      || CREDENTIAL_SHAPED_LOG_VALUE.test(decodedBase64.decoded)
+      || BEARER_PREFIXED_LOG_VALUE.test(decodedBase64.decoded)
+      || unsafeLogPath(decodedBase64.decoded));
   if (sanitized !== text || CREDENTIAL_SHAPED_LOG_VALUE.test(text)
-    || SENSITIVE_LOG_VALUE_TOKENS.some((token) => normalized.includes(token))) {
+    || BEARER_PREFIXED_LOG_VALUE.test(text) || containsSensitiveLogMarker(text)
+    || unsafeLogPath(text, options.allowQualifiedModelId) || decodedSensitive
+    || OPAQUE_LOG_TOKEN.test(text)) {
     return "";
   }
-  return text.slice(0, maxLength);
+  return text;
 }
 
 function safeLogIdentifier(value) {
@@ -50,6 +95,15 @@ function safeLogIdentifier(value) {
   if (raw.length > MAX_PUBLIC_LOG_TEXT_LENGTH) return "";
   const text = safeLogText(value);
   return SAFE_LOG_IDENTIFIER.test(text) ? text : "";
+}
+
+function safeModelIdentifier(value) {
+  const text = safeLogText(value, MAX_PUBLIC_LOG_TEXT_LENGTH, { allowQualifiedModelId: true });
+  return SAFE_MODEL_IDENTIFIER.test(text) ? text : "";
+}
+
+function safeModelName(value) {
+  return safeLogText(value);
 }
 
 function nonNegativeNumber(value) {
@@ -106,8 +160,8 @@ function publicExecutionLog(item) {
     taskType: safeLogIdentifier(item?.taskType),
     capability: safeLogIdentifier(item?.capability),
     provider: safeLogIdentifier(item?.provider),
-    modelId: safeLogIdentifier(item?.modelId),
-    modelName: safeLogText(item?.modelName),
+    modelId: safeModelIdentifier(item?.modelId),
+    modelName: safeModelName(item?.modelName),
     configSource: safeLogIdentifier(item?.configSource),
     tokenUsage: publicTokenUsage(item?.tokenUsage),
     cost: nonNegativeNumber(item?.cost),
