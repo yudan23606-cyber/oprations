@@ -2613,11 +2613,12 @@ function sendAdminPage(res, headers = {}) {
     <script>
       var token = localStorage.getItem("opsAdminToken") || "";
       var state = {};
+      var apiBase = location.pathname.startsWith("/operation/") ? "/operation" : "";
       function el(id){ return document.getElementById(id); }
       function esc(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]; }); }
       async function api(path, options){
         options = options || {};
-        var res = await fetch(path, { method: options.method || "GET", headers: Object.assign({ "Content-Type":"application/json" }, token ? { Authorization:"Bearer " + token } : {}), body: options.body ? JSON.stringify(options.body) : undefined });
+        var res = await fetch(apiBase + path, { method: options.method || "GET", headers: Object.assign({ "Content-Type":"application/json" }, token ? { Authorization:"Bearer " + token } : {}), body: options.body ? JSON.stringify(options.body) : undefined });
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
         return data;

@@ -1,0 +1,23 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const root = path.join(__dirname, "..");
+
+test("nginx proxies the operation admin page before the static location", () => {
+  const config = fs.readFileSync(path.join(root, "deploy", "nginx-operation.conf"), "utf8");
+  const adminLocation = config.indexOf("location = /operation/admin");
+  const staticLocation = config.search(/^\s*location \^~ \/operation\/ \{/m);
+
+  assert.ok(adminLocation >= 0, "missing /operation/admin proxy");
+  assert.ok(adminLocation < staticLocation, "admin proxy must precede the static location");
+  assert.match(config, /proxy_pass\s+http:\/\/127\.0\.0\.1:8787\/admin;/);
+});
+
+test("admin page prefixes API requests when served below /operation", () => {
+  const source = fs.readFileSync(path.join(root, "server", "index.js"), "utf8");
+
+  assert.match(source, /location\.pathname\.startsWith\("\/operation\/"\)/);
+  assert.match(source, /fetch\(apiBase \+ path,/);
+});
