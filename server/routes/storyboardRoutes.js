@@ -391,6 +391,27 @@ function stateHash(videoProject, manifest) {
   })).digest("hex");
 }
 
+function readinessSnapshot(manifest) {
+  return {
+    consumer: structuredClone(manifest.consumer),
+    scriptVersionId: manifest.scriptVersionId,
+    storyboardId: manifest.storyboard.id,
+    storyboardRevision: manifest.storyboard.revision,
+    shots: manifest.shots.map((shot) => ({
+      shotId: shot.shotId,
+      shotVersionId: shot.shotVersionId,
+      characterIds: [...shot.characterIds],
+      ...(shot.asset ? {
+        assetId: shot.asset.assetId,
+        assetVersion: shot.asset.assetVersion
+      } : {
+        requirementSheetId: shot.requirement.requirementSheetId
+      })
+    })),
+    authorizationVerifiedAt: manifest.authorizationVerifiedAt
+  };
+}
+
 function normalizedStateMarker(value) {
   return String(value).trim().toLowerCase().replace(/[\s-]+/g, "_");
 }
@@ -1178,6 +1199,14 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
   const project = collection(db, "projects").find((item) => item.id === projectId);
   if (!isUsableProject(project)) throw routeError("Consumer project is not active", 409);
   const videoProject = rawVideoProject(db, projectId, videoProjectId);
+  const requireFinalizedReadiness = inputContext.requireFinalizedReadiness === true;
+  if (requireFinalizedReadiness && (videoProject.status !== "READY_FOR_VIDEO"
+    || !videoProject.readyForVideo
+    || typeof videoProject.readyForVideo.stateHash !== "string"
+    || !videoProject.readyForVideo.stateHash
+    || !videoProject.readyForVideo.snapshot)) {
+    throw routeError("Video project has not been finalized for video", 409);
+  }
   if (!["ASSET_REVIEW", "READY_FOR_VIDEO"].includes(videoProject.status)) {
     throw routeError("Video project is not ready to finalize", 409);
   }
@@ -1320,9 +1349,13 @@ function buildReadyForVideoManifest(db, inputContext = {}) {
     totalDurationSeconds,
     authorizationVerifiedAt: verifiedAt
   };
-  if (videoProject.readyForVideo?.stateHash && !inputContext.ignoreStoredReadiness
-    && stateHash(videoProject, manifest) !== videoProject.readyForVideo.stateHash) {
-    throw routeError("READY_FOR_VIDEO state was invalidated by an upstream change", 409);
+  if (!inputContext.ignoreStoredReadiness && videoProject.readyForVideo?.stateHash) {
+    const currentSnapshot = readinessSnapshot(manifest);
+    if (stateHash(videoProject, manifest) !== videoProject.readyForVideo.stateHash
+      || (requireFinalizedReadiness
+        && JSON.stringify(currentSnapshot) !== JSON.stringify(videoProject.readyForVideo.snapshot))) {
+      throw routeError("READY_FOR_VIDEO state was invalidated by an upstream change", 409);
+    }
   }
   return deepFreeze(structuredClone(manifest));
 }
@@ -1522,7 +1555,9 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
 
   const manifestRead = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/manifest$/);
   if (manifestRead && req.method === "GET") {
-    const item = buildReadyForVideoManifest(db, context(projectId, manifestRead[2]));
+    const item = buildReadyForVideoManifest(db, context(projectId, manifestRead[2], {
+      requireFinalizedReadiness: true
+    }));
     sendJson(res, 200, { item }, cors);
     return true;
   }
@@ -1545,7 +1580,8 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
       }));
       videoProject.readyForVideo = {
         authorizationVerifiedAt,
-        stateHash: stateHash(videoProject, manifest)
+        stateHash: stateHash(videoProject, manifest),
+        snapshot: readinessSnapshot(manifest)
       };
       return manifest;
     });

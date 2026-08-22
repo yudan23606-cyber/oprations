@@ -274,6 +274,19 @@ test("exports the closed READY_FOR_VIDEO manifest builder", () => {
   assert.equal(typeof buildReadyForVideoManifest, "function");
 });
 
+test("manifest read fails closed before administrator finalization", async (t) => {
+  const { baseUrl } = await startServer(t, seedDatabase());
+  const response = await request(
+    baseUrl,
+    "GET",
+    "/api/projects/project-a/video-projects/video-a/manifest",
+    "token-operator"
+  );
+
+  assert.equal(response.status, 409);
+  assert.match(response.body.error, /ready|final/i);
+});
+
 test("M3 API enforces project-first and operator/admin permissions with closed envelopes", async (t) => {
   const seed = seedDatabase();
   const { baseUrl, temp } = await startServer(t, seed);
@@ -361,7 +374,7 @@ test("M3 API enforces project-first and operator/admin permissions with closed e
 });
 
 test("finalize atomically returns a deterministic controlled-ID manifest", async (t) => {
-  const { baseUrl } = await startServer(t, seedDatabase());
+  const { baseUrl, temp } = await startServer(t, seedDatabase());
   const first = await request(baseUrl, "POST", "/api/projects/project-a/video-projects/video-a/finalize", "token-admin", {
     expectedUpdatedAt: "2026-07-29T11:00:00.000Z"
   });
@@ -385,6 +398,62 @@ test("finalize atomically returns a deterministic controlled-ID manifest", async
   for (const forbidden of ["path", "bytes", "prompt", "knowledge", "secret", "provider", "authorizationSnapshot", "identityFingerprint"]) {
     assert.equal(serialized.toLowerCase().includes(forbidden.toLowerCase()), false, forbidden);
   }
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  const readiness = persisted.videoProjects.find((item) => item.id === "video-a").readyForVideo;
+  assert.match(readiness.stateHash, /^[a-f0-9]{64}$/);
+  assert.deepEqual(readiness.snapshot, {
+    consumer: { projectId: "project-a", accountId: "account-a", platform: "douyin" },
+    scriptVersionId: "script-v1",
+    storyboardId: "storyboard-a",
+    storyboardRevision: 3,
+    shots: [
+      { shotId: "shot-a", shotVersionId: "shot-v1", characterIds: ["character-a"], assetId: "asset-a", assetVersion: 1 },
+      { shotId: "shot-b", shotVersionId: "shot-v2", characterIds: ["character-a"], requirementSheetId: first.body.item.shots[1].requirement.requirementSheetId }
+    ],
+    authorizationVerifiedAt: first.body.item.authorizationVerifiedAt
+  });
+});
+
+test("a finalized manifest becomes unavailable after an upstream shot version changes", async (t) => {
+  const { baseUrl, temp } = await startServer(t, seedDatabase());
+  const finalized = await request(
+    baseUrl,
+    "POST",
+    "/api/projects/project-a/video-projects/video-a/finalize",
+    "token-admin",
+    { expectedUpdatedAt: "2026-07-29T11:00:00.000Z" }
+  );
+  assert.equal(finalized.status, 200);
+
+  const changed = await request(
+    baseUrl,
+    "PATCH",
+    "/api/projects/project-a/shots/shot-a",
+    "token-operator",
+    {
+      videoProjectId: "video-a",
+      expectedRevision: 3,
+      expectedCurrentVersionId: "shot-v1",
+      visualType: "project_asset",
+      durationSeconds: 8,
+      transition: "cut",
+      description: "Visitors follow the current topic through the sunset gallery",
+      characterBindings: [{ role: "primary", characterId: "character-a" }]
+    }
+  );
+  assert.equal(changed.status, 200);
+
+  const manifest = await request(
+    baseUrl,
+    "GET",
+    "/api/projects/project-a/video-projects/video-a/manifest",
+    "token-operator"
+  );
+  assert.equal(manifest.status, 409);
+  const persisted = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8"));
+  const video = persisted.videoProjects.find((item) => item.id === "video-a");
+  assert.equal(video.readyForVideo, undefined);
+  assert.equal(video.status, "STORYBOARD_REVIEW");
 });
 
 test("manual approval revalidates every current shot character before recording a review", async (t) => {

@@ -123,6 +123,60 @@ function retryPendingProjectAssetCleanups(tasks) {
     });
 }
 
+function explicitlyOwnedByOtherProject(item, projectId) {
+  return typeof item?.projectId === "string" && item.projectId && item.projectId !== projectId;
+}
+
+function removeM3ProjectData(db, projectId, accountIds) {
+  const videoProjectIds = new Set((db.videoProjects || [])
+    .filter((item) => item?.projectId === projectId)
+    .map((item) => item.id));
+  const storyboardIds = new Set((db.storyboards || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId)
+      && videoProjectIds.has(item?.videoProjectId))
+    .map((item) => item.id));
+  const shotIds = new Set((db.shots || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId)
+      && (videoProjectIds.has(item?.videoProjectId) || storyboardIds.has(item?.storyboardId)))
+    .map((item) => item.id));
+  const shotVersionIds = new Set((db.shotVersions || [])
+    .filter((item) => !explicitlyOwnedByOtherProject(item, projectId) && shotIds.has(item?.shotId))
+    .map((item) => item.id));
+
+  const ownedM3Item = (item) => {
+    if (explicitlyOwnedByOtherProject(item, projectId)) return false;
+    return item?.projectId === projectId
+      || accountIds.has(item?.platformAccountId)
+      || videoProjectIds.has(item?.videoProjectId)
+      || storyboardIds.has(item?.storyboardId)
+      || shotIds.has(item?.shotId)
+      || shotVersionIds.has(item?.shotVersionId);
+  };
+  const ownedM3Job = (job) => {
+    const scopes = [job, job?.snapshot, job?.context, job?.payload?.context]
+      .filter((item) => item && typeof item === "object" && !Array.isArray(item));
+    if (scopes.some((item) => explicitlyOwnedByOtherProject(item, projectId))) return false;
+    return scopes.some((item) => ownedM3Item(item) || item.projectId === projectId
+      || videoProjectIds.has(item.videoProjectId)
+      || storyboardIds.has(item.storyboardId)
+      || shotIds.has(item.shotId)
+      || shotVersionIds.has(item.shotVersionId));
+  };
+
+  db.videoProjects = (db.videoProjects || []).filter((item) => !videoProjectIds.has(item.id));
+  db.scriptVersions = (db.scriptVersions || []).filter((item) => !ownedM3Item(item));
+  db.storyboards = (db.storyboards || []).filter((item) => !storyboardIds.has(item.id));
+  db.shots = (db.shots || []).filter((item) => !shotIds.has(item.id));
+  db.shotVersions = (db.shotVersions || []).filter((item) => !shotVersionIds.has(item.id));
+  for (const key of [
+    "assetCandidates", "assetConfirmations", "assetRequirements", "storyboardReviews",
+    "storyboardReviewPolicies"
+  ]) {
+    db[key] = (db[key] || []).filter((item) => !ownedM3Item(item));
+  }
+  db.jobs = (db.jobs || []).filter((job) => !ownedM3Job(job));
+}
+
 function cascadeProjectData(db, projectId) {
   const projectIds = new Set((db.projects || []).map((item) => item.id));
   if (!projectIds.has(projectId)) return false;
@@ -131,6 +185,7 @@ function cascadeProjectData(db, projectId) {
   const characterIds = new Set((db.characters || [])
     .filter((item) => item.projectId === projectId).map((item) => item.id));
 
+  removeM3ProjectData(db, projectId, accountIds);
   db.projects = (db.projects || []).filter((item) => item.id !== projectId);
   for (const key of PROJECT_COLLECTIONS) {
     db[key] = (db[key] || []).filter((item) => item.projectId !== projectId);

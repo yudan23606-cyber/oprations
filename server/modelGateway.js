@@ -324,7 +324,11 @@ async function callRealModel({
     ? decodedPayload
     : {};
   if (!response.ok) {
-    throw new Error(payload.error?.message || `${response.status} ${response.statusText}`);
+    const error = new Error(payload.error?.message || `${response.status} ${response.statusText}`);
+    if (Number.isInteger(response.status) && response.status >= 400 && response.status <= 599) {
+      error.statusCode = response.status;
+    }
+    throw error;
   }
   const content = payload.choices?.[0]?.message?.content;
   if (!content) {

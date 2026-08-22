@@ -962,6 +962,45 @@ test("records separate linked usage for two successful provider invocations with
   }
 });
 
+test("M1 primary and fallback provider failures persist only stable safe error projections", async () => {
+  const db = fixtureDb();
+  db.accountAiConfigs[1].defaults.text_generation.fallbackModelId = "owner-model";
+  const rawFailures = [
+    "primary raw body Bearer PRIMARY_SECRET_123 at C:/private/primary.json",
+    "fallback prompt sk-fallback-secret-123456 at ../private/fallback.json"
+  ];
+  let calls = 0;
+
+  await assert.rejects(executeWorkflowNode({
+    db,
+    workflow: characterWorkflow(),
+    workflowRunId: "safe-error-run",
+    accountId: "consumer-account",
+    nodeKey: "content",
+    taskType: "copy",
+    capability: "text_generation",
+    input: { topic: { id: "safe-error-topic" }, platform: "wechat" },
+    invoke: async () => { throw new Error(rawFailures[calls++]); },
+    persistDatabase: () => {}
+  }), /model attempts failed/i);
+
+  assert.equal(calls, 2);
+  assert.equal(db.aiExecutionLogs.length, 2);
+  for (const log of db.aiExecutionLogs) {
+    assert.deepEqual(log.error, {
+      name: "Error",
+      category: "provider_error",
+      code: "AI_PROVIDER_ERROR",
+      statusCode: null,
+      message: "AI provider request failed"
+    });
+  }
+  assert.doesNotMatch(
+    JSON.stringify(db.aiExecutionLogs.map((item) => item.error)),
+    /PRIMARY_SECRET|fallback-secret|private|raw body|prompt/i
+  );
+});
+
 test("revalidates before each retry and logs the prompt version used by the successful attempt", async () => {
   const db = fixtureDb();
   let liveDb = db;

@@ -2288,6 +2288,41 @@ test("default provider failed repair records both attempts and leaves domain sta
   assert.deepEqual(db.scriptVersions, before);
 });
 
+test("M3 repair provider failure persists no raw body, prompt, credential, or path text", async () => {
+  const db = executionDb();
+  let calls = 0;
+
+  await assert.rejects(executeStoryboardNode(
+    db,
+    executionContext(db),
+    "video_script",
+    {},
+    async () => {
+      calls += 1;
+      if (calls === 1) return { output: '{"title":', usage: { total_tokens: 1 } };
+      throw new Error(
+        "repair raw body Bearer REPAIR_SECRET_123 prompt sk-repair-secret-123456 at C:/private/repair.json"
+      );
+    }
+  ), /model attempts failed|provider request failed/i);
+
+  assert.equal(calls, 2);
+  assert.deepEqual(db.aiExecutionLogs.map((item) => item.nodeKey), [
+    "video_script", "video_script_repair"
+  ]);
+  assert.deepEqual(db.aiExecutionLogs[1].error, {
+    name: "Error",
+    category: "provider_error",
+    code: "AI_PROVIDER_ERROR",
+    statusCode: null,
+    message: "AI provider request failed"
+  });
+  assert.doesNotMatch(
+    JSON.stringify(db.aiExecutionLogs),
+    /REPAIR_SECRET|repair-secret|private|raw body/i
+  );
+});
+
 test("repaired review persistence and usage point only to the repair invocation", async () => {
   const db = executionDb();
   const context = executionContext(db);
