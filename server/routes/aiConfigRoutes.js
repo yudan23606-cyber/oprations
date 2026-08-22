@@ -13,6 +13,7 @@ const { sanitizeSnapshotValue } = require("../characterSnapshot");
 const { sanitize } = require("./platformAccountRoutes");
 
 const MAX_PUBLIC_LOG_TEXT_LENGTH = 200;
+const MIN_PUBLIC_LOG_BASE64_LENGTH = 12;
 const MAX_PUBLIC_LOG_BASE64_LENGTH = 256;
 const SAFE_LOG_IDENTIFIER = /^[a-z0-9][a-z0-9_.:-]{0,199}$/i;
 const SAFE_MODEL_IDENTIFIER = /^[a-z0-9][a-z0-9_.-]{0,99}(?:\/[a-z0-9][a-z0-9_.-]{0,99})?$/i;
@@ -38,7 +39,7 @@ const PUBLIC_USAGE_DETAILS = {
 };
 
 function decodedBase64LogText(value) {
-  if (value.length < 16 || value.length > MAX_PUBLIC_LOG_BASE64_LENGTH
+  if (value.length < MIN_PUBLIC_LOG_BASE64_LENGTH || value.length > MAX_PUBLIC_LOG_BASE64_LENGTH
     || !/^[a-z0-9+/_-]+={0,2}$/i.test(value)) return null;
   const standard = value.replace(/-/g, "+").replace(/_/g, "/");
   if (standard.length % 4 === 1) return null;
@@ -70,21 +71,27 @@ function containsSensitiveLogMarker(value) {
   return SENSITIVE_LOG_VALUE_TOKENS.some((token) => normalized.includes(token));
 }
 
+function snapshotSanitizerRejects(value, allowQualifiedModelId = false) {
+  if (sanitizeSnapshotValue(value) === value) return false;
+  if (!allowQualifiedModelId || !SAFE_MODEL_IDENTIFIER.test(value)) return true;
+  return value.split("/").some((segment) => sanitizeSnapshotValue(segment) !== segment);
+}
+
+function unsafePlainLogText(value, options = {}) {
+  return snapshotSanitizerRejects(value, options.allowQualifiedModelId)
+    || CREDENTIAL_SHAPED_LOG_VALUE.test(value)
+    || BEARER_PREFIXED_LOG_VALUE.test(value)
+    || containsSensitiveLogMarker(value)
+    || unsafeLogPath(value, options.allowQualifiedModelId)
+    || OPAQUE_LOG_TOKEN.test(value);
+}
+
 function safeLogText(value, maxLength = MAX_PUBLIC_LOG_TEXT_LENGTH, options = {}) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text || text.length > maxLength) return "";
-  const explicitModelIdentifier = options.allowQualifiedModelId && SAFE_MODEL_IDENTIFIER.test(text);
-  const sanitized = explicitModelIdentifier ? text : sanitizeSnapshotValue(text);
   const decodedBase64 = decodedBase64LogText(text);
-  const decodedSensitive = decodedBase64?.readable
-    && (containsSensitiveLogMarker(decodedBase64.decoded)
-      || CREDENTIAL_SHAPED_LOG_VALUE.test(decodedBase64.decoded)
-      || BEARER_PREFIXED_LOG_VALUE.test(decodedBase64.decoded)
-      || unsafeLogPath(decodedBase64.decoded));
-  if (sanitized !== text || CREDENTIAL_SHAPED_LOG_VALUE.test(text)
-    || BEARER_PREFIXED_LOG_VALUE.test(text) || containsSensitiveLogMarker(text)
-    || unsafeLogPath(text, options.allowQualifiedModelId) || decodedSensitive
-    || OPAQUE_LOG_TOKEN.test(text)) {
+  if (unsafePlainLogText(text, options)
+    || (decodedBase64?.readable && unsafePlainLogText(decodedBase64.decoded))) {
     return "";
   }
   return text;

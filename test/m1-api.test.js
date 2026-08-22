@@ -64,11 +64,43 @@ test("M1 account and AI configuration API contracts", async (t) => {
   const otherProjectId = "project_other";
   const opaqueLogToken = "abcdefghijklmnopqrstuvwxyz1234567890";
   const unsafeProjectId = `Bearer_${opaqueLogToken}`;
+  const directCredential = "sk-aaaaaaaa";
+  const jwtCredential = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123";
+  const vendorCredentials = [
+    "ghp_abcdefghijklmnopqrstuvwxyz123456",
+    "AKIA1234567890ABCDEF",
+    `AIza${"a".repeat(20)}`,
+    `xoxb-${"a".repeat(12)}`
+  ];
+  const credentialLogAttacks = [
+    { name: "plaintext-sk", value: directCredential },
+    { name: "base64-padded-sk", value: Buffer.from(directCredential).toString("base64") },
+    { name: "base64-unpadded-pk", value: Buffer.from("pk-bbbbbbbb").toString("base64").replace(/=+$/u, "") },
+    { name: "base64url-rk", value: Buffer.from("rk-cccccccc").toString("base64url") },
+    { name: "base64-jwt", value: Buffer.from(jwtCredential).toString("base64") },
+    ...vendorCredentials.map((value, index) => ({
+      name: `base64url-vendor-${index}`,
+      value: Buffer.from(value).toString("base64url")
+    }))
+  ];
+  const unsafeCredentialProjectIds = [
+    directCredential,
+    Buffer.from(directCredential).toString("base64"),
+    Buffer.from("pk-bbbbbbbb").toString("base64url")
+  ];
   const adminToken = "token_admin";
   const memberToken = "token_member";
   db.users.push(member);
   db.projects.push({ id: otherProjectId, name: "Other", ownerId: admin.id, status: "active" });
   db.projects.push({ id: unsafeProjectId, name: "Unsafe identifier fixture", ownerId: admin.id, status: "active" });
+  unsafeCredentialProjectIds.forEach((projectAttackId, index) => {
+    db.projects.push({
+      id: projectAttackId,
+      name: `Unsafe credential project fixture ${index}`,
+      ownerId: admin.id,
+      status: "active"
+    });
+  });
   db.platformAccounts.push({ id: "account_other", projectId: otherProjectId, platform: "douyin", accountName: "Other account", status: "active" });
   db.modelRoutes.unshift({
     id: "route_reasoning",
@@ -236,7 +268,26 @@ test("M1 account and AI configuration API contracts", async (t) => {
     durationMs: 1,
     status: "success",
     createdAt: "2026-08-21T04:00:00.000Z"
-  }, {
+  }, ...credentialLogAttacks.map(({ name, value }, index) => ({
+    id: value,
+    projectId,
+    accountId: value,
+    workflowId: value,
+    nodeKey: value,
+    taskType: value,
+    capability: value,
+    provider: value,
+    modelId: value,
+    modelName: value,
+    configSource: value,
+    tokenUsage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    cost: 30 + index,
+    durationMs: 2,
+    status: "failed",
+    error: null,
+    createdAt: "2026-08-21T04:30:00.000Z",
+    fixtureName: name
+  })), {
     id: "ai_exec_unsafe_project_id",
     projectId: unsafeProjectId,
     accountId: "account_unsafe_project",
@@ -253,7 +304,24 @@ test("M1 account and AI configuration API contracts", async (t) => {
     durationMs: 1,
     status: "success",
     createdAt: "2026-08-21T05:00:00.000Z"
-  });
+  }, ...unsafeCredentialProjectIds.map((projectAttackId, index) => ({
+    id: `ai_exec_unsafe_credential_project_${index}`,
+    projectId: projectAttackId,
+    accountId: "account_unsafe_credential_project",
+    workflowId: "workflow_unsafe_credential_project",
+    nodeKey: "video_script",
+    taskType: "storyboard.script.generate",
+    capability: "text_generation",
+    provider: "openai",
+    modelId: "gpt-5.6-sol",
+    modelName: "GPT 5.6 Sol",
+    configSource: "account",
+    tokenUsage: { total_tokens: 1 },
+    cost: 50 + index,
+    durationMs: 1,
+    status: "success",
+    createdAt: "2026-08-21T05:30:00.000Z"
+  })));
   fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(db));
 
   const port = await availablePort();
@@ -367,7 +435,7 @@ test("M1 account and AI configuration API contracts", async (t) => {
   await t.test("lists only project execution logs and audits mutations without secrets", async () => {
     const ownLogs = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-executions`, memberToken);
     assert.equal(ownLogs.status, 200);
-    assert.equal(ownLogs.body.items.length, 11);
+    assert.equal(ownLogs.body.items.length, 11 + credentialLogAttacks.length);
     assert.ok(ownLogs.body.items.every((item) => item.projectId === projectId));
     const execution = ownLogs.body.items.find((item) => item.id === "ai_exec_public_contract");
     assert.deepEqual(execution, {
@@ -459,6 +527,27 @@ test("M1 account and AI configuration API contracts", async (t) => {
       ownLogs.body.items.find((item) => item.id === "ai_exec_benign_base64_name").modelName,
       Buffer.from("ClaudeModel").toString("base64")
     );
+    for (let index = 0; index < credentialLogAttacks.length; index += 1) {
+      assert.deepEqual(ownLogs.body.items.find((item) => item.cost === 30 + index), {
+        id: "",
+        projectId,
+        accountId: "",
+        workflowId: "",
+        nodeKey: "",
+        taskType: "",
+        capability: "",
+        provider: "",
+        modelId: "",
+        modelName: "",
+        configSource: "",
+        tokenUsage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        cost: 30 + index,
+        durationMs: 2,
+        status: "failed",
+        error: null,
+        createdAt: "2026-08-21T04:30:00.000Z"
+      }, credentialLogAttacks[index].name);
+    }
     const unsafeProjectLogs = await request(
       baseUrl,
       "GET",
@@ -468,6 +557,17 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(unsafeProjectLogs.status, 200);
     assert.equal(unsafeProjectLogs.body.items.length, 1);
     assert.equal(unsafeProjectLogs.body.items[0].projectId, "");
+    for (const projectAttackId of unsafeCredentialProjectIds) {
+      const unsafeCredentialProjectLogs = await request(
+        baseUrl,
+        "GET",
+        `/api/projects/${projectAttackId}/ai-executions`,
+        adminToken
+      );
+      assert.equal(unsafeCredentialProjectLogs.status, 200);
+      assert.equal(unsafeCredentialProjectLogs.body.items.length, 1);
+      assert.equal(unsafeCredentialProjectLogs.body.items[0].projectId, "");
+    }
     assert.doesNotMatch(
       JSON.stringify(ownLogs.body),
       /"(?:invocationId|parentInvocationId|rootInvocationId|workflowRunId|promptHash|inputSnapshot|outputSnapshot|bearerToken|privatePathToken|attackerNumeric|attackerArray)"|trace_must|server composed prompt|consumer context|generated output|private|bearer|sk-proj|prompt=|context=|nested-error/i
