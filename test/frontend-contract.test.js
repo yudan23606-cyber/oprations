@@ -37,6 +37,11 @@ test("AI configuration view exposes capability, fallback, and inheritance contra
   assert.match(source, /data-config-scope/);
   assert.match(source, /inherited|继承/);
   assert.match(source, /\/ai-config/);
+  assert.match(source, /effectiveStages/);
+  assert.match(source, /stageSpecs/);
+  assert.match(source, /name="stagePrimaryModelId"/);
+  assert.match(source, /name="stageFallbackModelId"/);
+  assert.match(source, /stages\[stageKey\]/);
   assert.doesNotMatch(source, /apiKey|authorization|password|accessToken|refreshToken|clientSecret/);
 });
 

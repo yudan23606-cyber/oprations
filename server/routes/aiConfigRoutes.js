@@ -9,6 +9,7 @@ const {
   validateModelSelection
 } = require("../ai/modelCatalog");
 const { resolveModelConfig } = require("../ai/modelResolver");
+const { AI_STAGE_SPECS, stageSpec } = require("../ai/stageCatalog");
 const { sanitizeSnapshotValue } = require("../characterSnapshot");
 const { sanitize } = require("./platformAccountRoutes");
 
@@ -37,6 +38,9 @@ const PUBLIC_USAGE_DETAILS = {
   input_tokens_details: ["cached_tokens", "audio_tokens"],
   output_tokens_details: ["reasoning_tokens", "audio_tokens"]
 };
+const MODEL_CAPABILITIES = new Set([
+  "text_generation", "reasoning", "vision", "image_generation", "video_generation", "review"
+]);
 
 function decodedBase64LogText(value) {
   if (value.length < MIN_PUBLIC_LOG_BASE64_LENGTH || value.length > MAX_PUBLIC_LOG_BASE64_LENGTH
@@ -212,6 +216,71 @@ function validateConfig(db, config) {
       throw error;
     }
   }
+  for (const [stageKey, selection] of Object.entries(config.stages || {})) {
+    const spec = stageSpec(stageKey);
+    if (!spec || !selection || typeof selection !== "object" || Array.isArray(selection)) {
+      const error = new Error(`Invalid AI stage configuration "${stageKey}"`);
+      error.statusCode = 400;
+      throw error;
+    }
+    try {
+      if (selection.primaryModelId || selection.modelId) {
+        validateModelSelection(db, selection.primaryModelId || selection.modelId, spec.capability);
+      }
+      if (selection.fallbackModelId) {
+        validateModelSelection(db, selection.fallbackModelId, spec.capability);
+      }
+    } catch (error) {
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+}
+
+function modelCapabilities(value) {
+  if (!Array.isArray(value) || !value.length) {
+    const error = new Error("At least one model capability is required");
+    error.statusCode = 400;
+    throw error;
+  }
+  const capabilities = [...new Set(value.map((item) => String(item).trim()).filter(Boolean))];
+  if (capabilities.some((item) => !MODEL_CAPABILITIES.has(item))) {
+    const error = new Error("Unsupported AI model capability");
+    error.statusCode = 400;
+    throw error;
+  }
+  return capabilities;
+}
+
+function modelMutation(body, { partial = false } = {}) {
+  const clean = {};
+  const copyText = (field, required = false) => {
+    if (partial && body[field] === undefined) return;
+    const value = required ? requiredText(body[field], field) : String(body[field] || "").trim();
+    if (value) clean[field] = value.slice(0, 200);
+  };
+  copyText("provider", true);
+  copyText("modelName", true);
+  copyText("displayName");
+  if (!partial || body.capabilities !== undefined) clean.capabilities = modelCapabilities(body.capabilities);
+  if (!partial || body.status !== undefined) {
+    const status = String(body.status || "enabled").trim().toLowerCase();
+    if (!["enabled", "disabled", "active", "inactive", "启用", "停用"].includes(status)) {
+      const error = new Error("Unsupported AI model status");
+      error.statusCode = 400;
+      throw error;
+    }
+    clean.status = status;
+  }
+  if (body.unitCost !== undefined) {
+    if (!Number.isFinite(body.unitCost) || body.unitCost < 0) {
+      const error = new Error("AI model unitCost must be a non-negative number");
+      error.statusCode = 400;
+      throw error;
+    }
+    clean.unitCost = body.unitCost;
+  }
+  return clean;
 }
 
 function effectiveConfig(db, projectId, accountId) {
@@ -220,6 +289,24 @@ function effectiveConfig(db, projectId, accountId) {
     capability,
     resolveModelConfig(db, { projectId, accountId, capability })
   ]));
+}
+
+function effectiveStageConfig(db, projectId, accountId) {
+  return Object.fromEntries(Object.entries(AI_STAGE_SPECS).map(([stageKey, spec]) => [
+    stageKey,
+    resolveStageSummary(db, projectId, accountId, stageKey, spec)
+  ]));
+}
+
+function resolveStageSummary(db, projectId, accountId, stageKey, spec) {
+  try {
+    return resolveModelConfig(db, {
+      projectId, accountId, nodeKey: stageKey, taskType: spec.taskType, capability: spec.capability
+    });
+  } catch (error) {
+    if (/^(No enabled AI model supports capability |AI model ".*" (?:does not exist|is disabled|does not support capability))/i.test(error.message || "")) return null;
+    throw error;
+  }
 }
 
 function supportedCapabilities(db, projectId, accountId) {
@@ -263,7 +350,10 @@ function upsertConfig(collectionName, predicate, identity, patch) {
       const nextDefaults = clean.defaults === undefined
         ? existing.defaults
         : { ...(existing.defaults || {}), ...clean.defaults };
-      Object.assign(existing, clean, { defaults: nextDefaults, ...identity, updatedAt: now });
+      const nextStages = clean.stages === undefined
+        ? existing.stages
+        : { ...(existing.stages || {}), ...clean.stages };
+      Object.assign(existing, clean, { defaults: nextDefaults, stages: nextStages, ...identity, updatedAt: now });
       return existing;
     }
     const created = { id: id("aicfg"), ...identity, ...clean, createdAt: now, updatedAt: now };
@@ -295,16 +385,21 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
         return true;
       }
       const body = sanitize(await parseBody(req));
+      const modelInput = modelMutation(body);
       const now = new Date().toISOString();
       const item = transaction((db) => {
+        const { provider, modelName } = modelInput;
+        if (db.aiModels.some((model) => model.provider === provider && model.modelName === modelName)) {
+          const error = new Error("AI model already exists for this provider");
+          error.statusCode = 409;
+          throw error;
+        }
         const created = {
-          ...body,
+          ...modelInput,
           id: id("model"),
-          provider: requiredText(body.provider, "provider"),
-          modelName: requiredText(body.modelName, "modelName"),
-          displayName: body.displayName || body.modelName,
-          capabilities: Array.isArray(body.capabilities) ? [...body.capabilities] : [],
-          status: body.status || "enabled",
+          provider,
+          modelName,
+          displayName: modelInput.displayName || modelName,
           createdAt: now,
           updatedAt: now
         };
@@ -324,6 +419,7 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
       return true;
     }
     const body = sanitize(await parseBody(req));
+    const modelInput = modelMutation(body, { partial: true });
     const item = transaction((db) => {
       const target = db.aiModels.find((model) => model.id === modelMatch[1]);
       if (!target) {
@@ -331,11 +427,18 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
         error.statusCode = 404;
         throw error;
       }
-      delete body.id;
-      Object.assign(target, body, { updatedAt: new Date().toISOString() });
+      const provider = modelInput.provider || target.provider;
+      const modelName = modelInput.modelName || target.modelName;
+      if (db.aiModels.some((model) => model.id !== target.id
+        && model.provider === provider && model.modelName === modelName)) {
+        const error = new Error("AI model already exists for this provider");
+        error.statusCode = 409;
+        throw error;
+      }
+      Object.assign(target, modelInput, { updatedAt: new Date().toISOString() });
       return target;
     });
-    auditMutation(req, user, "aiModel", item.id, "", body);
+    auditMutation(req, user, "aiModel", item.id, "", modelInput);
     sendJson(res, 200, { item: publicModel(item) }, cors);
     return true;
   }
@@ -383,8 +486,13 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
     return false;
   }
 
-  sendJson(res, 200, { config: sanitize(config), effective: effectiveConfig(db, projectId, accountId) }, cors);
+  sendJson(res, 200, {
+    config: sanitize(config),
+    effective: effectiveConfig(db, projectId, accountId),
+    effectiveStages: effectiveStageConfig(db, projectId, accountId),
+    stageSpecs: AI_STAGE_SPECS
+  }, cors);
   return true;
 }
 
-module.exports = { handleAiConfigRoutes };
+module.exports = { effectiveStageConfig, handleAiConfigRoutes };

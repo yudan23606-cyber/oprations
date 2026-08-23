@@ -16,21 +16,25 @@ function resolveModelConfig(db, context = {}) {
   if (!capability) throw new Error("AI model capability is required");
 
   const nodeConfig = context.nodeConfig || {};
-  const accountConfig = context.accountId ? configFor(
+  const accountItem = context.accountId ? configItem(
     db?.accountAiConfigs,
     (item) => item.accountId === context.accountId
-      && (!item.projectId || item.projectId === context.projectId),
-    capability
-  ) : {};
-  const projectConfig = context.projectId ? configFor(
+      && (!item.projectId || item.projectId === context.projectId)
+  ) : null;
+  const projectItem = context.projectId ? configItem(
     db?.projectAiConfigs,
-    (item) => item.projectId === context.projectId,
-    capability
-  ) : {};
+    (item) => item.projectId === context.projectId
+  ) : null;
+  const accountStage = stageConfigFor(accountItem, context.nodeKey, context.taskType);
+  const accountConfig = capabilityConfigFor(accountItem, capability);
+  const projectStage = stageConfigFor(projectItem, context.nodeKey, context.taskType);
+  const projectConfig = capabilityConfigFor(projectItem, capability);
   const route = routeFor(db, context.taskType, capability);
   const levels = [
     { config: nodeConfig, source: "node" },
+    { config: accountStage, source: "account-stage" },
     { config: accountConfig, source: "account" },
+    { config: projectStage, source: "project-stage" },
     { config: projectConfig, source: "project" },
     { config: route, source: "system-route" }
   ];
@@ -57,13 +61,29 @@ function resolveModelConfig(db, context = {}) {
     primaryModel,
     fallbackModel,
     source,
-    parameters: mergeParameters(route, projectConfig, accountConfig, nodeConfig)
+    parameters: mergeParameters(
+      route,
+      projectConfig,
+      projectStage,
+      accountConfig,
+      accountStage,
+      nodeConfig
+    )
   };
 }
 
-function configFor(collection, predicate, capability) {
-  const item = (Array.isArray(collection) ? collection : []).find(predicate);
+function configItem(collection, predicate) {
+  return (Array.isArray(collection) ? collection : []).find(predicate) || null;
+}
+
+function capabilityConfigFor(item, capability) {
   return item?.defaults?.[capability] || item?.capabilities?.[capability] || {};
+}
+
+function stageConfigFor(item, nodeKey, taskType) {
+  if (!item) return {};
+  const stages = item.stages || item.stageDefaults || {};
+  return (nodeKey && stages[nodeKey]) || (taskType && stages[taskType]) || {};
 }
 
 function routeFor(db, taskType, capability) {

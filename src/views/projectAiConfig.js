@@ -39,8 +39,33 @@ function optionsFor(capability, selected, inheritedLabel) {
 function effectiveLabel(effective) {
   if (!effective) return "暂无可用模型";
   const model = effective.primaryModel?.displayName || effective.primaryModel?.modelName || effective.primaryModel?.id || "未配置";
-  const source = { account: "账号设置", project: "继承项目", "system-route": "继承系统路由", "system-compatible": "继承系统可用模型" }[effective.source] || effective.source || "继承设置";
+  const source = {
+    node: "工作流节点",
+    "account-stage": "账号阶段设置",
+    account: "账号能力默认",
+    "project-stage": "项目阶段设置",
+    project: "项目能力默认",
+    "system-route": "系统路由",
+    "system-compatible": "系统可用模型"
+  }[effective.source] || effective.source || "继承设置";
   return `${source}：${model}`;
+}
+
+function stageRows(payload, isAccountScope) {
+  const stages = payload?.config?.stages || {};
+  const stageSpecs = payload?.stageSpecs || {};
+  return Object.entries(stageSpecs).map(([stageKey, spec]) => {
+    const selection = stages[stageKey] || {};
+    const inherited = effectiveLabel(payload?.effectiveStages?.[stageKey]);
+    const emptyLabel = isAccountScope ? `继承项目阶段设置（${inherited}）` : `继承系统设置（${inherited}）`;
+    const reserved = spec.reserved ? " · 预留阶段" : "";
+    return `
+      <div class="ai-config-row" data-stage="${esc(stageKey)}" data-capability="${esc(spec.capability)}">
+        <div><strong>${esc(spec.label || stageKey)}</strong><p class="small muted inherited">当前生效：${esc(inherited)}${esc(reserved)}</p></div>
+        <label>主模型<select name="stagePrimaryModelId">${optionsFor(spec.capability, selection.primaryModelId, emptyLabel)}</select></label>
+        <label>备用模型<select name="stageFallbackModelId">${optionsFor(spec.capability, selection.fallbackModelId, "不设置备用模型")}</select></label>
+      </div>`;
+  }).join("");
 }
 
 function capabilitiesFor(payload) {
@@ -83,7 +108,12 @@ export function renderProjectAiConfig(root, project) {
           ${accounts.map((account) => `<option value="${esc(account.id)}" ${account.id === selectedAccountId ? "selected" : ""}>账号：${esc(account.accountName)}</option>`).join("")}
         </select></label>
       </div>
-      ${payload ? `<form id="aiConfigForm" class="ai-config-list">${configRows(payload, isAccountScope)}<button class="primary" type="submit">保存模型配置</button></form>` : `<div class="empty">正在加载模型配置…</div>`}
+      ${payload ? `<form id="aiConfigForm" class="ai-config-list">
+        <h3>按生产阶段配置</h3>
+        ${stageRows(payload, isAccountScope)}
+        <details><summary>高级：按模型能力设置默认值</summary>${configRows(payload, isAccountScope)}</details>
+        <button class="primary" type="submit">保存模型配置</button>
+      </form>` : `<div class="empty">正在加载模型配置…</div>`}
       <p class="small muted" id="aiConfigMessage" role="status"></p>
     </section>`;
 
@@ -105,7 +135,17 @@ export function renderProjectAiConfig(root, project) {
   root.querySelector("#aiConfigForm")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const defaults = {};
-    root.querySelectorAll("[data-capability]").forEach((row) => {
+    const stages = {};
+    root.querySelectorAll("[data-stage]").forEach((row) => {
+      const stageKey = row.dataset.stage;
+      const existing = payload?.config?.stages?.[stageKey];
+      const primaryModelId = row.querySelector('[name="stagePrimaryModelId"]').value;
+      const fallbackModelId = row.querySelector('[name="stageFallbackModelId"]').value;
+      if (primaryModelId || fallbackModelId || existing) {
+        stages[stageKey] = { ...(primaryModelId ? { primaryModelId } : {}), ...(fallbackModelId ? { fallbackModelId } : {}) };
+      }
+    });
+    root.querySelectorAll("[data-capability]:not([data-stage])").forEach((row) => {
       const capability = row.dataset.capability;
       const existing = payload?.config?.defaults?.[capability];
       const primaryModelId = row.querySelector('[name="primaryModelId"]').value;
@@ -119,7 +159,7 @@ export function renderProjectAiConfig(root, project) {
       : `/api/projects/${project.id}/ai-config`;
     const message = root.querySelector("#aiConfigMessage");
     try {
-      const response = await api.patch(endpoint, { defaults });
+      const response = await api.patch(endpoint, { defaults, stages });
       if (isAccountScope) state.accountAiConfigs[selectedAccountId] = response;
       else state.projectAiConfigs[project.id] = response;
       renderProjectAiConfig(root, project);

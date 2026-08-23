@@ -6,6 +6,7 @@ const {
   validateModelSelection
 } = require("../server/ai/modelCatalog");
 const { resolveModelConfig } = require("../server/ai/modelResolver");
+const { effectiveStageConfig } = require("../server/routes/aiConfigRoutes");
 const { defaultDatabase, normalizeDatabase } = require("../server/db");
 
 function model(id, capabilities = ["text_generation"], status = "enabled") {
@@ -100,13 +101,19 @@ test("an explicit enabled false flag disables a legacy model without status", ()
   );
 });
 
-test("catalog results recursively omit API secrets", () => {
+test("catalog results use a closed DTO and omit provider credentials", () => {
   const db = fixtureDb();
   db.aiModels[0].credentials = { apiKey: "secret", region: "cn" };
+  db.aiModels[0].providerKey = "provider-secret";
+  db.aiModels[0].capabilities = { text_generation: true, apiKey: "cap-secret" };
+  db.aiModels[0].unitCost = { amount: 1, apiKey: "cost-secret" };
 
-  assert.deepEqual(validateModelSelection(db, "node", "text_generation").credentials, {
-    region: "cn"
-  });
+  const selected = validateModelSelection(db, "node", "text_generation");
+  assert.equal(selected.credentials, undefined);
+  assert.equal(selected.providerKey, undefined);
+  assert.deepEqual(selected.capabilities, ["text_generation"]);
+  assert.equal(selected.unitCost, undefined);
+  assert.equal(selected.id, "node");
 });
 
 test("resolves node then account then project then system route", () => {
@@ -123,6 +130,26 @@ test("resolves node then account then project then system route", () => {
   assert.deepEqual([account.primaryModel.id, account.source], ["account", "account"]);
   assert.deepEqual([project.primaryModel.id, project.source], ["project", "project"]);
   assert.deepEqual([system.primaryModel.id, system.source], ["system", "system-route"]);
+});
+
+test("resolves account and project stage selections before capability defaults", () => {
+  const db = fixtureDb();
+  db.projectAiConfigs[0].stages = {
+    content: { primaryModelId: "project", temperature: 0.35 }
+  };
+  db.accountAiConfigs[0].stages = {
+    content: { primaryModelId: "node", fallbackModelId: "fallback", temperature: 0.25 }
+  };
+
+  const accountStage = resolveModelConfig(db, context({ nodeKey: "content" }));
+  const projectStage = resolveModelConfig(db, context({ nodeKey: "content", accountId: "missing" }));
+  const capabilityFallback = resolveModelConfig(db, context({ nodeKey: "material" }));
+
+  assert.deepEqual([accountStage.primaryModel.id, accountStage.source], ["node", "account-stage"]);
+  assert.equal(accountStage.fallbackModel.id, "fallback");
+  assert.equal(accountStage.parameters.temperature, 0.25);
+  assert.deepEqual([projectStage.primaryModel.id, projectStage.source], ["project", "project-stage"]);
+  assert.deepEqual([capabilityFallback.primaryModel.id, capabilityFallback.source], ["account", "account"]);
 });
 
 test("uses first compatible enabled model when no configured route resolves", () => {
@@ -252,4 +279,24 @@ test("throws a readable error for an empty compatible catalog", () => {
     () => resolveModelConfig(db, context()),
     /text_generation/i
   );
+});
+
+test("stage summaries keep unavailable capabilities explicit without failing the whole config", () => {
+  const db = {
+    aiModels: [model("text-only", ["text_generation"])],
+    projectAiConfigs: [], accountAiConfigs: [], modelRoutes: []
+  };
+
+  const stages = effectiveStageConfig(db, "p1", "");
+  assert.equal(stages.material.primaryModel.id, "text-only");
+  assert.equal(stages.video_generate, null);
+  assert.equal(stages.final_review, null);
+});
+
+test("stage summaries degrade stale disabled selections to unavailable", () => {
+  const db = fixtureDb();
+  db.aiModels.find((model) => model.id === "node").status = "disabled";
+  db.projectAiConfigs = [{ projectId: "project", stages: { topic: { primaryModelId: "node" } } }];
+
+  assert.equal(effectiveStageConfig(db, "project", "",).topic, null);
 });

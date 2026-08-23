@@ -385,19 +385,37 @@ test("M1 account and AI configuration API contracts", async (t) => {
       provider: "openai", modelName: "member-model", capabilities: ["reasoning"]
     })).status, 403);
     const created = await request(baseUrl, "POST", "/api/ai-models", adminToken, {
-      provider: "openai", modelName: "admin-model", displayName: "Admin Model", capabilities: ["reasoning"], apiKey: "secret"
+      provider: "openai", modelName: "admin-model", displayName: "Admin Model", capabilities: ["reasoning"],
+      apiKey: "secret", key: "raw-key", providerKey: "provider-key", openaiKey: "openai-key",
+      credential: "credential-value", credentials: { key: "nested-key" }
     });
     assert.equal(created.status, 201);
     assert.equal(created.body.item.apiKey, undefined);
+    for (const field of ["key", "providerKey", "openaiKey", "credential", "credentials"]) {
+      assert.equal(created.body.item[field], undefined, field);
+    }
+    assert.equal((await request(baseUrl, "POST", "/api/ai-models", adminToken, {
+      provider: "openai", modelName: "admin-model", capabilities: ["reasoning"]
+    })).status, 409);
+    assert.equal((await request(baseUrl, "POST", "/api/ai-models", adminToken, {
+      provider: "openai", modelName: "bad-capability", capabilities: ["shell_access"]
+    })).status, 400);
     assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${created.body.item.id}`, adminToken, { status: "disabled" })).status, 200);
+    assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${created.body.item.id}`, adminToken, {
+      capabilities: ["shell_access"]
+    })).status, 400);
   });
 
   await t.test("reads and updates project and account AI config with validation", async () => {
     const initial = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-config`, memberToken);
     assert.equal(initial.status, 200);
     assert.equal(initial.body.effective.disabled_only, undefined);
-    const models = (await request(baseUrl, "GET", "/api/ai-models?capability=reasoning", memberToken)).body.items;
-    const model = models[0];
+    const stageModelResponse = await request(baseUrl, "POST", "/api/ai-models", adminToken, {
+      provider: "mock", modelName: "stage-specific-model", displayName: "Stage Specific",
+      capabilities: ["text_generation", "reasoning", "review"]
+    });
+    assert.equal(stageModelResponse.status, 201);
+    const model = stageModelResponse.body.item;
     const account = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {
       platform: "xiaohongshu", accountName: "Account B"
     })).body.item;
@@ -407,6 +425,24 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(projectUpdate.status, 200);
     assert.equal(projectUpdate.body.config.apiKey, undefined);
     assert.equal(projectUpdate.body.effective.reasoning.primaryModel.id, model.id);
+
+    const stageUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
+      stages: {
+        topic: { primaryModelId: model.id },
+        content: { primaryModelId: model.id, fallbackModelId: model.id },
+        storyboard_generate: { primaryModelId: model.id }
+      }
+    });
+    assert.equal(stageUpdate.status, 200);
+    assert.equal(stageUpdate.body.config.stages.content.primaryModelId, model.id);
+    assert.equal(stageUpdate.body.effectiveStages.content.primaryModel.id, model.id);
+    assert.equal(stageUpdate.body.effectiveStages.content.source, "project-stage");
+    assert.equal(stageUpdate.body.effectiveStages.storyboard_generate.primaryModel.id, model.id);
+    const topics = await request(baseUrl, "POST", "/api/ai/topics", memberToken, {
+      projectId, count: 1, trigger: "stage model routing"
+    });
+    assert.equal(topics.status, 200);
+    assert.equal(topics.body.ai.route.modelName, model.modelName);
     assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-config`, memberToken)).status, 403);
 
     const accountUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${account.id}/ai-config`, memberToken, config);
@@ -430,12 +466,17 @@ test("M1 account and AI configuration API contracts", async (t) => {
       defaults: { video_generation: { primaryModelId: "model_missing" } }
     });
     assert.equal(invalid.status, 400);
+
+    const invalidStage = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
+      stages: { unknown_stage: { primaryModelId: model.id } }
+    });
+    assert.equal(invalidStage.status, 400);
   });
 
   await t.test("lists only project execution logs and audits mutations without secrets", async () => {
     const ownLogs = await request(baseUrl, "GET", `/api/projects/${projectId}/ai-executions`, memberToken);
     assert.equal(ownLogs.status, 200);
-    assert.equal(ownLogs.body.items.length, 11 + credentialLogAttacks.length);
+    assert.equal(ownLogs.body.items.length, 12 + credentialLogAttacks.length);
     assert.ok(ownLogs.body.items.every((item) => item.projectId === projectId));
     const execution = ownLogs.body.items.find((item) => item.id === "ai_exec_public_contract");
     assert.deepEqual(execution, {
@@ -619,9 +660,19 @@ test("M1 account and AI configuration API contracts", async (t) => {
     const workflow = await request(baseUrl, "POST", `/api/projects/${projectId}/workflows`, memberToken, {
       name: "M1 workflow patch contract",
       targetPlatforms: ["douyin"],
-      platformAccountIds: [active.id]
+      platformAccountIds: [active.id],
+      nodeAiConfig: {
+        material: { primaryModelId: db.aiModels[0].id, fallbackModelId: db.aiModels[1].id }
+      }
     });
     assert.equal(workflow.status, 201);
+    assert.deepEqual(workflow.body.item.nodeAiConfig.material, {
+      executionMode: "使用项目默认AI",
+      agentId: "",
+      modelId: "",
+      primaryModelId: db.aiModels[0].id,
+      fallbackModelId: db.aiModels[1].id
+    });
 
     for (const accountId of ["account_other", inactive.id, "account_missing"]) {
       const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/workflows/${workflow.body.item.id}`, memberToken, {

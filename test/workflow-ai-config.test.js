@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const {
   executeWorkflowNode,
@@ -123,8 +124,29 @@ test("workflow UI serializes stable IDs and capability-filtered model selectors"
   assert.match(source, /name="platformAccountIds"/);
   assert.match(source, /formData\.getAll\("platformAccountIds"\)/);
   assert.match(source, /model\.capabilities\.includes\(capability\)/);
-  assert.match(source, /name="\$\{nodeKey\}ModelId"/);
+  assert.match(source, /name="\$\{nodeKey\}PrimaryModelId"/);
+  assert.match(source, /name="\$\{nodeKey\}FallbackModelId"/);
   assert.doesNotMatch(source, /name="platformAccountsText"/);
+});
+
+test("workflow UI serializes primary and fallback models for every M1 stage", async () => {
+  global.location = { hostname: "localhost" };
+  global.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  const moduleUrl = `${pathToFileURL(path.join(__dirname, "..", "src", "views", "workflows.js")).href}?stage=${Date.now()}`;
+  const { workflowPayloadFromFormData } = await import(moduleUrl);
+  const form = new FormData();
+  for (const stage of ["material", "content", "review", "retro"]) {
+    form.set(`${stage}PrimaryModelId`, `${stage}-primary`);
+    form.set(`${stage}FallbackModelId`, `${stage}-fallback`);
+  }
+
+  const payload = workflowPayloadFromFormData(form);
+  for (const stage of ["material", "content", "review", "retro"]) {
+    assert.deepEqual(payload.nodeAiConfig[stage], {
+      primaryModelId: `${stage}-primary`,
+      fallbackModelId: `${stage}-fallback`
+    });
+  }
 });
 
 test("workflow execution routes all four M1 nodes through resolved orchestration", () => {

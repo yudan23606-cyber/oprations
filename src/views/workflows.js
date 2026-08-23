@@ -18,6 +18,13 @@ const DEFAULT_CONTENT_TYPES = {
   网站: "网页文章"
 };
 
+const M1_WORKFLOW_NODE_SPECS = Object.freeze({
+  material: { label: "素材整理", capability: "text_generation" },
+  content: { label: "文案生成", capability: "text_generation" },
+  review: { label: "内容审核", capability: "review" },
+  retro: { label: "数据复盘", capability: "reasoning" }
+});
+
 export const M3_WORKFLOW_NODE_SPECS = Object.freeze({
   video_script: { label: "视频脚本", capability: "text_generation" },
   storyboard_generate: { label: "自动分镜", capability: "text_generation" },
@@ -43,12 +50,17 @@ export function compatibleM3Models(models, capability) {
   });
 }
 
-function nodeModelSelector(nodeKey, label, capability) {
+function nodeModelSelector(nodeKey, label, capability, config = {}) {
   const models = compatibleM3Models(state.aiModels, capability);
-  return `<label>${label}<select name="${nodeKey}ModelId" data-capability="${capability}">
-    <option value="">继承账号/项目默认模型</option>
-    ${models.map((model) => `<option value="${esc(model.id)}">${esc(model.displayName || model.modelName || model.id)}</option>`).join("")}
-  </select></label>`;
+  const options = (selectedId, emptyLabel) => [
+    `<option value="">${emptyLabel}</option>`,
+    ...models.map((model) => `<option value="${esc(model.id)}" ${model.id === selectedId ? "selected" : ""}>${esc(model.displayName || model.modelName || model.id)}</option>`)
+  ].join("");
+  return `<fieldset class="stack" data-workflow-node="${esc(nodeKey)}">
+    <legend>${esc(label)}</legend>
+    <label>主模型<select name="${nodeKey}PrimaryModelId" data-capability="${capability}">${options(config.primaryModelId || config.modelId || "", "继承账号/项目阶段模型")}</select></label>
+    <label>备用模型<select name="${nodeKey}FallbackModelId" data-capability="${capability}">${options(config.fallbackModelId || "", "继承账号/项目备用模型")}</select></label>
+  </fieldset>`;
 }
 
 function m3NodeModelSelector(nodeKey, spec, config = {}) {
@@ -202,6 +214,14 @@ export function workflowPayloadFromFormData(formData) {
     if (selectedAccount?.platform) data.targetPlatforms = [selectedAccount.platform];
   }
   data.characterId = formData.get("characterId") || "";
+  const nodeAiConfig = {};
+  for (const nodeType of Object.keys(M1_WORKFLOW_NODE_SPECS)) {
+    if (!formData.has(`${nodeType}PrimaryModelId`) && !formData.has(`${nodeType}FallbackModelId`)) continue;
+    nodeAiConfig[nodeType] = {
+      primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "",
+      fallbackModelId: formData.get(`${nodeType}FallbackModelId`) || ""
+    };
+  }
   const m3Enabled = formData.has("m3Enabled");
   if (m3Enabled) {
     data.m3 = {
@@ -211,21 +231,25 @@ export function workflowPayloadFromFormData(formData) {
       targetDurationSeconds: Number(formData.get("m3TargetDurationSeconds")),
       reviewPolicyOverride: formData.get("m3ReviewPolicyOverride") || ""
     };
-    data.nodeAiConfig = Object.fromEntries(Object.keys(M3_WORKFLOW_NODE_SPECS).map((nodeType) => [
-      nodeType,
-      {
+    for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
+      nodeAiConfig[nodeType] = {
         primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "",
         fallbackModelId: formData.get(`${nodeType}FallbackModelId`) || ""
-      }
-    ]));
+      };
+    }
   } else if (formData.get("m3Configured") === "true") {
     data.m3 = { enabled: false };
   }
+  if (Object.keys(nodeAiConfig).length) data.nodeAiConfig = nodeAiConfig;
   delete data.m3Enabled;
   delete data.m3Configured;
   delete data.m3TargetDurationSeconds;
   delete data.m3ReviewPolicyOverride;
   for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
+    delete data[`${nodeType}PrimaryModelId`];
+    delete data[`${nodeType}FallbackModelId`];
+  }
+  for (const nodeType of Object.keys(M1_WORKFLOW_NODE_SPECS)) {
     delete data[`${nodeType}PrimaryModelId`];
     delete data[`${nodeType}FallbackModelId`];
   }
@@ -248,11 +272,15 @@ export function workflowCharacterPatchPayload(payload) {
     characterId: payload?.characterId || ""
   };
   if (payload?.m3) patch.m3 = structuredClone(payload.m3);
-  if (payload?.m3?.enabled && payload?.nodeAiConfig) {
-    patch.nodeAiConfig = Object.fromEntries(Object.keys(M3_WORKFLOW_NODE_SPECS).map((nodeType) => [
-      nodeType,
-      structuredClone(payload.nodeAiConfig[nodeType] || {})
-    ]));
+  if (payload?.nodeAiConfig) {
+    const allowedNodes = new Set([
+      ...Object.keys(M1_WORKFLOW_NODE_SPECS),
+      ...(payload?.m3?.enabled ? Object.keys(M3_WORKFLOW_NODE_SPECS) : [])
+    ]);
+    const safeNodeAiConfig = Object.fromEntries(Object.entries(payload.nodeAiConfig)
+      .filter(([nodeType]) => allowedNodes.has(nodeType))
+      .map(([nodeType, config]) => [nodeType, structuredClone(config || {})]));
+    if (Object.keys(safeNodeAiConfig).length) patch.nodeAiConfig = safeNodeAiConfig;
   }
   return patch;
 }
@@ -318,10 +346,9 @@ export function renderWorkflows(root, { editingWorkflowId = "" } = {}) {
             </div>
           </div>
           <h3 class="wide">节点 AI 模型（只显示能力匹配的模型）</h3>
-          ${nodeModelSelector("material", "素材模型", "text_generation")}
-          ${nodeModelSelector("content", "成品模型", "text_generation")}
-          ${nodeModelSelector("review", "审核模型", "review")}
-          ${nodeModelSelector("retro", "复盘模型", "reasoning")}
+          ${Object.entries(M1_WORKFLOW_NODE_SPECS).map(([nodeType, spec]) => nodeModelSelector(
+            nodeType, spec.label, spec.capability, editingWorkflow?.nodeAiConfig?.[nodeType] || {}
+          )).join("")}
           <h3 class="wide">步骤1：基础信息</h3>
           <label class="wide">工作流名称<input name="name" required value="${esc(editingWorkflow?.name || `${project.name} 标准运营工作流`)}" /></label>
           <label>工作流用途<select name="purpose">${PURPOSES.map((item) => `<option ${item === editingWorkflow?.purpose ? "selected" : ""}>${item}</option>`).join("")}</select></label>

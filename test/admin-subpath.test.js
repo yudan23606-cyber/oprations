@@ -21,3 +21,14 @@ test("admin page prefixes API requests when served below /operation", () => {
   assert.match(source, /location\.pathname\.startsWith\("\/operation\/"\)/);
   assert.match(source, /fetch\(apiBase \+ path,/);
 });
+
+test("admin page manages the server-side AI model catalog without API keys", () => {
+  const source = fs.readFileSync(path.join(root, "server", "index.js"), "utf8");
+
+  assert.match(source, /id="modelCatalogForm"/);
+  assert.match(source, /id="modelsBody"/);
+  assert.match(source, /api\("\/api\/ai-models"/);
+  assert.match(source, /data-act='toggleModel'/);
+  const adminPage = source.slice(source.indexOf("function sendAdminPage"), source.indexOf("const server ="));
+  assert.doesNotMatch(adminPage, /name="apiKey"|name="token"|name="secret"/);
+});

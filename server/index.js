@@ -691,8 +691,13 @@ async function routeAiTopics(req, res, cors, user) {
     return;
   }
   const knowledge = db.knowledgeBase.filter((item) => item.projectId === projectId);
-  const result = await runModel({
-    projectId,
+  const result = await executeWorkflowNode({
+    db,
+    workflow: { id: `project-ai-${projectId}`, projectId, nodeAiConfig: {} },
+    workflowRunId: "",
+    accountId: "",
+    nodeKey: "topic",
+    capability: "reasoning",
     taskType: "选题生成",
     input: {
       project,
@@ -2337,11 +2342,11 @@ function createCollectionItem(collection, projectId, body, user, database) {
         notifyAdmin: body.notifyAdmin !== false
       },
       nodeAiConfig: {
-        topic: { executionMode: body.topicAiExecutionMode || "使用项目默认AI", agentId: body.topicAgentId || "", modelId: body.topicModelId || "" },
-        material: { executionMode: body.materialAiExecutionMode || "使用项目默认AI", agentId: body.materialAgentId || "", modelId: body.materialModelId || "" },
-        content: { executionMode: body.contentAiExecutionMode || "按平台Agent", agentId: body.contentAgentId || "", modelId: body.contentModelId || "" },
-        review: { executionMode: body.reviewAiExecutionMode || "内容审核Agent", agentId: body.reviewAgentId || "", modelId: body.reviewModelId || "" },
-        retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "" },
+        topic: { executionMode: body.topicAiExecutionMode || "使用项目默认AI", agentId: body.topicAgentId || "", modelId: body.topicModelId || "", ...(body.nodeAiConfig?.topic || {}) },
+        material: { executionMode: body.materialAiExecutionMode || "使用项目默认AI", agentId: body.materialAgentId || "", modelId: body.materialModelId || "", ...(body.nodeAiConfig?.material || {}) },
+        content: { executionMode: body.contentAiExecutionMode || "按平台Agent", agentId: body.contentAgentId || "", modelId: body.contentModelId || "", ...(body.nodeAiConfig?.content || {}) },
+        review: { executionMode: body.reviewAiExecutionMode || "内容审核Agent", agentId: body.reviewAgentId || "", modelId: body.reviewModelId || "", ...(body.nodeAiConfig?.review || {}) },
+        retro: { executionMode: body.retroAiExecutionMode || "数据复盘Agent", agentId: body.retroAgentId || "", modelId: body.retroModelId || "", ...(body.nodeAiConfig?.retro || {}) },
         ...Object.fromEntries(M3_WORKFLOW_NODES.flatMap((nodeType) => (
           body.nodeAiConfig?.[nodeType] ? [[nodeType, structuredClone(body.nodeAiConfig[nodeType])]] : []
         )))
@@ -2608,6 +2613,26 @@ function sendAdminPage(res, headers = {}) {
             <div style="overflow:auto; max-height:420px"><table><thead><tr><th>时间</th><th>动作</th><th>资源</th><th>用户</th></tr></thead><tbody id="auditsBody"></tbody></table></div>
           </section>
         </div>
+
+        <section style="margin-top:16px">
+          <div class="toolbar"><div><h2>AI 模型目录</h2><p class="small">这里只登记模型身份和能力；API Key 始终由服务器环境变量管理。</p></div></div>
+          <form id="modelCatalogForm">
+            <label>供应商<select name="provider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option><option value="doubao">豆包/火山</option><option value="mock">Mock 测试</option></select></label>
+            <label>模型 ID<input name="modelName" required placeholder="例如 deepseek-chat" /></label>
+            <label>显示名称<input name="displayName" required placeholder="例如 DeepSeek Chat" /></label>
+            <label>状态<select name="status"><option value="enabled">启用</option><option value="disabled">停用</option></select></label>
+            <div class="wide row" style="justify-content:flex-start; flex-wrap:wrap">
+              <label><input type="checkbox" name="capabilities" value="text_generation" checked /> 文本生成</label>
+              <label><input type="checkbox" name="capabilities" value="reasoning" /> 推理策划</label>
+              <label><input type="checkbox" name="capabilities" value="vision" /> 视觉理解</label>
+              <label><input type="checkbox" name="capabilities" value="image_generation" /> 图片生成</label>
+              <label><input type="checkbox" name="capabilities" value="video_generation" /> 视频生成</label>
+              <label><input type="checkbox" name="capabilities" value="review" /> 内容审核</label>
+            </div>
+            <button class="primary wide" type="submit">新增模型</button>
+          </form>
+          <div style="overflow:auto; margin-top:14px"><table><thead><tr><th>名称</th><th>供应商</th><th>模型 ID</th><th>能力</th><th>状态</th><th>操作</th></tr></thead><tbody id="modelsBody"></tbody></table></div>
+        </section>
       </div>
     </main>
     <script>
@@ -2670,6 +2695,15 @@ function sendAdminPage(res, headers = {}) {
         form.gatePublish.checked = g.publish !== false;
         form.gateRetro.checked = g.retro !== false;
         renderProjects();
+        renderModels();
+      }
+
+      function renderModels(){
+        el("modelsBody").innerHTML = (state.aiModels || []).map(function(model){
+          var enabled = !["disabled","inactive","停用"].includes(String(model.status || "enabled").toLowerCase());
+          var capabilities = Array.isArray(model.capabilities) ? model.capabilities : Object.keys(model.capabilities || {}).filter(function(key){ return model.capabilities[key] === true; });
+          return "<tr><td>"+esc(model.displayName || model.modelName)+"</td><td>"+esc(model.provider)+"</td><td><code>"+esc(model.modelName)+"</code></td><td>"+esc(capabilities.join("、"))+"</td><td><span class='tag "+(enabled?"green":"red")+"'>"+(enabled?"启用":"停用")+"</span></td><td><button class='ghost' data-act='toggleModel' data-id='"+esc(model.id)+"' data-status='"+(enabled?"disabled":"enabled")+"'>"+(enabled?"停用":"启用")+"</button></td></tr>";
+        }).join("");
       }
       function renderProjects(){
         var users = state.users || [];
@@ -2705,6 +2739,17 @@ function sendAdminPage(res, headers = {}) {
           await load();
         } catch (err) { alert("创建失败：" + err.message); }
       });
+      el("modelCatalogForm").addEventListener("submit", async function(e){
+        e.preventDefault();
+        var form = e.currentTarget;
+        var capabilities = Array.from(form.querySelectorAll('[name="capabilities"]:checked')).map(function(input){ return input.value; });
+        if (!capabilities.length) { alert("请至少选择一个模型能力"); return; }
+        try {
+          await api("/api/ai-models", { method:"POST", body:{ provider:form.provider.value, modelName:form.modelName.value, displayName:form.displayName.value, status:form.status.value, capabilities:capabilities } });
+          form.reset();
+          await load();
+        } catch (err) { alert("新增模型失败：" + err.message); }
+      });
       el("settingsForm").addEventListener("submit", async function(e){
         e.preventDefault();
         var form = e.currentTarget;
@@ -2735,6 +2780,14 @@ function sendAdminPage(res, headers = {}) {
           else if (act === "addMember") { var sel = el("member-" + pid); if (sel && sel.value) { await api("/api/projects/" + pid + "/members", { method:"POST", body:{ userId:sel.value, role:"运营人员" } }); await load(); } }
           else if (act === "removeMember") { await api("/api/projects/" + pid + "/members/" + btn.dataset.user, { method:"DELETE" }); await load(); }
         } catch (err) { alert("操作失败：" + err.message); }
+      });
+      el("modelsBody").addEventListener("click", async function(e){
+        var button = e.target.closest("[data-act='toggleModel']");
+        if (!button) return;
+        try {
+          await api("/api/ai-models/" + button.dataset.id, { method:"PATCH", body:{ status:button.dataset.status } });
+          await load();
+        } catch (err) { alert("更新模型失败：" + err.message); }
       });
       async function toggleUser(id, status){
         try { await api("/api/users/" + id, { method:"PATCH", body:{ status:status } }); await load(); }

@@ -1,5 +1,7 @@
 const ENABLED_STATUSES = new Set(["enabled", "active", "启用"]);
-const { sanitizeSensitive } = require("../sanitize");
+const PUBLIC_CAPABILITIES = new Set([
+  "text_generation", "reasoning", "review", "vision", "image_generation", "video_generation"
+]);
 
 function isEnabled(model) {
   if (model?.enabled === false) return false;
@@ -16,7 +18,26 @@ function supportsCapability(model, capability) {
 }
 
 function publicModel(model) {
-  return sanitizeSensitive(model);
+  if (!model || typeof model !== "object") return {};
+  const capabilities = Array.isArray(model.capabilities)
+    ? model.capabilities.filter((capability) => PUBLIC_CAPABILITIES.has(capability))
+    : model.capabilities && typeof model.capabilities === "object"
+      ? Object.entries(model.capabilities)
+        .filter(([capability, enabled]) => enabled === true && PUBLIC_CAPABILITIES.has(capability))
+        .map(([capability]) => capability)
+      : [];
+  return {
+    id: model.id,
+    provider: model.provider,
+    modelName: model.modelName,
+    displayName: model.displayName,
+    capabilities,
+    status: model.status,
+    enabled: model.enabled,
+    unitCost: Number.isFinite(model.unitCost) && model.unitCost >= 0 ? model.unitCost : undefined,
+    createdAt: model.createdAt,
+    updatedAt: model.updatedAt
+  };
 }
 
 function listCompatibleModels(db, capability) {
