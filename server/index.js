@@ -69,7 +69,7 @@ const DEFAULT_CONTENT_TYPES = {
 };
 
 function isMockProvider(provider) {
-  return String(provider || "").toLowerCase() === "mock";
+  return String(provider || "").trim().toLowerCase() === "mock";
 }
 
 function forbidden(res, cors, user, action, resourceType, projectId, ip) {
@@ -797,7 +797,9 @@ async function routeAdminSettings(req, res, cors, user) {
 function publicSettings(settings = {}) {
   const next = JSON.parse(JSON.stringify(settings));
   next.providers ||= {};
-  delete next.providers.mock;
+  Object.keys(next.providers).forEach((provider) => {
+    if (isMockProvider(provider)) delete next.providers[provider];
+  });
   next.apiMode = "real";
   if (isMockProvider(next.activeProvider)) next.activeProvider = "doubao";
   Object.entries(next.providers).forEach(([key, provider]) => {

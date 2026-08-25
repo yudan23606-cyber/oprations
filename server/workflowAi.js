@@ -127,7 +127,15 @@ function normalizeM3WorkflowConfiguration(db, workflow, { production = false } =
   if (!config || typeof config !== "object" || Array.isArray(config)) {
     throw invalidM3("M3 workflow configuration is invalid");
   }
-  if (config.enabled !== true) return { m3: { enabled: false } };
+  if (config.enabled !== true) {
+    if (production) {
+      const nodeAiConfig = workflow.nodeAiConfig || {};
+      for (const nodeType of M3_WORKFLOW_NODES) {
+        normalizedM3ModelConfig(db, nodeType, nodeAiConfig[nodeType], { production: true });
+      }
+    }
+    return { m3: { enabled: false } };
+  }
 
   const projectId = requiredM3Text(workflow.projectId, "projectId");
   const project = (Array.isArray(db?.projects) ? db.projects : [])

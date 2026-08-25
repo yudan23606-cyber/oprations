@@ -1,4 +1,5 @@
 const {
+  isMockProvider,
   listCompatibleModels,
   validateModelSelection,
   validateProductionModelSelection
@@ -56,7 +57,7 @@ function resolveModelConfig(db, context = {}) {
   }
   if (!primaryModel) {
     const compatibleModels = listCompatibleModels(db, capability)
-      .filter((model) => !context.production || model.provider !== "mock");
+      .filter((model) => !context.production || !isMockProvider(model.provider));
     primaryModel = compatibleModels[0];
     source = "system-compatible";
     if (!primaryModel) throw new Error(`No enabled AI model supports capability "${capability}"`);

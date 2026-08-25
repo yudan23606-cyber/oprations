@@ -4,7 +4,7 @@ const PUBLIC_CAPABILITIES = new Set([
 ]);
 
 function isMockProvider(provider) {
-  return String(provider || "").toLowerCase() === "mock";
+  return String(provider || "").trim().toLowerCase() === "mock";
 }
 
 function isEnabled(model) {

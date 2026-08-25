@@ -21,7 +21,7 @@ function requiredModel(option, name) {
 }
 
 function isMockModel(model) {
-  return String(model?.provider || "").toLowerCase() === "mock";
+  return String(model?.provider || "").trim().toLowerCase() === "mock";
 }
 
 function newProductionModel(model, provider, displayName, capabilities, now) {
@@ -96,7 +96,7 @@ function remainingMockReferences(db, mockIds) {
 
 function migrateMockRoutes(db, mockIds, mockNames, doubao, seedance, counts) {
   for (const route of Array.isArray(db.modelRoutes) ? db.modelRoutes : []) {
-    const isMockRoute = String(route?.provider || "").toLowerCase() === "mock"
+    const isMockRoute = String(route?.provider || "").trim().toLowerCase() === "mock"
       || mockIds.has(route?.modelId)
       || mockNames.has(route?.modelName);
     if (!isMockRoute) continue;
@@ -114,12 +114,14 @@ function migrateProductionSettings(settings, doubao) {
   const nextSettings = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   nextSettings.apiMode = "real";
   nextSettings.productionModelMigrationCompleted = true;
-  if (String(nextSettings.activeProvider || "").toLowerCase() === "mock" || !nextSettings.activeProvider) {
+  if (String(nextSettings.activeProvider || "").trim().toLowerCase() === "mock" || !nextSettings.activeProvider) {
     nextSettings.activeProvider = doubao.provider;
   }
   nextSettings.providers ||= {};
   if (typeof nextSettings.providers === "object" && !Array.isArray(nextSettings.providers)) {
-    delete nextSettings.providers.mock;
+    Object.keys(nextSettings.providers).forEach((provider) => {
+      if (String(provider).trim().toLowerCase() === "mock") delete nextSettings.providers[provider];
+    });
   }
   return nextSettings;
 }

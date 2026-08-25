@@ -43,7 +43,7 @@ const MODEL_CAPABILITIES = new Set([
 ]);
 
 function isMockProvider(provider) {
-  return String(provider || "").toLowerCase() === "mock";
+  return String(provider || "").trim().toLowerCase() === "mock";
 }
 
 function decodedBase64LogText(value) {
@@ -299,7 +299,7 @@ function effectiveConfig(db, projectId, accountId) {
   const capabilities = supportedCapabilities(db, projectId, accountId);
   return Object.fromEntries([...capabilities].sort().map((capability) => [
     capability,
-    resolveModelConfig(db, { projectId, accountId, capability, production: true })
+    resolveProductionSummary(db, { projectId, accountId, capability })
   ]));
 }
 
@@ -311,10 +311,14 @@ function effectiveStageConfig(db, projectId, accountId) {
 }
 
 function resolveStageSummary(db, projectId, accountId, stageKey, spec) {
+  return resolveProductionSummary(db, {
+    projectId, accountId, nodeKey: stageKey, taskType: spec.taskType, capability: spec.capability
+  });
+}
+
+function resolveProductionSummary(db, context) {
   try {
-    return resolveModelConfig(db, {
-      projectId, accountId, nodeKey: stageKey, taskType: spec.taskType, capability: spec.capability, production: true
-    });
+    return resolveModelConfig(db, { ...context, production: true });
   } catch (error) {
     if (/^(No enabled AI model supports capability |AI model ".*" (?:does not exist|is disabled|does not support capability))/i.test(error.message || "")) return null;
     throw error;

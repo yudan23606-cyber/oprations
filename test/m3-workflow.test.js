@@ -732,7 +732,7 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
   const seed = httpSeed();
   seed.db.aiModels.push({
-    id: "mock-m3-model", provider: "mock", modelName: "mock-m3-model",
+    id: "mock-m3-model", provider: " Mock ", modelName: "mock-m3-model",
     capabilities: ["text_generation"], status: "enabled"
   });
   fs.writeFileSync(dataFile, JSON.stringify(seed.db));
@@ -776,6 +776,16 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
     }
   });
   assert.equal(mockSelection.status, 400);
+  const disabledMockSelection = await request(baseUrl, "POST", "/api/projects/project-a/workflows", seed.token, {
+    name: "Rejected disabled Mock storyboard workflow",
+    topicIds: ["topic-a"],
+    platformAccountIds: ["account-a"],
+    targetPlatforms: ["douyin"],
+    characterId: "character-primary",
+    nodeAiConfig: mockNodeAiConfig,
+    m3: { enabled: false }
+  });
+  assert.equal(disabledMockSelection.status, 400);
   const created = await request(baseUrl, "POST", "/api/projects/project-a/workflows", seed.token, {
     name: "Culture storyboard workflow",
     topicIds: ["topic-a"],
@@ -807,6 +817,12 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   assert.equal(created.body.item.characterSnapshot.name, "Culture host");
   assert.equal(JSON.stringify(created.body.item).includes("forged"), false);
   assert.equal(JSON.stringify(created.body.item).includes("must-not-persist"), false);
+
+  const disabledMockPatch = await request(baseUrl, "PATCH", `/api/projects/project-a/workflows/${created.body.item.id}`, seed.token, {
+    m3: { enabled: false },
+    nodeAiConfig: mockNodeAiConfig
+  });
+  assert.equal(disabledMockPatch.status, 400);
 
   const malformed = await request(
     baseUrl,

@@ -113,7 +113,10 @@ test("M1 account and AI configuration API contracts", async (t) => {
   db.projectAiConfigs.push({
     id: "legacy-mock-config",
     projectId: otherProjectId,
-    defaults: { reasoning: { primaryModelId: db.aiModels[0].id, fallbackModelId: db.aiModels[1].id } }
+    defaults: {
+      reasoning: { primaryModelId: db.aiModels[0].id, fallbackModelId: db.aiModels[1].id },
+      video_generation: { primaryModelId: db.aiModels[0].id }
+    }
   });
   db.modelRoutes.unshift({
     id: "route_reasoning",
@@ -500,6 +503,7 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.notEqual(systemInherited.body.effective.reasoning.primaryModel.provider, "mock");
     const legacyProjectConfig = await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-config`, adminToken);
     assert.equal(legacyProjectConfig.status, 200);
+    assert.equal(legacyProjectConfig.body.effective.video_generation, null);
     assert.equal(JSON.stringify(legacyProjectConfig.body.config).includes(db.aiModels[0].id), false);
     assert.equal(JSON.stringify(legacyProjectConfig.body.config).includes(db.aiModels[1].id), false);
 

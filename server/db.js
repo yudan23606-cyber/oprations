@@ -238,9 +238,11 @@ function normalizeDatabase(db) {
     db.settings.providers[key] = { ...defaultProviders[key], ...(db.settings.providers[key] || {}) };
   });
   if (productionMigrated) {
-    delete db.settings.providers.mock;
+    Object.keys(db.settings.providers).forEach((provider) => {
+      if (String(provider).trim().toLowerCase() === "mock") delete db.settings.providers[provider];
+    });
     db.settings.apiMode = "real";
-    if (db.settings.activeProvider === "mock") db.settings.activeProvider = "doubao";
+    if (String(db.settings.activeProvider || "").trim().toLowerCase() === "mock") db.settings.activeProvider = "doubao";
   }
   db.settings.featureFlags ||= defaultSettings().featureFlags;
   db.settings.autoMode = db.settings.autoMode === true;

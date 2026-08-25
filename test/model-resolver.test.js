@@ -161,6 +161,23 @@ test("uses first compatible enabled model when no configured route resolves", ()
   assert.equal(result.source, "system-compatible");
 });
 
+test("production resolution excludes Mock providers despite casing and whitespace", () => {
+  const db = {
+    aiModels: [
+      { id: "legacy-mock", provider: " Mock ", modelName: "legacy-mock", capabilities: ["text_generation"], status: "enabled" },
+      model("production-compatible", ["text_generation"])
+    ],
+    projectAiConfigs: [], accountAiConfigs: [], modelRoutes: []
+  };
+
+  const result = resolveModelConfig(db, context({
+    projectId: "none", accountId: "none", production: true
+  }));
+
+  assert.equal(result.primaryModel.id, "production-compatible");
+  assert.equal(result.primaryModel.provider, "test");
+});
+
 test("prefers an exact task route over an earlier generic capability route", () => {
   const db = fixtureDb();
   db.modelRoutes = [
