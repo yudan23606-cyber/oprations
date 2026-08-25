@@ -53,3 +53,31 @@ test("Seedance runtime config keeps provider credentials and endpoint IDs server
     delete require.cache[configPath];
   }
 });
+
+test("COS runtime config is bounded and parses the explicit supplier allowlist", () => {
+  const names = ["TENCENT_COS_SECRET_ID", "TENCENT_COS_SECRET_KEY", "TENCENT_COS_BUCKET",
+    "TENCENT_COS_REGION", "VIDEO_SUPPLIER_HOST_ALLOWLIST", "VIDEO_TRANSFER_MAX_BYTES",
+    "VIDEO_SIGNED_URL_EXPIRES_SECONDS"];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const configPath = require.resolve("../server/config");
+  try {
+    process.env.TENCENT_COS_SECRET_ID = "private-id";
+    process.env.TENCENT_COS_SECRET_KEY = "private-key";
+    process.env.TENCENT_COS_BUCKET = "videos-1250000000";
+    process.env.TENCENT_COS_REGION = "ap-guangzhou";
+    process.env.VIDEO_SUPPLIER_HOST_ALLOWLIST = " supplier.example,cdn.example, supplier.example ";
+    process.env.VIDEO_TRANSFER_MAX_BYTES = "999999999999";
+    process.env.VIDEO_SIGNED_URL_EXPIRES_SECONDS = "99999";
+    delete require.cache[configPath];
+    const { config } = require("../server/config");
+    assert.equal(config.cosSecretId, "private-id");
+    assert.equal(config.cosSecretKey, "private-key");
+    assert.equal(config.cosReady, true);
+    assert.deepEqual(config.videoSupplierHostAllowlist, ["supplier.example", "cdn.example"]);
+    assert.equal(config.videoTransferMaxBytes <= 2 * 1024 * 1024 * 1024, true);
+    assert.equal(config.videoSignedUrlExpiresSeconds, 3600);
+  } finally {
+    for (const name of names) original[name] === undefined ? delete process.env[name] : process.env[name] = original[name];
+    delete require.cache[configPath];
+  }
+});

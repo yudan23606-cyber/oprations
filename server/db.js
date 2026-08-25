@@ -341,7 +341,8 @@ const VIDEO_TASK_COPY_FIELDS = Object.freeze([
   "id", "projectId", "accountId", "videoProjectId", "storyboardId", "shotId", "shotVersionId",
   "modelId", "provider", "actorId", "controlledInput", "controlledInputHash", "idempotencyKey",
   "characterSnapshots", "assetSnapshots", "providerTaskId", "resultAssetId", "storageProvider",
-  "storageBucket", "storageObjectKey", "contentHash", "contentType", "contentLength"
+  "storageBucket", "storageRegion", "storageObjectKey", "contentHash", "contentType", "contentLength",
+  "durationSeconds"
 ]);
 const TERMINAL_VIDEO_TASK_STATUSES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
 const VIDEO_TASK_SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;

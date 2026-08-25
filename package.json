@@ -6,5 +6,8 @@
     "api:smoke": "node server/smoke-test.js",
     "test": "node --test test/*.test.js",
     "check": "node server/check-syntax.js"
+  },
+  "dependencies": {
+    "cos-nodejs-sdk-v5": "^3.0.0"
   }
 }

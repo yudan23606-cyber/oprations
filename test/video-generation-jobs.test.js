@@ -242,6 +242,115 @@ test("successful supplier polling advances only to transfer and never attaches a
   assert.equal(JSON.stringify(db).includes("supplier.example"), false);
 });
 
+test("supplier success is transferred to COS and atomically linked before domain success", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW
+  });
+  const storageRecord = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"a".repeat(64)}.mp4`,
+    contentHash: "a".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/video.mp4?secret=x" })
+  }, { videoStorage: { storeSupplierVideo: async () => storageRecord } }));
+  assert.equal(result.status, "SUCCEEDED");
+  assert.equal(db.assets.length, 2);
+  const generated = db.assets.find((asset) => asset.sourceType === "generated_video");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, generated.id);
+  assert.equal(db.videoGenerationTasks[0].resultAssetId, generated.id);
+  assert.equal(db.videoGenerationTasks[0].storageObjectKey, storageRecord.objectKey);
+  normalizeDatabase(db);
+  assert.equal(db.videoGenerationTasks[0].storageRegion, storageRecord.region);
+  assert.equal(db.videoGenerationTasks[0].durationSeconds, 5);
+  assert.equal(JSON.stringify(db).includes("supplier.example"), false);
+  assert.equal(JSON.stringify(db).includes("?secret"), false);
+});
+
+test("TRANSFERRING recovery re-queries supplier and reuses an existing matching asset", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-1", nextPollAt: NOW
+  });
+  const record = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"b".repeat(64)}.mp4`,
+    contentHash: "b".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  db.assets.push({
+    id: "asset-generated", projectId: "project-a", videoProjectId: "video-a", shotId: "shot-a",
+    shotVersionId: "shot-v1", sourceType: "generated_video", status: "active", storageProvider: "cos",
+    storageBucket: record.bucket, storageRegion: record.region, storageObjectKey: record.objectKey,
+    contentHash: record.contentHash, contentType: record.contentType, contentLength: record.contentLength,
+    durationSeconds: record.durationSeconds
+  });
+  let polls = 0;
+  let transfers = 0;
+  let verifies = 0;
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => { polls += 1; return { status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/fresh.mp4" }; }
+  }, { videoStorage: {
+    verifyStoredVideo: async () => { verifies += 1; return true; },
+    storeSupplierVideo: async () => { transfers += 1; return record; }
+  } }));
+  assert.equal(result.status, "SUCCEEDED");
+  assert.equal(polls, 0);
+  assert.equal(transfers, 0);
+  assert.equal(verifies, 1);
+  assert.equal(db.assets.length, 2);
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, "asset-generated");
+});
+
+test("authorization drift during COS transfer prevents asset linkage", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-1", nextPollAt: NOW
+  });
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/fresh.mp4" })
+  }, { videoStorage: { storeSupplierVideo: async () => {
+    db.shots[0].currentVersionId = "shot-v2";
+    return { bucket: "b", region: "r", objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"c".repeat(64)}.mp4`, contentHash: "c".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5 };
+  } } })), /shot version changed/i);
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+  assert.equal(db.videoGenerationTasks[0].status, "FAILED");
+});
+
+test("retryable COS failure stays TRANSFERRING and does not recreate Seedance task", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-1", nextPollAt: NOW
+  });
+  let creates = 0;
+  const error = Object.assign(new Error("raw COS secret"), { code: "COS_UPLOAD_UNAVAILABLE", retryable: true });
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    createTask: async () => { creates += 1; },
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/fresh.mp4" })
+  }, { videoStorage: { storeSupplierVideo: async () => { throw error; } } }));
+  assert.equal(result.status, "TRANSFERRING");
+  assert.equal(result.safeErrorCode, "COS_UPLOAD_UNAVAILABLE");
+  assert.equal(creates, 0);
+  assert.equal(JSON.stringify(db).includes("raw COS"), false);
+});
+
+test("invalid transferred media fails closed with a controlled storage error", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], { status: "TRANSFERRING", providerTaskId: "supplier-1", nextPollAt: NOW });
+  const error = Object.assign(new Error("raw ffprobe /private/path"), { code: "MEDIA_FORMAT_INVALID", retryable: false });
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/fresh.mp4" })
+  }, { videoStorage: { storeSupplierVideo: async () => { throw error; } } }));
+  assert.equal(result.status, "FAILED");
+  assert.equal(result.safeErrorCode, "MEDIA_FORMAT_INVALID");
+  assert.equal(JSON.stringify(db).includes("/private/path"), false);
+});
+
 test("stale shot, model, role and asset identities fail closed before provider work", async (t) => {
   const mutations = [
     ["shot version changed", (db) => { db.shots[0].currentVersionId = "shot-v2"; }],

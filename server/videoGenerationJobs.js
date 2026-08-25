@@ -29,7 +29,23 @@ const SAFE_FAILURE_MESSAGES = Object.freeze({
   PROVIDER_REJECTED: "Video generation request was rejected.",
   CONTENT_POLICY_REJECTED: "Video generation was rejected by content policy.",
   PROVIDER_AUTHORIZATION_FAILED: "Video generation provider authorization failed.",
-  PROVIDER_MALFORMED_RESPONSE: "Video generation provider returned an invalid response."
+  PROVIDER_MALFORMED_RESPONSE: "Video generation provider returned an invalid response.",
+  SUPPLIER_TIMEOUT: "Generated video transfer is temporarily unavailable.",
+  SUPPLIER_DOWNLOAD_FAILED: "Generated video transfer is temporarily unavailable.",
+  SUPPLIER_DNS_FAILED: "Generated video transfer is temporarily unavailable.",
+  VIDEO_TRANSFER_UNAVAILABLE: "Generated video transfer is temporarily unavailable.",
+  COS_UPLOAD_UNAVAILABLE: "Generated video storage is temporarily unavailable.",
+  COS_HEAD_UNAVAILABLE: "Generated video storage is temporarily unavailable.",
+  COS_HEAD_MISMATCH: "Generated video storage verification failed.",
+  MEDIA_TYPE_INVALID: "Generated video media validation failed.",
+  MEDIA_TOO_LARGE: "Generated video media validation failed.",
+  MEDIA_LENGTH_MISMATCH: "Generated video media validation failed.",
+  MEDIA_HASH_MISMATCH: "Generated video media validation failed.",
+  MEDIA_FORMAT_INVALID: "Generated video media validation failed.",
+  MEDIA_DURATION_INVALID: "Generated video media validation failed.",
+  SUPPLIER_HOST_REJECTED: "Generated video source was rejected.",
+  SUPPLIER_REDIRECT_LIMIT: "Generated video source was rejected.",
+  SUPPLIER_URL_INVALID: "Generated video source was rejected."
 });
 
 function fail(message, statusCode = 409) {
@@ -411,6 +427,134 @@ function safeFailure(error) {
   return { code, message: SAFE_FAILURE_MESSAGES[code], retryable: error?.retryable === true };
 }
 
+function storageRecord(value) {
+  const record = value && typeof value === "object" ? value : {};
+  const contentLength = Number(record.contentLength);
+  const durationSeconds = Number(record.durationSeconds);
+  const contentHash = typeof record.contentHash === "string" ? record.contentHash : "";
+  const objectKey = typeof record.objectKey === "string" ? record.objectKey : "";
+  if (!SAFE_ID.test(String(record.bucket || "")) || !SAFE_ID.test(String(record.region || ""))
+    || !/^projects\/[A-Za-z0-9._-]+\/videos\/[A-Za-z0-9._-]+\/shots\/[A-Za-z0-9._-]+\/versions\/[A-Za-z0-9._-]+\/[a-f0-9]{64}\.mp4$/.test(objectKey)
+    || !/^[a-f0-9]{64}$/.test(contentHash) || record.contentType !== "video/mp4"
+    || !Number.isSafeInteger(contentLength) || contentLength <= 0
+    || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    const error = new Error("invalid storage result");
+    error.code = "COS_HEAD_MISMATCH";
+    error.retryable = true;
+    throw error;
+  }
+  return {
+    bucket: record.bucket, region: record.region, objectKey, contentHash,
+    contentType: "video/mp4", contentLength, durationSeconds
+  };
+}
+
+async function transferSucceededVideo(task, temporaryVideoUrl, dependencies) {
+  if (!dependencies.videoStorage || typeof dependencies.videoStorage.storeSupplierVideo !== "function") {
+    return release(task, dependencies, (stored) => {
+      stored.status = "TRANSFERRING";
+      stored.pollCount = (Number(stored.pollCount) || 0) + 1;
+      stored.nextPollAt = clock(dependencies).toISOString();
+    });
+  }
+  transact(dependencies, (db) => {
+    const stored = liveOwnedTask(db, task.id, task.leaseToken);
+    findBindings(db, stored);
+    stored.status = "TRANSFERRING";
+    stored.pollCount = (Number(stored.pollCount) || 0) + 1;
+    stored.nextPollAt = clock(dependencies).toISOString();
+    stored.updatedAt = clock(dependencies).toISOString();
+  });
+  task.status = "TRANSFERRING";
+  const storedVideo = storageRecord(await dependencies.videoStorage.storeSupplierVideo({
+    supplierUrl: temporaryVideoUrl,
+    projectId: task.projectId,
+    videoProjectId: task.videoProjectId,
+    shotId: task.shotId,
+    shotVersionId: task.shotVersionId,
+    expectedDurationSeconds: task.controlledInput.durationSeconds
+  }));
+  return release(task, dependencies, (stored, db) => {
+    let asset = (db.assets || []).find((item) => item.projectId === stored.projectId
+      && item.videoProjectId === stored.videoProjectId && item.shotId === stored.shotId
+      && item.shotVersionId === stored.shotVersionId && item.sourceType === "generated_video"
+      && item.storageProvider === "cos" && item.storageObjectKey === storedVideo.objectKey
+      && item.contentHash === storedVideo.contentHash && item.status !== "deleted");
+    if (!asset) {
+      asset = {
+        id: id("asset"), projectId: stored.projectId, videoProjectId: stored.videoProjectId,
+        shotId: stored.shotId, shotVersionId: stored.shotVersionId, sourceType: "generated_video",
+        status: "active", storageProvider: "cos", storageBucket: storedVideo.bucket,
+        storageRegion: storedVideo.region, storageObjectKey: storedVideo.objectKey,
+        contentHash: storedVideo.contentHash, contentType: storedVideo.contentType,
+        contentLength: storedVideo.contentLength, durationSeconds: storedVideo.durationSeconds,
+        createdAt: clock(dependencies).toISOString(), updatedAt: clock(dependencies).toISOString()
+      };
+      db.assets ||= [];
+      db.assets.push(asset);
+    }
+    const shotVersion = (db.shotVersions || []).find((item) => item.id === stored.shotVersionId
+      && item.shotId === stored.shotId);
+    if (!shotVersion) throw fail("Shot version changed");
+    shotVersion.generatedVideoAssetId = asset.id;
+    shotVersion.updatedAt = clock(dependencies).toISOString();
+    stored.resultAssetId = asset.id;
+    stored.storageProvider = "cos";
+    stored.storageBucket = storedVideo.bucket;
+    stored.storageRegion = storedVideo.region;
+    stored.storageObjectKey = storedVideo.objectKey;
+    stored.contentHash = storedVideo.contentHash;
+    stored.contentType = storedVideo.contentType;
+    stored.contentLength = storedVideo.contentLength;
+    stored.durationSeconds = storedVideo.durationSeconds;
+    stored.status = "SUCCEEDED";
+    stored.safeErrorCode = null;
+    stored.safeErrorMessage = null;
+    stored.completedAt = clock(dependencies).toISOString();
+    stored.nextPollAt = null;
+  });
+}
+
+async function reuseExistingAsset(task, dependencies) {
+  if (task.status !== "TRANSFERRING" || typeof dependencies.videoStorage?.verifyStoredVideo !== "function") return null;
+  const snapshot = dependencies.readDatabase();
+  const asset = (snapshot.assets || []).find((item) => item.projectId === task.projectId
+    && item.videoProjectId === task.videoProjectId && item.shotId === task.shotId
+    && item.shotVersionId === task.shotVersionId && item.sourceType === "generated_video"
+    && item.storageProvider === "cos" && item.status !== "deleted");
+  if (!asset) return null;
+  const candidate = {
+    bucket: asset.storageBucket, region: asset.storageRegion, objectKey: asset.storageObjectKey,
+    contentHash: asset.contentHash, contentLength: Number(asset.contentLength)
+  };
+  if (!(await dependencies.videoStorage.verifyStoredVideo(candidate))) return null;
+  return release(task, dependencies, (stored, db) => {
+    const current = (db.assets || []).find((item) => item.id === asset.id
+      && item.shotVersionId === stored.shotVersionId && item.storageObjectKey === asset.storageObjectKey
+      && item.contentHash === asset.contentHash && item.status !== "deleted");
+    if (!current) throw fail("Generated video asset changed");
+    const shotVersion = (db.shotVersions || []).find((item) => item.id === stored.shotVersionId
+      && item.shotId === stored.shotId);
+    if (!shotVersion) throw fail("Shot version changed");
+    shotVersion.generatedVideoAssetId = current.id;
+    shotVersion.updatedAt = clock(dependencies).toISOString();
+    stored.resultAssetId = current.id;
+    stored.storageProvider = "cos";
+    stored.storageBucket = current.storageBucket;
+    stored.storageRegion = current.storageRegion;
+    stored.storageObjectKey = current.storageObjectKey;
+    stored.contentHash = current.contentHash;
+    stored.contentType = current.contentType;
+    stored.contentLength = current.contentLength;
+    stored.durationSeconds = current.durationSeconds;
+    stored.status = "SUCCEEDED";
+    stored.safeErrorCode = null;
+    stored.safeErrorMessage = null;
+    stored.completedAt = clock(dependencies).toISOString();
+    stored.nextPollAt = null;
+  });
+}
+
 function recordFailure(task, dependencies, error) {
   const failure = safeFailure(error);
   return transact(dependencies, (db) => {
@@ -482,7 +626,9 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
       if (committed.invalidated) throw fail(committed.invalidated);
       return committed.task;
     }
-    if (task.status === "TRANSFERRING") return release(task, dependencies, () => {});
+    if (task.status === "TRANSFERRING" && !dependencies.videoStorage) return release(task, dependencies, () => {});
+    const reused = await reuseExistingAsset(task, dependencies);
+    if (reused) return reused;
     if (typeof dependencies.provider.getTask !== "function") throw fail("Video generation provider is invalid", 500);
     const result = await dependencies.provider.getTask(task.providerTaskId);
     if (result?.status === "GENERATING") {
@@ -492,11 +638,7 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
       });
     }
     if (result?.status === "SUCCEEDED") {
-      return release(task, dependencies, (stored) => {
-        stored.status = "TRANSFERRING";
-        stored.pollCount = (Number(stored.pollCount) || 0) + 1;
-        stored.nextPollAt = clock(dependencies).toISOString();
-      });
+      return await transferSucceededVideo(task, result.temporaryVideoUrl, dependencies);
     }
     if (result?.status === "CANCELLED") {
       return release(task, dependencies, (stored) => {
