@@ -281,7 +281,7 @@ function normalizeDatabase(db) {
   db.storyboards ||= [];
   db.shots ||= [];
   db.shotVersions ||= [];
-  db.videoGenerationTasks ||= [];
+  db.videoGenerationTasks = normalizeVideoGenerationTasks(db.videoGenerationTasks);
   db.assetCandidates ||= [];
   db.assetConfirmations ||= [];
   db.assetRequirements ||= [];
@@ -332,6 +332,98 @@ function normalizeDatabase(db) {
   });
   require("./platformAccounts").migrateLegacyPlatformAccounts(db);
   return db;
+}
+
+const VIDEO_TASK_STATUSES = new Set([
+  "QUEUED", "SUBMITTING", "GENERATING", "TRANSFERRING", "SUCCEEDED", "FAILED", "CANCELLED"
+]);
+const VIDEO_TASK_COPY_FIELDS = Object.freeze([
+  "id", "projectId", "accountId", "videoProjectId", "storyboardId", "shotId", "shotVersionId",
+  "modelId", "provider", "actorId", "controlledInput", "controlledInputHash", "idempotencyKey",
+  "characterSnapshots", "assetSnapshots", "providerTaskId", "resultAssetId", "storageProvider",
+  "storageBucket", "storageObjectKey", "contentHash", "contentType", "contentLength"
+]);
+const TERMINAL_VIDEO_TASK_STATUSES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
+const VIDEO_TASK_SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const VIDEO_TASK_HASH = /^[a-f0-9]{64}$/;
+
+function normalizedVideoTaskTime(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) ? date.toISOString() : null;
+}
+
+function normalizedVideoTaskCount(value) {
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+function invalidVideoTaskRecord(record) {
+  return {
+    ...(typeof record?.id === "string" && VIDEO_TASK_SAFE_ID.test(record.id) ? { id: record.id } : {}),
+    status: "FAILED",
+    attemptCount: normalizedVideoTaskCount(record?.attemptCount),
+    pollCount: normalizedVideoTaskCount(record?.pollCount),
+    nextPollAt: null,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    safeErrorCode: "INVALID_TASK_RECORD",
+    safeErrorMessage: "Video generation task record was invalid.",
+    submittedAt: null,
+    completedAt: null,
+    createdAt: null,
+    updatedAt: null
+  };
+}
+
+function validVideoTaskStructure(record, status) {
+  const ids = [
+    "id", "projectId", "accountId", "videoProjectId", "storyboardId", "shotId", "shotVersionId",
+    "modelId", "actorId"
+  ];
+  if (!ids.every((field) => typeof record[field] === "string" && VIDEO_TASK_SAFE_ID.test(record[field]))) return false;
+  if (record.provider !== "seedance") return false;
+  if (!VIDEO_TASK_HASH.test(record.controlledInputHash || "") || !VIDEO_TASK_HASH.test(record.idempotencyKey || "")) return false;
+  if (!record.controlledInput || typeof record.controlledInput !== "object" || Array.isArray(record.controlledInput)) return false;
+  if (!Array.isArray(record.characterSnapshots) || !Array.isArray(record.assetSnapshots)) return false;
+  if (["GENERATING", "TRANSFERRING", "SUCCEEDED"].includes(status)
+    && (typeof record.providerTaskId !== "string" || !VIDEO_TASK_SAFE_ID.test(record.providerTaskId))) return false;
+  return record.providerTaskId == null
+    || (typeof record.providerTaskId === "string" && VIDEO_TASK_SAFE_ID.test(record.providerTaskId));
+}
+
+function normalizeVideoGenerationTask(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  const rawStatus = typeof record.status === "string" ? record.status.trim().toUpperCase() : "";
+  const validStatus = VIDEO_TASK_STATUSES.has(rawStatus);
+  if (!validStatus || !validVideoTaskStructure(record, rawStatus)) return invalidVideoTaskRecord(record);
+  const normalized = {};
+  for (const field of VIDEO_TASK_COPY_FIELDS) {
+    if (Object.hasOwn(record, field)) normalized[field] = structuredClone(record[field]);
+  }
+  normalized.status = rawStatus;
+  normalized.attemptCount = normalizedVideoTaskCount(record.attemptCount);
+  normalized.pollCount = normalizedVideoTaskCount(record.pollCount);
+  normalized.nextPollAt = normalizedVideoTaskTime(record.nextPollAt);
+  const leaseToken = typeof record.leaseToken === "string" && /^[A-Za-z0-9_-]{16,200}$/.test(record.leaseToken)
+    ? record.leaseToken : null;
+  const leaseExpiresAt = normalizedVideoTaskTime(record.leaseExpiresAt);
+  normalized.leaseToken = TERMINAL_VIDEO_TASK_STATUSES.has(normalized.status) ? null : leaseToken;
+  normalized.leaseExpiresAt = normalized.leaseToken ? leaseExpiresAt : null;
+  normalized.safeErrorCode = typeof record.safeErrorCode === "string"
+    ? record.safeErrorCode.slice(0, 100) : null;
+  normalized.safeErrorMessage = typeof record.safeErrorMessage === "string"
+    ? record.safeErrorMessage.slice(0, 300) : null;
+  normalized.submittedAt = normalizedVideoTaskTime(record.submittedAt);
+  normalized.completedAt = normalizedVideoTaskTime(record.completedAt);
+  normalized.createdAt = normalizedVideoTaskTime(record.createdAt);
+  normalized.updatedAt = normalizedVideoTaskTime(record.updatedAt);
+  return normalized;
+}
+
+function normalizeVideoGenerationTasks(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map(normalizeVideoGenerationTask).filter(Boolean);
 }
 
 function defaultMockModels(now = new Date().toISOString()) {

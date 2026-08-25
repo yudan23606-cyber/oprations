@@ -80,6 +80,31 @@ test("Seedance submits a closed Ark video task and normalizes its id", async () 
   assert.equal(JSON.stringify(body).includes("shot-version-1"), false);
 });
 
+test("Seedance coalesces concurrent internal idempotency metadata without sending unsupported Ark fields", async () => {
+  let releases;
+  let requests = 0;
+  const provider = createSeedanceProvider({
+    baseUrl: BASE_URL,
+    apiKey: API_KEY,
+    modelId: MODEL_ID,
+    now: () => SUBMITTED_AT,
+    fetchImpl: async (url, init) => {
+      requests += 1;
+      assert.equal(Object.hasOwn(init.headers, "Idempotency-Key"), false);
+      assert.equal(Object.hasOwn(JSON.parse(init.body), "idempotencyKey"), false);
+      await new Promise((resolve) => { releases = resolve; });
+      return jsonResponse(200, { id: "task-coalesced" });
+    }
+  });
+  const request = validInput({ idempotencyKey: "a".repeat(64) });
+  const first = provider.createTask(request);
+  const second = provider.createTask(request);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1);
+  releases();
+  assert.deepEqual(await first, await second);
+});
+
 test("Seedance maps supplier success without exposing the raw response", async () => {
   const provider = providerReturning({
     id: "task-1",

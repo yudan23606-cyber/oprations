@@ -92,6 +92,39 @@ test("database normalization creates durable video task storage", () => {
   assert.deepEqual(db.videoGenerationTasks, []);
 });
 
+test("database normalization closes corrupted and legacy video task records", () => {
+  const corruptCollection = fixture();
+  corruptCollection.videoGenerationTasks = { bad: true };
+  normalizeDatabase(corruptCollection);
+  assert.deepEqual(corruptCollection.videoGenerationTasks, []);
+
+  const legacy = fixture();
+  legacy.videoGenerationTasks = [{
+    id: "video-task-old", status: "mystery", attemptCount: -4, pollCount: "9",
+    nextPollAt: "not-a-date", leaseToken: { secret: true }, leaseExpiresAt: "bad",
+    safeErrorMessage: { raw: "secret" }
+  }, { id: "video-task-known-state-but-corrupt", status: "GENERATING", providerTaskId: { raw: "secret" } }];
+  normalizeDatabase(legacy);
+  assert.deepEqual(legacy.videoGenerationTasks[0], {
+    id: "video-task-old",
+    status: "FAILED",
+    attemptCount: 0,
+    pollCount: 9,
+    nextPollAt: null,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    safeErrorCode: "INVALID_TASK_RECORD",
+    safeErrorMessage: "Video generation task record was invalid.",
+    submittedAt: null,
+    completedAt: null,
+    createdAt: null,
+    updatedAt: null
+  });
+  assert.equal(legacy.videoGenerationTasks[1].status, "FAILED");
+  assert.equal(legacy.videoGenerationTasks[1].safeErrorCode, "INVALID_TASK_RECORD");
+  assert.equal(JSON.stringify(legacy.videoGenerationTasks).includes("secret"), false);
+});
+
 test("queue is idempotent for a stable shot version, model and controlled input", () => {
   const db = fixture();
   const first = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
@@ -114,12 +147,64 @@ test("provider creation is committed once and restart recovery reuses supplier t
     getTask: async () => ({ status: "GENERATING" })
   };
   const first = await processVideoGenerationTask(task.id, deps(db, provider));
-  assert.equal(first.providerTaskId, "supplier-1");
+  assert.equal(Object.hasOwn(first, "providerTaskId"), false);
+  assert.equal(db.videoGenerationTasks[0].providerTaskId, "supplier-1");
   assert.equal(first.status, "GENERATING");
   db.videoGenerationTasks[0].leaseExpiresAt = "2026-08-24T23:59:00.000Z";
   db.videoGenerationTasks[0].nextPollAt = NOW;
   await processVideoGenerationTask(task.id, deps(db, provider));
   assert.equal(creates, 1);
+});
+
+test("a long supplier create remains locally claimed past lease expiry and recovery cannot double-submit", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  let release;
+  let creates = 0;
+  const provider = {
+    createTask: async (providerInput) => {
+      creates += 1;
+      assert.equal(providerInput.idempotencyKey, db.videoGenerationTasks[0].idempotencyKey);
+      await new Promise((resolve) => { release = resolve; });
+      return { providerTaskId: "supplier-long", status: "GENERATING", submittedAt: NOW };
+    }
+  };
+  const first = processVideoGenerationTask(task.id, deps(db, provider));
+  await new Promise((resolve) => setImmediate(resolve));
+  db.videoGenerationTasks[0].leaseExpiresAt = "2026-08-24T23:59:00.000Z";
+  const recovered = await recoverDueVideoGenerationTasks(deps(db, provider));
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, provider)), /not claimable/i);
+  assert.equal(recovered, 0);
+  assert.equal(creates, 1);
+  release();
+  await first;
+  assert.equal(creates, 1);
+});
+
+test("processor renews its durable lease during a long provider call", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  let now = new Date(NOW);
+  let heartbeat;
+  let release;
+  const processing = processVideoGenerationTask(task.id, deps(db, {
+    createTask: async () => {
+      await new Promise((resolve) => { release = resolve; });
+      return { providerTaskId: "supplier-heartbeat", status: "GENERATING", submittedAt: NOW };
+    }
+  }, {
+    now: () => now,
+    leaseDurationMs: 3_000,
+    setIntervalImpl: (callback) => { heartbeat = callback; return { unref() {} }; },
+    clearIntervalImpl: () => {}
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const originalExpiry = db.videoGenerationTasks[0].leaseExpiresAt;
+  now = new Date("2026-08-25T00:00:02.000Z");
+  heartbeat();
+  assert.equal(new Date(db.videoGenerationTasks[0].leaseExpiresAt) > new Date(originalExpiry), true);
+  release();
+  await processing;
 });
 
 test("an active lease prevents concurrent workers from submitting twice", async () => {

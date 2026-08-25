@@ -14,6 +14,7 @@ const ALLOWED_RESOLUTIONS = new Set(["480p", "720p", "1080p"]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const MAX_REQUEST_TIMEOUT_MS = 120000;
 const MIN_REQUEST_TIMEOUT_MS = 10;
+const IDEMPOTENCY_KEY_PATTERN = /^[a-f0-9]{64}$/;
 
 function requiredString(value, label) {
   if (typeof value !== "string" || !value.trim()) throw new TypeError(`${label} is required`);
@@ -107,6 +108,14 @@ function requestTimeoutMs(value) {
   return Math.min(value, MAX_REQUEST_TIMEOUT_MS);
 }
 
+function internalIdempotencyKey(input) {
+  if (input?.idempotencyKey === undefined) return "";
+  if (typeof input.idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(input.idempotencyKey)) {
+    throw new TypeError("idempotencyKey is invalid");
+  }
+  return input.idempotencyKey;
+}
+
 function isAbortError(error) {
   return error?.name === "AbortError";
 }
@@ -159,6 +168,7 @@ function createSeedanceProvider({
   const normalizedApiKey = requiredString(apiKey, "apiKey");
   const normalizedModelId = safeIdentifier(modelId, "modelId");
   const safeTimeoutMs = requestTimeoutMs(timeoutMs);
+  const activeCreates = new Map();
   if (typeof now !== "function") throw new TypeError("now is invalid");
 
   async function request(path, init) {
@@ -195,17 +205,29 @@ function createSeedanceProvider({
 
   return {
     async createTask(input) {
-      const payload = await request(TASKS_PATH, {
-        method: "POST",
-        body: JSON.stringify(closedTaskRequest(input, normalizedModelId))
-      });
-      const providerTaskId = typeof payload?.id === "string" ? payload.id : "";
+      const key = internalIdempotencyKey(input);
+      if (key && activeCreates.has(key)) return activeCreates.get(key);
+      // Ark's public video-task API currently documents no idempotency header/body field.
+      // This key therefore coalesces only concurrent calls in this provider instance and is never sent upstream.
+      const operation = (async () => {
+        const payload = await request(TASKS_PATH, {
+          method: "POST",
+          body: JSON.stringify(closedTaskRequest(input, normalizedModelId))
+        });
+        const providerTaskId = typeof payload?.id === "string" ? payload.id : "";
+        try {
+          assertProviderTaskId(providerTaskId);
+        } catch {
+          throw providerError("PROVIDER_MALFORMED_RESPONSE");
+        }
+        return { providerTaskId, status: "GENERATING", submittedAt: timestamp(now) };
+      })();
+      if (key) activeCreates.set(key, operation);
       try {
-        assertProviderTaskId(providerTaskId);
-      } catch {
-        throw providerError("PROVIDER_MALFORMED_RESPONSE");
+        return await operation;
+      } finally {
+        if (key && activeCreates.get(key) === operation) activeCreates.delete(key);
       }
-      return { providerTaskId, status: "GENERATING", submittedAt: timestamp(now) };
     },
 
     async getTask(providerTaskId) {

@@ -21,6 +21,7 @@ const DEFAULT_LEASE_MS = 60_000;
 const MAX_LEASE_MS = 30 * 60_000;
 const MAX_POLL_DELAY_MS = 5 * 60_000;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const ACTIVE_VIDEO_TASKS = new Set();
 const SAFE_FAILURE_MESSAGES = Object.freeze({
   PROVIDER_TIMEOUT: "Video generation provider is temporarily unavailable.",
   PROVIDER_RATE_LIMITED: "Video generation provider is temporarily unavailable.",
@@ -219,7 +220,6 @@ function safeTask(task) {
   ];
   const result = {};
   for (const key of allowed) if (task[key] !== undefined) result[key] = task[key];
-  if (task.providerTaskId) result.providerTaskId = task.providerTaskId;
   return structuredClone(result);
 }
 
@@ -294,6 +294,7 @@ function transact(dependencies, mutator) {
 
 function claimTask(taskId, dependencies) {
   const now = clock(dependencies);
+  if (ACTIVE_VIDEO_TASKS.has(taskId)) throw fail("Video generation task is not claimable");
   const claimed = transact(dependencies, (db) => {
     collections(db);
     const task = db.videoGenerationTasks.find((item) => item.id === taskId);
@@ -322,6 +323,25 @@ function claimTask(taskId, dependencies) {
   });
   if (claimed.invalidated) throw fail(claimed.invalidated);
   return claimed;
+}
+
+function startLeaseHeartbeat(task, dependencies) {
+  const schedule = dependencies.setIntervalImpl || setInterval;
+  const cancel = dependencies.clearIntervalImpl || clearInterval;
+  const intervalMs = Math.max(250, Math.floor(leaseMs(dependencies) / 3));
+  const handle = schedule(() => {
+    try {
+      transact(dependencies, (db) => {
+        const stored = (db.videoGenerationTasks || []).find((item) => item.id === task.id);
+        if (!stored || stored.leaseToken !== task.leaseToken || TERMINAL_STATES.has(stored.status)) return;
+        const now = clock(dependencies);
+        stored.leaseExpiresAt = new Date(now.valueOf() + leaseMs(dependencies)).toISOString();
+        stored.updatedAt = now.toISOString();
+      });
+    } catch {}
+  }, intervalMs);
+  handle?.unref?.();
+  return () => cancel(handle);
 }
 
 function liveOwnedTask(db, taskId, leaseToken) {
@@ -425,6 +445,8 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   if (claim.terminal) return claim.terminal;
   if (claim.deferred) return claim.deferred;
   const task = claim.task;
+  ACTIVE_VIDEO_TASKS.add(task.id);
+  const stopLeaseHeartbeat = startLeaseHeartbeat(task, dependencies);
   try {
     if (!task.providerTaskId) {
       if (typeof dependencies.provider.createTask !== "function") throw fail("Video generation provider is invalid", 500);
@@ -489,6 +511,9 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   } catch (error) {
     if (error?.statusCode) throw error;
     return recordFailure(task, dependencies, error);
+  } finally {
+    stopLeaseHeartbeat();
+    ACTIVE_VIDEO_TASKS.delete(task.id);
   }
 }
 
@@ -498,6 +523,7 @@ async function recoverDueVideoGenerationTasks(suppliedDependencies = {}) {
   const now = clock(dependencies);
   const due = (db.videoGenerationTasks || [])
     .filter((task) => RECOVERABLE_STATES.has(task.status)
+      && !ACTIVE_VIDEO_TASKS.has(task.id)
       && (!task.leaseToken || leaseExpired(task, now))
       && (!task.nextPollAt || new Date(task.nextPollAt) <= now))
     .map((task) => task.id);
