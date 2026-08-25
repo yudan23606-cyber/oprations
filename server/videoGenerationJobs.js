@@ -1,0 +1,534 @@
+const crypto = require("node:crypto");
+
+const { id } = require("./id");
+const { resolveCharacterAccess } = require("./characterAccess");
+const { isEnabledStatus, isUsableProject } = require("./lifecycle");
+const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
+const { validateProductionModelSelection } = require("./ai/modelCatalog");
+const { resolveModelConfig } = require("./ai/modelResolver");
+const {
+  readDatabase: defaultReadDatabase,
+  transaction: defaultTransaction
+} = require("./db");
+
+const VIDEO_GENERATION_JOB_TYPE = "video.shot.generate";
+const RECOVERABLE_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING"]);
+const TERMINAL_STATES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
+const RETRYABLE_PROVIDER_CODES = new Set([
+  "PROVIDER_TIMEOUT", "PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE"
+]);
+const DEFAULT_LEASE_MS = 60_000;
+const MAX_LEASE_MS = 30 * 60_000;
+const MAX_POLL_DELAY_MS = 5 * 60_000;
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const SAFE_FAILURE_MESSAGES = Object.freeze({
+  PROVIDER_TIMEOUT: "Video generation provider is temporarily unavailable.",
+  PROVIDER_RATE_LIMITED: "Video generation provider is temporarily unavailable.",
+  PROVIDER_UNAVAILABLE: "Video generation provider is temporarily unavailable.",
+  PROVIDER_REJECTED: "Video generation request was rejected.",
+  CONTENT_POLICY_REJECTED: "Video generation was rejected by content policy.",
+  PROVIDER_AUTHORIZATION_FAILED: "Video generation provider authorization failed.",
+  PROVIDER_MALFORMED_RESPONSE: "Video generation provider returned an invalid response."
+});
+
+function fail(message, statusCode = 409) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function requiredId(value, label) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  if (!SAFE_ID.test(normalized)) throw fail(`${label} is invalid`, 400);
+  return normalized;
+}
+
+function clock(options = {}) {
+  const value = typeof options.now === "function" ? options.now() : new Date();
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.valueOf())) throw fail("Video task clock is invalid", 500);
+  return date;
+}
+
+function collections(db) {
+  if (!db || typeof db !== "object") throw fail("Database is required", 500);
+  db.videoGenerationTasks ||= [];
+  db.jobs ||= [];
+  return db;
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function uniqueIds(values, label) {
+  if (!Array.isArray(values)) throw fail(`${label} must be an array`, 400);
+  return [...new Set(values.map((value) => requiredId(value, label)))].sort();
+}
+
+function controlledInput(input) {
+  const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+  if (!prompt || prompt.length > 12_000) throw fail("prompt is invalid", 400);
+  const aspectRatio = String(input.aspectRatio || "");
+  if (!["16:9", "9:16", "1:1"].includes(aspectRatio)) throw fail("aspectRatio is invalid", 400);
+  const durationSeconds = Number(input.durationSeconds);
+  if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 30) {
+    throw fail("durationSeconds is invalid", 400);
+  }
+  const resolution = String(input.resolution || "");
+  if (!["480p", "720p", "1080p"].includes(resolution)) throw fail("resolution is invalid", 400);
+  if (typeof input.watermark !== "boolean") throw fail("watermark is invalid", 400);
+  return {
+    prompt,
+    aspectRatio,
+    durationSeconds,
+    resolution,
+    watermark: input.watermark,
+    characterIds: uniqueIds(input.characterIds || [], "characterIds"),
+    referenceAssetIds: uniqueIds(input.referenceAssetIds || [], "referenceAssetIds")
+  };
+}
+
+function enabled(item) {
+  return item && isEnabledStatus(item.status);
+}
+
+function findBindings(db, task) {
+  const project = (db.projects || []).find((item) => item.id === task.projectId);
+  if (!isUsableProject(project)) throw fail("Project is no longer active");
+  const user = (db.users || []).find((item) => item.id === task.actorId && enabled(item));
+  if (!user || !canAccessProject(user, task.projectId, db)) throw fail("User access was revoked");
+  if (!canOperatePlatformAccount(user, task.projectId, task.accountId, db)) {
+    throw fail("Account access was revoked");
+  }
+  const videoProject = (db.videoProjects || []).find((item) => item.id === task.videoProjectId
+    && item.projectId === task.projectId && item.platformAccountId === task.accountId);
+  if (!videoProject || videoProject.storyboardId !== task.storyboardId || videoProject.status === "CANCELLED") {
+    throw fail("Video project or storyboard changed");
+  }
+  const storyboard = (db.storyboards || []).find((item) => item.id === task.storyboardId
+    && item.videoProjectId === task.videoProjectId);
+  if (!storyboard) throw fail("Storyboard changed");
+  const shot = (db.shots || []).find((item) => item.id === task.shotId
+    && item.videoProjectId === task.videoProjectId && item.storyboardId === task.storyboardId && enabled(item));
+  if (!shot || shot.currentVersionId !== task.shotVersionId) throw fail("Shot version changed");
+  const shotVersion = (db.shotVersions || []).find((item) => item.id === task.shotVersionId
+    && item.shotId === task.shotId);
+  if (!shotVersion || shotVersion.visualType !== "ai_video") throw fail("Shot version changed");
+  const liveCharacterIds = [...new Set((shotVersion.characterBindings || [])
+    .map((binding) => binding?.characterId).filter(Boolean))].sort();
+  const queuedCharacterIds = task.characterSnapshots.map((item) => item.characterId).sort();
+  if (stableJson(liveCharacterIds) !== stableJson(queuedCharacterIds)) throw fail("Role binding changed");
+  const workflow = (db.workflows || []).find((item) => item.id === videoProject.workflowId
+    && item.projectId === task.projectId && enabled(item));
+  let resolvedModel;
+  try {
+    resolvedModel = resolveModelConfig(db, {
+      projectId: task.projectId,
+      accountId: task.accountId,
+      nodeKey: "video_generate",
+      taskType: "video_generate",
+      capability: "video_generation",
+      nodeConfig: workflow?.nodeAiConfig?.video_generate || {},
+      production: true
+    });
+  } catch {
+    throw fail("Video model changed");
+  }
+  if (resolvedModel.primaryModel.id !== task.modelId || resolvedModel.fallbackModel) {
+    throw fail("Video model changed");
+  }
+  const model = validateProductionModelSelection(db, task.modelId, "video_generation");
+  if (String(model.provider || "").trim().toLowerCase() !== "seedance") throw fail("Video model changed");
+  for (const snapshot of task.characterSnapshots) {
+    let access;
+    try {
+      access = resolveCharacterAccess(db, {
+        consumerProjectId: task.projectId,
+        consumerAccountId: task.accountId,
+        characterId: snapshot.characterId
+      });
+    } catch {
+      throw fail("Character authorization changed");
+    }
+    if (access.promptVersion.id !== snapshot.promptVersionId
+      || (access.grant?.id || null) !== snapshot.grantId) throw fail("Character authorization changed");
+  }
+  for (const snapshot of task.assetSnapshots) {
+    const asset = (db.assets || []).find((item) => item.id === snapshot.assetId
+      && item.projectId === task.projectId && enabled(item));
+    const confirmation = (db.assetConfirmations || []).find((item) => item.id === snapshot.confirmationId
+      && item.projectId === task.projectId && item.videoProjectId === task.videoProjectId
+      && item.shotId === task.shotId && item.shotVersionId === task.shotVersionId
+      && item.assetId === snapshot.assetId && item.status === "confirmed");
+    if (!asset || !confirmation || (asset.contentHash || null) !== snapshot.contentHash
+      || (asset.version ?? null) !== snapshot.version) throw fail("Asset identity changed");
+  }
+  return { videoProject, storyboard, shot, shotVersion, model };
+}
+
+function snapshotsFor(db, normalized, taskIdentity) {
+  const characterSnapshots = normalized.characterIds.map((characterId) => {
+    let access;
+    try {
+      access = resolveCharacterAccess(db, {
+        consumerProjectId: taskIdentity.projectId,
+        consumerAccountId: taskIdentity.accountId,
+        characterId
+      });
+    } catch {
+      throw fail("Character authorization is not available", 400);
+    }
+    return {
+      characterId,
+      promptVersionId: access.promptVersion.id,
+      grantId: access.grant?.id || null
+    };
+  });
+  const assetSnapshots = normalized.referenceAssetIds.map((assetId) => {
+    const asset = (db.assets || []).find((item) => item.id === assetId
+      && item.projectId === taskIdentity.projectId && enabled(item));
+    const confirmation = (db.assetConfirmations || []).find((item) => item.projectId === taskIdentity.projectId
+      && item.videoProjectId === taskIdentity.videoProjectId && item.shotId === taskIdentity.shotId
+      && item.shotVersionId === taskIdentity.shotVersionId && item.assetId === assetId
+      && item.status === "confirmed");
+    if (!asset || !confirmation) throw fail("Reference asset is not confirmed", 400);
+    return {
+      assetId,
+      confirmationId: confirmation.id,
+      version: asset.version ?? null,
+      contentHash: asset.contentHash || null
+    };
+  });
+  return { characterSnapshots, assetSnapshots };
+}
+
+function safeTask(task) {
+  const allowed = [
+    "id", "projectId", "accountId", "videoProjectId", "storyboardId", "shotId", "shotVersionId",
+    "modelId", "provider", "status", "attemptCount", "pollCount", "nextPollAt", "safeErrorCode",
+    "safeErrorMessage", "submittedAt", "completedAt", "createdAt", "updatedAt"
+  ];
+  const result = {};
+  for (const key of allowed) if (task[key] !== undefined) result[key] = task[key];
+  if (task.providerTaskId) result.providerTaskId = task.providerTaskId;
+  return structuredClone(result);
+}
+
+function queueShotVideoGeneration(db, input = {}, actor = {}, options = {}) {
+  collections(db);
+  const identity = {
+    projectId: requiredId(input.projectId, "projectId"),
+    accountId: requiredId(input.accountId, "accountId"),
+    videoProjectId: requiredId(input.videoProjectId, "videoProjectId"),
+    storyboardId: requiredId(input.storyboardId, "storyboardId"),
+    shotId: requiredId(input.shotId, "shotId"),
+    shotVersionId: requiredId(input.shotVersionId, "shotVersionId"),
+    modelId: requiredId(input.modelId, "modelId"),
+    actorId: requiredId(actor.id, "actor.id")
+  };
+  const normalized = controlledInput(input);
+  const snapshot = snapshotsFor(db, normalized, identity);
+  const controlledInputHash = sha256(stableJson({ ...normalized, ...snapshot }));
+  const idempotencyKey = sha256(stableJson({
+    shotVersionId: identity.shotVersionId,
+    modelId: identity.modelId,
+    controlledInputHash
+  }));
+  const duplicate = db.videoGenerationTasks.find((item) => item.idempotencyKey === idempotencyKey);
+  if (duplicate) return safeTask(duplicate);
+  const now = clock(options).toISOString();
+  const task = {
+    id: id("video_task"),
+    ...identity,
+    provider: "seedance",
+    controlledInput: normalized,
+    controlledInputHash,
+    idempotencyKey,
+    ...snapshot,
+    status: "SUBMITTING",
+    providerTaskId: null,
+    attemptCount: 0,
+    pollCount: 0,
+    nextPollAt: now,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    safeErrorCode: null,
+    safeErrorMessage: null,
+    submittedAt: null,
+    completedAt: null,
+    createdAt: now,
+    updatedAt: now
+  };
+  findBindings(db, task);
+  db.videoGenerationTasks.push(task);
+  db.jobs.push({
+    id: id("job"), type: VIDEO_GENERATION_JOB_TYPE, projectId: identity.projectId,
+    payload: { videoGenerationTaskId: task.id }, status: "QUEUED",
+    createdAt: now, updatedAt: now
+  });
+  return safeTask(task);
+}
+
+function leaseMs(dependencies) {
+  const value = Number(dependencies.leaseDurationMs ?? DEFAULT_LEASE_MS);
+  return Number.isFinite(value) ? Math.max(1_000, Math.min(value, MAX_LEASE_MS)) : DEFAULT_LEASE_MS;
+}
+
+function leaseExpired(task, now) {
+  const expiry = new Date(task.leaseExpiresAt || 0).valueOf();
+  return !Number.isFinite(expiry) || expiry <= now.valueOf();
+}
+
+function transact(dependencies, mutator) {
+  return (dependencies.transaction || defaultTransaction)(mutator);
+}
+
+function claimTask(taskId, dependencies) {
+  const now = clock(dependencies);
+  const claimed = transact(dependencies, (db) => {
+    collections(db);
+    const task = db.videoGenerationTasks.find((item) => item.id === taskId);
+    if (!task) throw fail("Video generation task is not available", 404);
+    if (TERMINAL_STATES.has(task.status)) return { terminal: safeTask(task), task: null };
+    if (!RECOVERABLE_STATES.has(task.status)) throw fail("Video generation task is not claimable");
+    if (task.leaseToken && !leaseExpired(task, now)) throw fail("Video generation task is not claimable");
+    if ((task.status === "GENERATING" || task.status === "TRANSFERRING")
+      && task.nextPollAt && new Date(task.nextPollAt) > now) return { deferred: safeTask(task), task: null };
+    try {
+      findBindings(db, task);
+    } catch (error) {
+      task.status = "FAILED";
+      task.safeErrorCode = "INPUT_INVALIDATED";
+      task.safeErrorMessage = "Video generation inputs are no longer current.";
+      task.completedAt = now.toISOString();
+      task.leaseToken = null;
+      task.leaseExpiresAt = null;
+      task.updatedAt = now.toISOString();
+      return { invalidated: String(error?.message || "Video generation inputs changed"), task: null };
+    }
+    task.leaseToken = crypto.randomBytes(18).toString("base64url");
+    task.leaseExpiresAt = new Date(now.valueOf() + leaseMs(dependencies)).toISOString();
+    task.updatedAt = now.toISOString();
+    return { task: structuredClone(task), terminal: null };
+  });
+  if (claimed.invalidated) throw fail(claimed.invalidated);
+  return claimed;
+}
+
+function liveOwnedTask(db, taskId, leaseToken) {
+  const task = (db.videoGenerationTasks || []).find((item) => item.id === taskId);
+  if (!task) throw fail("Video generation task is not available", 404);
+  if (task.status === "CANCELLED") throw fail("Video generation task was cancelled");
+  if (task.leaseToken !== leaseToken) throw fail("Video generation task lease ownership changed");
+  return task;
+}
+
+function invalidateTask(task, now) {
+  task.status = "FAILED";
+  task.safeErrorCode = "INPUT_INVALIDATED";
+  task.safeErrorMessage = "Video generation inputs are no longer current.";
+  task.completedAt = now.toISOString();
+  task.leaseToken = null;
+  task.leaseExpiresAt = null;
+  task.updatedAt = now.toISOString();
+}
+
+function release(task, dependencies, mutate) {
+  const committed = transact(dependencies, (db) => {
+    const stored = liveOwnedTask(db, task.id, task.leaseToken);
+    try {
+      findBindings(db, stored);
+    } catch (error) {
+      invalidateTask(stored, clock(dependencies));
+      return { invalidated: String(error?.message || "Video generation inputs changed") };
+    }
+    mutate(stored, db);
+    stored.leaseToken = null;
+    stored.leaseExpiresAt = null;
+    stored.updatedAt = clock(dependencies).toISOString();
+    return { task: safeTask(stored) };
+  });
+  if (committed.invalidated) throw fail(committed.invalidated);
+  return committed.task;
+}
+
+function providerInput(task) {
+  return {
+    shotId: task.shotId,
+    shotVersionId: task.shotVersionId,
+    controlledUserId: task.actorId,
+    prompt: task.controlledInput.prompt,
+    referenceImageUrls: [],
+    referenceVideoUrls: [],
+    referenceAudioUrls: [],
+    aspectRatio: task.controlledInput.aspectRatio,
+    durationSeconds: task.controlledInput.durationSeconds,
+    resolution: task.controlledInput.resolution,
+    watermark: task.controlledInput.watermark,
+    idempotencyKey: task.idempotencyKey
+  };
+}
+
+function pollDelay(task, dependencies) {
+  const count = Math.max(0, Number(task.pollCount) || 0);
+  const base = Math.min(MAX_POLL_DELAY_MS, 5_000 * (2 ** Math.min(count, 6)));
+  const random = typeof dependencies.random === "function" ? dependencies.random() : Math.random();
+  const jitter = Math.floor(base * 0.2 * Math.max(0, Math.min(1, Number(random) || 0)));
+  return Math.min(MAX_POLL_DELAY_MS, base + jitter);
+}
+
+function safeFailure(error) {
+  const code = Object.hasOwn(SAFE_FAILURE_MESSAGES, error?.code) ? error.code : "PROVIDER_UNAVAILABLE";
+  return { code, message: SAFE_FAILURE_MESSAGES[code], retryable: error?.retryable === true };
+}
+
+function recordFailure(task, dependencies, error) {
+  const failure = safeFailure(error);
+  return transact(dependencies, (db) => {
+    const stored = liveOwnedTask(db, task.id, task.leaseToken);
+    stored.safeErrorCode = failure.code;
+    stored.safeErrorMessage = failure.message;
+    stored.attemptCount = (Number(stored.attemptCount) || 0) + 1;
+    if (failure.retryable) {
+      stored.nextPollAt = new Date(clock(dependencies).valueOf() + pollDelay(stored, dependencies)).toISOString();
+    } else {
+      stored.status = "FAILED";
+      stored.completedAt = clock(dependencies).toISOString();
+    }
+    stored.leaseToken = null;
+    stored.leaseExpiresAt = null;
+    stored.updatedAt = clock(dependencies).toISOString();
+    return safeTask(stored);
+  });
+}
+
+async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
+  const dependencies = {
+    readDatabase: defaultReadDatabase,
+    transaction: defaultTransaction,
+    ...suppliedDependencies
+  };
+  requiredId(taskId, "taskId");
+  if (!dependencies.provider || typeof dependencies.provider !== "object") {
+    throw fail("Video generation provider is required", 500);
+  }
+  const claim = claimTask(taskId, dependencies);
+  if (claim.terminal) return claim.terminal;
+  if (claim.deferred) return claim.deferred;
+  const task = claim.task;
+  try {
+    if (!task.providerTaskId) {
+      if (typeof dependencies.provider.createTask !== "function") throw fail("Video generation provider is invalid", 500);
+      const created = await dependencies.provider.createTask(providerInput(task));
+      const committed = transact(dependencies, (db) => {
+        const stored = (db.videoGenerationTasks || []).find((item) => item.id === task.id);
+        if (!stored) throw fail("Video generation task is not available", 404);
+        if (stored.leaseToken !== task.leaseToken) throw fail("Video generation task lease ownership changed");
+        // Persist the supplier identity even if cancellation won the race, preventing a later duplicate submission.
+        stored.providerTaskId ||= requiredId(created?.providerTaskId, "providerTaskId");
+        stored.submittedAt ||= created?.submittedAt || clock(dependencies).toISOString();
+        if (stored.status === "CANCELLED") {
+          stored.leaseToken = null;
+          stored.leaseExpiresAt = null;
+          stored.updatedAt = clock(dependencies).toISOString();
+          return { cancelled: true, task: safeTask(stored) };
+        }
+        try {
+          findBindings(db, stored);
+        } catch (error) {
+          invalidateTask(stored, clock(dependencies));
+          return { invalidated: String(error?.message || "Video generation inputs changed") };
+        }
+        stored.status = "GENERATING";
+        stored.nextPollAt = new Date(clock(dependencies).valueOf() + pollDelay(stored, dependencies)).toISOString();
+        stored.attemptCount = (Number(stored.attemptCount) || 0) + 1;
+        stored.leaseToken = null;
+        stored.leaseExpiresAt = null;
+        stored.updatedAt = clock(dependencies).toISOString();
+        return { cancelled: false, task: safeTask(stored) };
+      });
+      if (committed.cancelled) throw fail("Video generation task was cancelled");
+      if (committed.invalidated) throw fail(committed.invalidated);
+      return committed.task;
+    }
+    if (task.status === "TRANSFERRING") return release(task, dependencies, () => {});
+    if (typeof dependencies.provider.getTask !== "function") throw fail("Video generation provider is invalid", 500);
+    const result = await dependencies.provider.getTask(task.providerTaskId);
+    if (result?.status === "GENERATING") {
+      return release(task, dependencies, (stored) => {
+        stored.pollCount = (Number(stored.pollCount) || 0) + 1;
+        stored.nextPollAt = new Date(clock(dependencies).valueOf() + pollDelay(stored, dependencies)).toISOString();
+      });
+    }
+    if (result?.status === "SUCCEEDED") {
+      return release(task, dependencies, (stored) => {
+        stored.status = "TRANSFERRING";
+        stored.pollCount = (Number(stored.pollCount) || 0) + 1;
+        stored.nextPollAt = clock(dependencies).toISOString();
+      });
+    }
+    if (result?.status === "CANCELLED") {
+      return release(task, dependencies, (stored) => {
+        stored.status = "CANCELLED";
+        stored.completedAt = clock(dependencies).toISOString();
+      });
+    }
+    const terminal = new Error(result?.safeErrorMessage || "provider failed");
+    terminal.code = result?.safeErrorCode || "PROVIDER_REJECTED";
+    terminal.retryable = RETRYABLE_PROVIDER_CODES.has(terminal.code);
+    throw terminal;
+  } catch (error) {
+    if (error?.statusCode) throw error;
+    return recordFailure(task, dependencies, error);
+  }
+}
+
+async function recoverDueVideoGenerationTasks(suppliedDependencies = {}) {
+  const dependencies = { readDatabase: defaultReadDatabase, ...suppliedDependencies };
+  const db = dependencies.readDatabase();
+  const now = clock(dependencies);
+  const due = (db.videoGenerationTasks || [])
+    .filter((task) => RECOVERABLE_STATES.has(task.status)
+      && (!task.leaseToken || leaseExpired(task, now))
+      && (!task.nextPollAt || new Date(task.nextPollAt) <= now))
+    .map((task) => task.id);
+  let processed = 0;
+  for (const taskId of due) {
+    try {
+      await processVideoGenerationTask(taskId, dependencies);
+      processed += 1;
+    } catch (error) {
+      if (typeof dependencies.logFailure === "function") {
+        dependencies.logFailure({ taskId, error: "video generation task failed" });
+      }
+    }
+  }
+  return processed;
+}
+
+function registerVideoGenerationJobHandler(jobQueue, dependencies = {}) {
+  if (!jobQueue || typeof jobQueue.registerHandler !== "function") throw fail("A video job registry is required", 500);
+  const processor = dependencies.processVideoGenerationTask || processVideoGenerationTask;
+  jobQueue.registerHandler(VIDEO_GENERATION_JOB_TYPE, async (job) => {
+    const taskId = requiredId(job?.payload?.videoGenerationTaskId, "videoGenerationTaskId");
+    await processor(taskId, dependencies);
+    return { videoGenerationTaskId: taskId };
+  });
+}
+
+module.exports = {
+  VIDEO_GENERATION_JOB_TYPE,
+  queueShotVideoGeneration,
+  processVideoGenerationTask,
+  recoverDueVideoGenerationTasks,
+  registerVideoGenerationJobHandler
+};

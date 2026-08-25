@@ -68,6 +68,7 @@ function defaultDatabase() {
     storyboards: [],
     shots: [],
     shotVersions: [],
+    videoGenerationTasks: [],
     assetCandidates: [],
     assetConfirmations: [],
     assetRequirements: [],
@@ -280,6 +281,7 @@ function normalizeDatabase(db) {
   db.storyboards ||= [];
   db.shots ||= [];
   db.shotVersions ||= [];
+  db.videoGenerationTasks ||= [];
   db.assetCandidates ||= [];
   db.assetConfirmations ||= [];
   db.assetRequirements ||= [];

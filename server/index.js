@@ -17,6 +17,11 @@ const {
   registerStoryboardJobHandlers,
   storyboardJobDto
 } = require("./storyboardJobs");
+const { createSeedanceProvider } = require("./seedanceProvider");
+const {
+  recoverDueVideoGenerationTasks,
+  registerVideoGenerationJobHandler
+} = require("./videoGenerationJobs");
 const gates = require("./gates");
 const { goalValues, DEFAULT_GOAL } = require("./goals-catalog");
 const { handlePlatformAccountRoutes } = require("./routes/platformAccountRoutes");
@@ -1428,6 +1433,17 @@ jobs.registerHandler(M3_WORKFLOW_RUN_JOB_TYPE, async (job) => transaction((db) =
 )));
 
 registerStoryboardJobHandlers(jobs);
+
+const seedanceProvider = config.seedanceApiKey && config.seedanceModelId
+  ? createSeedanceProvider({
+      fetchImpl: fetch,
+      baseUrl: config.seedanceBaseUrl,
+      apiKey: config.seedanceApiKey,
+      modelId: config.seedanceModelId
+    })
+  : null;
+const videoGenerationDependencies = { provider: seedanceProvider };
+registerVideoGenerationJobHandler(jobs, videoGenerationDependencies);
 
 const REVIEW_RISK_WEIGHT = { 高风险: 0, 中风险: 1, 低风险: 2 };
 
@@ -2879,4 +2895,10 @@ server.listen(config.port, () => {
   resumePendingCharacterReferenceCleanups();
   jobs.resumeStaleJobs();
   scheduler.start();
+  if (seedanceProvider) {
+    void recoverDueVideoGenerationTasks(videoGenerationDependencies).catch(() => {});
+    setInterval(() => {
+      void recoverDueVideoGenerationTasks(videoGenerationDependencies).catch(() => {});
+    }, 60_000).unref();
+  }
 });

@@ -1,0 +1,298 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  queueShotVideoGeneration,
+  processVideoGenerationTask,
+  recoverDueVideoGenerationTasks,
+  registerVideoGenerationJobHandler
+} = require("../server/videoGenerationJobs");
+const { normalizeDatabase } = require("../server/db");
+
+const NOW = "2026-08-25T00:00:00.000Z";
+const actor = { id: "operator-a" };
+
+function fixture() {
+  return {
+    users: [{ id: actor.id, role: "运营人员", status: "active" }],
+    projects: [{ id: "project-a", ownerId: actor.id, status: "active" }],
+    projectMembers: [{ projectId: "project-a", userId: actor.id, role: "operator", permissions: [] }],
+    platformAccounts: [{ id: "account-a", projectId: "project-a", status: "active", platform: "douyin" }],
+    workflows: [{
+      id: "workflow-a", projectId: "project-a", status: "active",
+      nodeAiConfig: { video_generate: { primaryModelId: "seedance-model" } }
+    }],
+    characters: [{
+      id: "character-a", projectId: "project-a", ownerAccountId: "account-a", status: "active",
+      currentPromptVersionId: "prompt-a", visualIdentity: { style: "documentary" }
+    }],
+    characterPromptVersions: [{ id: "prompt-a", characterId: "character-a", version: 1, prompt: "calm" }],
+    characterGrants: [],
+    characterReferences: [],
+    videoProjects: [{
+      id: "video-a", projectId: "project-a", platformAccountId: "account-a", workflowId: "workflow-a",
+      storyboardId: "storyboard-a", topic: "A new product launch", aspectRatio: "9:16", status: "READY_FOR_VIDEO"
+    }],
+    storyboards: [{ id: "storyboard-a", videoProjectId: "video-a", revision: 1 }],
+    shots: [{
+      id: "shot-a", storyboardId: "storyboard-a", videoProjectId: "video-a", status: "ACTIVE",
+      currentVersionId: "shot-v1"
+    }],
+    shotVersions: [{
+      id: "shot-v1", shotId: "shot-a", version: 1, visualType: "ai_video", durationSeconds: 5,
+      description: "A creator demonstrates the selected topic", scene: "studio based on the topic",
+      action: "demonstrates the product", camera: "slow push in",
+      characterBindings: [{ characterId: "character-a" }]
+    }],
+    assets: [{ id: "reference-a", projectId: "project-a", status: "active", version: 1, contentHash: "asset-hash" }],
+    assetConfirmations: [{
+      id: "confirmation-a", projectId: "project-a", videoProjectId: "video-a", shotId: "shot-a",
+      shotVersionId: "shot-v1", assetId: "reference-a", status: "confirmed"
+    }],
+    aiModels: [{
+      id: "seedance-model", provider: "seedance", modelName: "seedance-2.0", status: "active",
+      capabilities: ["video_generation"]
+    }],
+    modelRoutes: [{
+      id: "route-a", taskType: "video_generate", capability: "video_generation",
+      modelId: "seedance-model", provider: "seedance", status: "active"
+    }],
+    videoGenerationTasks: [],
+    jobs: []
+  };
+}
+
+function input(patch = {}) {
+  return {
+    projectId: "project-a", accountId: "account-a", videoProjectId: "video-a",
+    storyboardId: "storyboard-a", shotId: "shot-a", shotVersionId: "shot-v1",
+    characterIds: ["character-a"], referenceAssetIds: ["reference-a"], modelId: "seedance-model",
+    prompt: "Show the current product launch in the authored studio scene.", aspectRatio: "9:16",
+    durationSeconds: 5, resolution: "720p", watermark: false,
+    ...patch
+  };
+}
+
+function deps(db, provider, patch = {}) {
+  return {
+    readDatabase: () => db,
+    transaction: (mutator) => mutator(db),
+    provider,
+    now: () => new Date(NOW),
+    random: () => 0,
+    leaseDurationMs: 60_000,
+    ...patch
+  };
+}
+
+test("database normalization creates durable video task storage", () => {
+  const db = fixture();
+  delete db.videoGenerationTasks;
+  normalizeDatabase(db);
+  assert.deepEqual(db.videoGenerationTasks, []);
+});
+
+test("queue is idempotent for a stable shot version, model and controlled input", () => {
+  const db = fixture();
+  const first = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const second = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  assert.equal(second.id, first.id);
+  assert.equal(db.videoGenerationTasks.length, 1);
+  assert.equal(db.jobs.length, 1);
+  assert.deepEqual(db.jobs[0].payload, { videoGenerationTaskId: first.id });
+  assert.equal(db.jobs[0].type, "video.shot.generate");
+  assert.equal(JSON.stringify(first).includes("bank"), false);
+  assert.equal(JSON.stringify(first).includes("resume"), false);
+});
+
+test("provider creation is committed once and restart recovery reuses supplier task", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  let creates = 0;
+  const provider = {
+    createTask: async () => ({ providerTaskId: `supplier-${++creates}`, status: "GENERATING", submittedAt: NOW }),
+    getTask: async () => ({ status: "GENERATING" })
+  };
+  const first = await processVideoGenerationTask(task.id, deps(db, provider));
+  assert.equal(first.providerTaskId, "supplier-1");
+  assert.equal(first.status, "GENERATING");
+  db.videoGenerationTasks[0].leaseExpiresAt = "2026-08-24T23:59:00.000Z";
+  db.videoGenerationTasks[0].nextPollAt = NOW;
+  await processVideoGenerationTask(task.id, deps(db, provider));
+  assert.equal(creates, 1);
+});
+
+test("an active lease prevents concurrent workers from submitting twice", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  let release;
+  let creates = 0;
+  const provider = {
+    createTask: async () => {
+      creates += 1;
+      await new Promise((resolve) => { release = resolve; });
+      return { providerTaskId: "supplier-1", status: "GENERATING", submittedAt: NOW };
+    }
+  };
+  const first = processVideoGenerationTask(task.id, deps(db, provider));
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, provider)), /not claimable/i);
+  release();
+  await first;
+  assert.equal(creates, 1);
+});
+
+test("successful supplier polling advances only to transfer and never attaches a domain asset", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW,
+    leaseToken: null, leaseExpiresAt: null
+  });
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/video.mp4?secret=x" })
+  }));
+  assert.equal(result.status, "TRANSFERRING");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+  assert.equal(JSON.stringify(db).includes("supplier.example"), false);
+});
+
+test("stale shot, model, role and asset identities fail closed before provider work", async (t) => {
+  const mutations = [
+    ["shot version changed", (db) => { db.shots[0].currentVersionId = "shot-v2"; }],
+    ["video model changed", (db) => { db.workflows[0].nodeAiConfig.video_generate.primaryModelId = "other"; }],
+    ["video model changed", (db) => { db.aiModels[0].provider = "other-video-provider"; }],
+    ["character", (db) => { db.characters[0].status = "inactive"; }],
+    ["role binding changed", (db) => { db.shotVersions[0].characterBindings = []; }],
+    ["asset", (db) => { db.assets[0].contentHash = "changed"; }]
+  ];
+  for (const [message, mutate] of mutations) await t.test(message, async () => {
+    const db = fixture();
+    const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+    mutate(db);
+    let called = false;
+    await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+      createTask: async () => { called = true; return { providerTaskId: "bad", status: "GENERATING" }; }
+    })), new RegExp(message, "i"));
+    assert.equal(called, false);
+    assert.equal(db.videoGenerationTasks[0].status, "FAILED");
+    assert.equal(db.videoGenerationTasks[0].safeErrorCode, "INPUT_INVALIDATED");
+    assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+  });
+});
+
+test("cancellation racing with provider completion cannot advance or attach", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], { status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW });
+  const provider = { getTask: async () => {
+    db.videoGenerationTasks[0].status = "CANCELLED";
+    return { status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/video.mp4" };
+  } };
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, provider)), /cancelled/i);
+  assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+});
+
+test("supplier id survives a transactional cancellation race so recovery cannot double-submit", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const transactional = (mutator) => {
+    const draft = structuredClone(db);
+    const result = mutator(draft);
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, draft);
+    return result;
+  };
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+    createTask: async () => {
+      db.videoGenerationTasks[0].status = "CANCELLED";
+      return { providerTaskId: "supplier-cancelled", status: "GENERATING", submittedAt: NOW };
+    }
+  }, { transaction: transactional })), /cancelled/i);
+  assert.equal(db.videoGenerationTasks[0].providerTaskId, "supplier-cancelled");
+  assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
+});
+
+test("authorization revoked during supplier creation persists the supplier id and fails closed", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const transactional = (mutator) => {
+    const draft = structuredClone(db);
+    const result = mutator(draft);
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, draft);
+    return result;
+  };
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+    createTask: async () => {
+      db.characters[0].status = "inactive";
+      return { providerTaskId: "supplier-revoked", status: "GENERATING", submittedAt: NOW };
+    }
+  }, { transaction: transactional })), /character authorization changed/i);
+  assert.equal(db.videoGenerationTasks[0].providerTaskId, "supplier-revoked");
+  assert.equal(db.videoGenerationTasks[0].status, "FAILED");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+});
+
+test("retryable failures schedule safe bounded retry while terminal failures close", async () => {
+  for (const [error, expectedStatus] of [
+    [Object.assign(new Error("raw key=secret"), { code: "PROVIDER_RATE_LIMITED", retryable: true }), "GENERATING"],
+    [Object.assign(new Error("raw policy body"), { code: "CONTENT_POLICY_REJECTED", retryable: false }), "FAILED"]
+  ]) {
+    const db = fixture();
+    const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+    Object.assign(db.videoGenerationTasks[0], { status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW });
+    const result = await processVideoGenerationTask(task.id, deps(db, { getTask: async () => { throw error; } }));
+    assert.equal(result.status, expectedStatus);
+    assert.equal(result.safeErrorCode, error.code);
+    assert.equal(JSON.stringify(db).includes("raw "), false);
+    assert.equal(JSON.stringify(db).includes("secret"), false);
+  }
+});
+
+test("normalized transient provider results remain recoverable", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW
+  });
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({
+      status: "FAILED", safeErrorCode: "PROVIDER_RATE_LIMITED",
+      safeErrorMessage: "Video generation provider is temporarily unavailable."
+    })
+  }));
+  assert.equal(result.status, "GENERATING");
+  assert.equal(result.safeErrorCode, "PROVIDER_RATE_LIMITED");
+  assert.equal(new Date(result.nextPollAt) > new Date(NOW), true);
+});
+
+test("due recovery processes recoverable states but skips active leases and future polls", async () => {
+  const db = fixture();
+  const due = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const future = queueShotVideoGeneration(db, input({ prompt: "A second authored topic scene" }), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks.find((item) => item.id === due.id), {
+    status: "GENERATING", providerTaskId: "supplier-due", nextPollAt: NOW
+  });
+  Object.assign(db.videoGenerationTasks.find((item) => item.id === future.id), {
+    status: "GENERATING", providerTaskId: "supplier-future", nextPollAt: "2026-08-25T00:10:00.000Z"
+  });
+  const polled = [];
+  const count = await recoverDueVideoGenerationTasks(deps(db, {
+    getTask: async (id) => { polled.push(id); return { status: "GENERATING" }; }
+  }));
+  assert.equal(count, 1);
+  assert.deepEqual(polled, ["supplier-due"]);
+});
+
+test("generic job registration passes only the stable video task id", async () => {
+  let registered;
+  registerVideoGenerationJobHandler({ registerHandler(type, handler) { registered = { type, handler }; } }, {
+    processVideoGenerationTask: async (taskId) => ({ id: taskId, status: "GENERATING" })
+  });
+  assert.equal(registered.type, "video.shot.generate");
+  assert.deepEqual(await registered.handler({ payload: { videoGenerationTaskId: "video-task-a" } }), {
+    videoGenerationTaskId: "video-task-a"
+  });
+});
