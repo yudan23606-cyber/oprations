@@ -111,6 +111,14 @@ test("Seedance maps in-progress, failure, and cancellation supplier states to th
   });
 });
 
+test("Seedance maps an expired supplier task to a safe timeout failure", async () => {
+  assert.deepEqual(await providerReturning({ status: "expired", message: API_KEY }).getTask("task-1"), {
+    status: "FAILED",
+    safeErrorCode: "PROVIDER_TIMEOUT",
+    safeErrorMessage: "Video generation provider is temporarily unavailable."
+  });
+});
+
 test("Seedance cancels incomplete tasks and preserves terminal success", async () => {
   const requests = [];
   const provider = createSeedanceProvider({
@@ -146,6 +154,53 @@ test("Seedance returns safe retry classifications for transient supplier HTTP re
     });
     assert.equal(JSON.stringify(result).includes(API_KEY), false);
   }
+});
+
+test("Seedance classifies transient HTTP status before parsing absent or non-JSON error bodies", async () => {
+  for (const [httpStatus, response, safeErrorCode] of [
+    [408, { status: 408, json: async () => { throw new SyntaxError("not JSON"); } }, "PROVIDER_TIMEOUT"],
+    [429, { status: 429, json: async () => undefined }, "PROVIDER_RATE_LIMITED"],
+    [503, { status: 503, json: async () => { throw new SyntaxError("empty body"); } }, "PROVIDER_UNAVAILABLE"]
+  ]) {
+    const provider = createSeedanceProvider({
+      baseUrl: BASE_URL,
+      apiKey: API_KEY,
+      modelId: MODEL_ID,
+      fetchImpl: async () => response
+    });
+    assert.deepEqual(await provider.getTask("task-1"), {
+      status: "FAILED",
+      safeErrorCode,
+      safeErrorMessage: "Video generation provider is temporarily unavailable."
+    }, `HTTP ${httpStatus} must not depend on an error-body parser`);
+  }
+});
+
+test("Seedance aborts a hanging supplier request at the configured timeout", async () => {
+  let signal;
+  const provider = createSeedanceProvider({
+    baseUrl: BASE_URL,
+    apiKey: API_KEY,
+    modelId: MODEL_ID,
+    timeoutMs: 20,
+    fetchImpl: async (_url, init) => {
+      signal = init.signal;
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          const error = new Error("request aborted");
+          error.name = "AbortError";
+          reject(error);
+        }, { once: true });
+      });
+    }
+  });
+
+  assert.deepEqual(await provider.getTask("task-1"), {
+    status: "FAILED",
+    safeErrorCode: "PROVIDER_TIMEOUT",
+    safeErrorMessage: "Video generation provider is temporarily unavailable."
+  });
+  assert.equal(signal.aborted, true);
 });
 
 test("Seedance returns safe non-retry classifications for policy and access rejection", async () => {

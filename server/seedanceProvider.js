@@ -1,4 +1,5 @@
 const {
+  VideoGenerationProviderError,
   assertProviderTaskId,
   failedTaskResult,
   providerError,
@@ -10,6 +11,9 @@ const TASKS_PATH = "/contents/generations/tasks";
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ALLOWED_RATIOS = new Set(["16:9", "9:16", "1:1"]);
 const ALLOWED_RESOLUTIONS = new Set(["480p", "720p", "1080p"]);
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const MAX_REQUEST_TIMEOUT_MS = 120000;
+const MIN_REQUEST_TIMEOUT_MS = 10;
 
 function requiredString(value, label) {
   if (typeof value !== "string" || !value.trim()) throw new TypeError(`${label} is required`);
@@ -96,6 +100,26 @@ function validTemporaryVideoUrl(value) {
   }
 }
 
+function requestTimeoutMs(value) {
+  if (!Number.isSafeInteger(value) || value < MIN_REQUEST_TIMEOUT_MS) {
+    return DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+  return Math.min(value, MAX_REQUEST_TIMEOUT_MS);
+}
+
+function isAbortError(error) {
+  return error?.name === "AbortError";
+}
+
+async function optionalResponseJson(response) {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    return undefined;
+  }
+}
+
 function normalizeTaskResponse(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw providerError("PROVIDER_MALFORMED_RESPONSE");
@@ -110,6 +134,7 @@ function normalizeTaskResponse(payload) {
     return { status: "SUCCEEDED", temporaryVideoUrl: url };
   }
   if (status === "cancelled" || status === "canceled") return { status: "CANCELLED" };
+  if (status === "expired") throw providerError("PROVIDER_TIMEOUT");
   if (status === "failed" || status === "error") {
     throw providerError(isContentPolicyError(payload) ? "CONTENT_POLICY_REJECTED" : "PROVIDER_REJECTED");
   }
@@ -121,35 +146,51 @@ function normalizeCancelResponse(payload) {
   return { status: status === "succeeded" || status === "success" ? "SUCCEEDED" : "CANCELLED" };
 }
 
-function createSeedanceProvider({ fetchImpl, baseUrl, apiKey, modelId, now = () => new Date() } = {}) {
+function createSeedanceProvider({
+  fetchImpl,
+  baseUrl,
+  apiKey,
+  modelId,
+  now = () => new Date(),
+  timeoutMs
+} = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetchImpl is required");
   const normalizedBaseUrl = safeHttpsUrl(baseUrl, "baseUrl").replace(/\/+$/, "");
   const normalizedApiKey = requiredString(apiKey, "apiKey");
   const normalizedModelId = safeIdentifier(modelId, "modelId");
+  const safeTimeoutMs = requestTimeoutMs(timeoutMs);
   if (typeof now !== "function") throw new TypeError("now is invalid");
 
   async function request(path, init) {
-    let response;
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), safeTimeoutMs);
     try {
-      response = await fetchImpl(`${normalizedBaseUrl}${path}`, {
+      const response = await fetchImpl(`${normalizedBaseUrl}${path}`, {
         ...init,
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${normalizedApiKey}`
-        }
+        },
+        signal: controller.signal
       });
-    } catch {
+      if (!response || !Number.isInteger(response.status)) throw providerError("PROVIDER_MALFORMED_RESPONSE");
+      if (response.status < 200 || response.status >= 300) {
+        const payload = await optionalResponseJson(response);
+        throw providerErrorFromHttp(response.status, payload);
+      }
+      try {
+        return await response.json();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw providerError("PROVIDER_MALFORMED_RESPONSE");
+      }
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) throw providerError("PROVIDER_TIMEOUT");
+      if (error instanceof VideoGenerationProviderError) throw error;
       throw providerError("PROVIDER_UNAVAILABLE");
+    } finally {
+      clearTimeout(timeoutHandle);
     }
-    if (!response || !Number.isInteger(response.status)) throw providerError("PROVIDER_MALFORMED_RESPONSE");
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      throw providerError("PROVIDER_MALFORMED_RESPONSE");
-    }
-    if (response.status < 200 || response.status >= 300) throw providerErrorFromHttp(response.status, payload);
-    return payload;
   }
 
   return {
