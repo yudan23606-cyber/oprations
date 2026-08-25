@@ -1,6 +1,7 @@
 const {
   listCompatibleModels,
-  validateModelSelection
+  validateModelSelection,
+  validateProductionModelSelection
 } = require("./modelCatalog");
 
 const DEFAULT_PARAMETERS = Object.freeze({
@@ -39,23 +40,39 @@ function resolveModelConfig(db, context = {}) {
     { config: route, source: "system-route" }
   ];
 
-  const primaryLevel = levels.find(({ config }) => configuredModelId(config, db));
   let primaryModel;
   let source;
-  if (primaryLevel) {
-    const modelId = modelIdFromConfig(primaryLevel.config, db);
-    primaryModel = validateModelSelection(db, modelId, capability);
-    source = primaryLevel.source;
-  } else {
-    primaryModel = listCompatibleModels(db, capability)[0];
+  const validateSelection = context.production ? validateProductionModelSelection : validateModelSelection;
+  for (const level of levels) {
+    const modelId = modelIdFromConfig(level.config, db);
+    if (!modelId) continue;
+    try {
+      primaryModel = validateSelection(db, modelId, capability);
+      source = level.source;
+      break;
+    } catch (error) {
+      if (!context.production || error.code !== "MOCK_MODEL_NOT_ALLOWED") throw error;
+    }
+  }
+  if (!primaryModel) {
+    const compatibleModels = listCompatibleModels(db, capability)
+      .filter((model) => !context.production || model.provider !== "mock");
+    primaryModel = compatibleModels[0];
     source = "system-compatible";
     if (!primaryModel) throw new Error(`No enabled AI model supports capability "${capability}"`);
   }
 
-  const fallbackLevel = levels.find(({ config }) => configuredFallbackId(config));
-  const fallbackModel = fallbackLevel
-    ? validateModelSelection(db, configuredFallbackId(fallbackLevel.config), capability)
-    : null;
+  let fallbackModel = null;
+  for (const level of levels) {
+    const fallbackModelId = configuredFallbackId(level.config);
+    if (!fallbackModelId) continue;
+    try {
+      fallbackModel = validateSelection(db, fallbackModelId, capability);
+      break;
+    } catch (error) {
+      if (!context.production || error.code !== "MOCK_MODEL_NOT_ALLOWED") throw error;
+    }
+  }
 
   return {
     primaryModel,

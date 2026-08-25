@@ -111,15 +111,17 @@ function migrateMockRoutes(db, mockIds, mockNames, doubao, seedance, counts) {
 }
 
 function migrateProductionSettings(settings, doubao) {
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
-  settings.apiMode = "real";
-  settings.productionModelMigrationCompleted = true;
-  if (String(settings.activeProvider || "").toLowerCase() === "mock") {
-    settings.activeProvider = doubao.provider;
+  const nextSettings = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  nextSettings.apiMode = "real";
+  nextSettings.productionModelMigrationCompleted = true;
+  if (String(nextSettings.activeProvider || "").toLowerCase() === "mock" || !nextSettings.activeProvider) {
+    nextSettings.activeProvider = doubao.provider;
   }
-  if (settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)) {
-    delete settings.providers.mock;
+  nextSettings.providers ||= {};
+  if (typeof nextSettings.providers === "object" && !Array.isArray(nextSettings.providers)) {
+    delete nextSettings.providers.mock;
   }
+  return nextSettings;
 }
 
 function migrateProductionModels(db, options) {
@@ -173,7 +175,7 @@ function migrateProductionModels(db, options) {
       counts
     );
   }
-  migrateProductionSettings(next.settings, doubao);
+  next.settings = migrateProductionSettings(next.settings, doubao);
   if (remainingMockReferences(next, mockIds).length) {
     throw new Error("Production model migration left controlled Mock model references");
   }

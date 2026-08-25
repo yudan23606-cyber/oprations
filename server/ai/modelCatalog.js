@@ -3,6 +3,10 @@ const PUBLIC_CAPABILITIES = new Set([
   "text_generation", "reasoning", "review", "vision", "image_generation", "video_generation"
 ]);
 
+function isMockProvider(provider) {
+  return String(provider || "").toLowerCase() === "mock";
+}
+
 function isEnabled(model) {
   if (model?.enabled === false) return false;
   return model?.enabled === true
@@ -57,10 +61,22 @@ function validateModelSelection(db, modelId, capability) {
   return publicModel(model);
 }
 
+function validateProductionModelSelection(db, modelId, capability) {
+  const model = validateModelSelection(db, modelId, capability);
+  if (isMockProvider(model.provider)) {
+    const error = new Error(`Mock AI model "${modelId}" is not available in production`);
+    error.code = "MOCK_MODEL_NOT_ALLOWED";
+    throw error;
+  }
+  return model;
+}
+
 module.exports = {
   isEnabled,
+  isMockProvider,
   listCompatibleModels,
   publicModel,
   supportsCapability,
-  validateModelSelection
+  validateModelSelection,
+  validateProductionModelSelection
 };

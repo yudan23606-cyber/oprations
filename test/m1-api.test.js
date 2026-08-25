@@ -110,6 +110,11 @@ test("M1 account and AI configuration API contracts", async (t) => {
     });
   });
   db.platformAccounts.push({ id: "account_other", projectId: otherProjectId, platform: "douyin", accountName: "Other account", status: "active" });
+  db.projectAiConfigs.push({
+    id: "legacy-mock-config",
+    projectId: otherProjectId,
+    defaults: { reasoning: { primaryModelId: db.aiModels[0].id, fallbackModelId: db.aiModels[1].id } }
+  });
   db.modelRoutes.unshift({
     id: "route_reasoning",
     capability: "reasoning",
@@ -491,7 +496,12 @@ test("M1 account and AI configuration API contracts", async (t) => {
 
     const systemInherited = await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/account_other/ai-config`, adminToken);
     assert.equal(systemInherited.status, 200);
-    assert.equal(systemInherited.body.effective.reasoning.source, "system-route");
+    assert.equal(systemInherited.body.effective.reasoning.source, "system-compatible");
+    assert.notEqual(systemInherited.body.effective.reasoning.primaryModel.provider, "mock");
+    const legacyProjectConfig = await request(baseUrl, "GET", `/api/projects/${otherProjectId}/ai-config`, adminToken);
+    assert.equal(legacyProjectConfig.status, 200);
+    assert.equal(JSON.stringify(legacyProjectConfig.body.config).includes(db.aiModels[0].id), false);
+    assert.equal(JSON.stringify(legacyProjectConfig.body.config).includes(db.aiModels[1].id), false);
 
     const invalid = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
       defaults: { video_generation: { primaryModelId: "model_missing" } }

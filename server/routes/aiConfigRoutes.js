@@ -6,7 +6,7 @@ const {
   isEnabled,
   listCompatibleModels,
   publicModel,
-  validateModelSelection
+  validateProductionModelSelection
 } = require("../ai/modelCatalog");
 const { resolveModelConfig } = require("../ai/modelResolver");
 const { AI_STAGE_SPECS, stageSpec } = require("../ai/stageCatalog");
@@ -241,14 +241,6 @@ function validateConfig(db, config) {
   }
 }
 
-function validateProductionModelSelection(db, modelId, capability) {
-  const model = validateModelSelection(db, modelId, capability);
-  if (isMockProvider(model.provider)) {
-    throw new Error(`Mock AI model "${modelId}" is not available in production`);
-  }
-  return model;
-}
-
 function modelCapabilities(value) {
   if (!Array.isArray(value) || !value.length) {
     const error = new Error("At least one model capability is required");
@@ -307,7 +299,7 @@ function effectiveConfig(db, projectId, accountId) {
   const capabilities = supportedCapabilities(db, projectId, accountId);
   return Object.fromEntries([...capabilities].sort().map((capability) => [
     capability,
-    resolveModelConfig(db, { projectId, accountId, capability })
+    resolveModelConfig(db, { projectId, accountId, capability, production: true })
   ]));
 }
 
@@ -321,7 +313,7 @@ function effectiveStageConfig(db, projectId, accountId) {
 function resolveStageSummary(db, projectId, accountId, stageKey, spec) {
   try {
     return resolveModelConfig(db, {
-      projectId, accountId, nodeKey: stageKey, taskType: spec.taskType, capability: spec.capability
+      projectId, accountId, nodeKey: stageKey, taskType: spec.taskType, capability: spec.capability, production: true
     });
   } catch (error) {
     if (/^(No enabled AI model supports capability |AI model ".*" (?:does not exist|is disabled|does not support capability))/i.test(error.message || "")) return null;
@@ -381,6 +373,29 @@ function upsertConfig(collectionName, predicate, identity, patch) {
     collection.push(created);
     return created;
   });
+}
+
+function publicProductionConfig(db, config) {
+  const next = structuredClone(sanitize(config));
+  const mockIds = new Set((Array.isArray(db?.aiModels) ? db.aiModels : [])
+    .filter((model) => isMockProvider(model?.provider))
+    .map((model) => model.id));
+  for (const branch of [next.defaults, next.capabilities, next.stages]) {
+    if (!branch || typeof branch !== "object" || Array.isArray(branch)) continue;
+    for (const selection of Object.values(branch)) {
+      if (!selection || typeof selection !== "object" || Array.isArray(selection)) continue;
+      const primaryIsMock = mockIds.has(selection.primaryModelId) || mockIds.has(selection.modelId)
+        || isMockProvider(selection.provider);
+      if (primaryIsMock) {
+        delete selection.primaryModelId;
+        delete selection.modelId;
+        delete selection.provider;
+        delete selection.modelName;
+      }
+      if (mockIds.has(selection.fallbackModelId)) delete selection.fallbackModelId;
+    }
+  }
+  return next;
 }
 
 function auditMutation(req, user, resourceType, resourceId, projectId, detail) {
@@ -513,7 +528,7 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
   }
 
   sendJson(res, 200, {
-    config: sanitize(config),
+    config: publicProductionConfig(db, config),
     effective: effectiveConfig(db, projectId, accountId),
     effectiveStages: effectiveStageConfig(db, projectId, accountId),
     stageSpecs: AI_STAGE_SPECS

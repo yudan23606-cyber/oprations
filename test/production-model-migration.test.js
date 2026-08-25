@@ -214,3 +214,31 @@ test("writeDatabase preserves a migrated production settings provider set", () =
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("migration creates durable production settings when a legacy database omits settings", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-production-migration-no-settings-"));
+  const root = path.join(__dirname, "..");
+  const script = [
+    "const { defaultDatabase, writeDatabase } = require('./server/db');",
+    "const { migrateProductionModels } = require('./server/ai/productionModelMigration');",
+    "const db = defaultDatabase(); delete db.settings;",
+    "db.aiModels.push({ id: 'deepseek', provider: 'deepseek', modelName: 'deepseek-chat', capabilities: ['text_generation', 'reasoning', 'review'], status: 'enabled' });",
+    "migrateProductionModels(db, { doubao: { id: 'doubao', modelName: 'doubao-text-public' }, deepseekFallback: { id: 'deepseek', modelName: 'deepseek-chat' }, seedance: { id: 'seedance', modelName: 'seedance-2.0' } });",
+    "writeDatabase(db);"
+  ].join(" ");
+  try {
+    const result = spawnSync(process.execPath, ["-e", script], {
+      cwd: root,
+      env: { ...process.env, DATA_DIR: dataDir },
+      encoding: "utf8"
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, "ops-platform-db.json"), "utf8"));
+    assert.equal(persisted.settings.productionModelMigrationCompleted, true);
+    assert.equal(persisted.settings.apiMode, "real");
+    assert.equal(persisted.settings.activeProvider, "doubao");
+    assert.equal(persisted.settings.providers.mock, undefined);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

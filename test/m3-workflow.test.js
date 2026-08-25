@@ -731,6 +731,10 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   const temp = createTempDataDir();
   const dataFile = path.join(temp.dataDir, "ops-platform-db.json");
   const seed = httpSeed();
+  seed.db.aiModels.push({
+    id: "mock-m3-model", provider: "mock", modelName: "mock-m3-model",
+    capabilities: ["text_generation"], status: "enabled"
+  });
   fs.writeFileSync(dataFile, JSON.stringify(seed.db));
   const port = await availablePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -754,6 +758,24 @@ test("HTTP workflow create, patch, and manual run persist canonical M3 bindings 
   const nodeAiConfig = Object.fromEntries(Object.keys(NODE_CAPABILITIES).map((nodeType) => [nodeType, {
     primaryModelId: `${nodeType}-primary`, fallbackModelId: `${nodeType}-fallback`, retryCount: 0
   }]));
+  const mockNodeAiConfig = structuredClone(nodeAiConfig);
+  mockNodeAiConfig.video_script.primaryModelId = "mock-m3-model";
+  const mockSelection = await request(baseUrl, "POST", "/api/projects/project-a/workflows", seed.token, {
+    name: "Rejected Mock storyboard workflow",
+    topicIds: ["topic-a"],
+    platformAccountIds: ["account-a"],
+    targetPlatforms: ["douyin"],
+    characterId: "character-primary",
+    nodeAiConfig: mockNodeAiConfig,
+    m3: {
+      enabled: true,
+      platformAccountId: "account-a",
+      primaryCharacterId: "character-primary",
+      targetDurationSeconds: 45,
+      reviewPolicyOverride: "manual"
+    }
+  });
+  assert.equal(mockSelection.status, 400);
   const created = await request(baseUrl, "POST", "/api/projects/project-a/workflows", seed.token, {
     name: "Culture storyboard workflow",
     topicIds: ["topic-a"],

@@ -4,7 +4,7 @@ const { buildModelResult, providerResponseFromResult, runModel } = require("./mo
 const { readDatabase, writeDatabase } = require("./db");
 const { isEnabledStatus, isInactiveStatus, isUsableProject } = require("./lifecycle");
 const { canAccessProject, canOperatePlatformAccount } = require("./permissions");
-const { validateModelSelection } = require("./ai/modelCatalog");
+const { validateModelSelection, validateProductionModelSelection } = require("./ai/modelCatalog");
 const { resolveModelConfig } = require("./ai/modelResolver");
 const { getStoryboardReviewPolicy } = require("./storyboardPolicy");
 const {
@@ -82,7 +82,7 @@ function normalizeM3Duration(value) {
   return value;
 }
 
-function normalizedM3ModelConfig(db, nodeType, value) {
+function normalizedM3ModelConfig(db, nodeType, value, { production = false } = {}) {
   if (value == null) value = {};
   if (typeof value !== "object" || Array.isArray(value)) {
     throw invalidM3(`M3 model configuration for ${nodeType} is invalid`);
@@ -90,8 +90,14 @@ function normalizedM3ModelConfig(db, nodeType, value) {
   const capability = M3_WORKFLOW_NODE_SPECS[nodeType];
   const primaryModelId = value.primaryModelId || value.modelId || "";
   const fallbackModelId = value.fallbackModelId || "";
-  if (primaryModelId) validateModelSelection(db, primaryModelId, capability);
-  if (fallbackModelId) validateModelSelection(db, fallbackModelId, capability);
+  const validateSelection = production ? validateProductionModelSelection : validateModelSelection;
+  try {
+    if (primaryModelId) validateSelection(db, primaryModelId, capability);
+    if (fallbackModelId) validateSelection(db, fallbackModelId, capability);
+  } catch (error) {
+    if (production && error.code === "MOCK_MODEL_NOT_ALLOWED") throw invalidM3(error.message);
+    throw error;
+  }
   const normalized = {};
   if (primaryModelId) normalized.primaryModelId = primaryModelId;
   if (fallbackModelId) normalized.fallbackModelId = fallbackModelId;
@@ -114,7 +120,7 @@ function normalizeM3ReviewOverride(db, projectId, accountId, value) {
   return override;
 }
 
-function normalizeM3WorkflowConfiguration(db, workflow) {
+function normalizeM3WorkflowConfiguration(db, workflow, { production = false } = {}) {
   if (!workflow || typeof workflow !== "object") throw invalidM3("Workflow identity is required");
   if (!Object.hasOwn(workflow, "m3")) return null;
   const config = workflow.m3;
@@ -159,7 +165,7 @@ function normalizeM3WorkflowConfiguration(db, workflow) {
   );
   const nodeAiConfig = { ...(workflow.nodeAiConfig || {}) };
   for (const nodeType of M3_WORKFLOW_NODES) {
-    nodeAiConfig[nodeType] = normalizedM3ModelConfig(db, nodeType, nodeAiConfig[nodeType]);
+    nodeAiConfig[nodeType] = normalizedM3ModelConfig(db, nodeType, nodeAiConfig[nodeType], { production });
   }
   const m3 = {
     enabled: true,

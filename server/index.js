@@ -1058,7 +1058,7 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
           body.characterId = "";
           body.characterSnapshot = null;
         }
-        if (prospective.m3) Object.assign(body, normalizeM3WorkflowConfiguration(workflowDb, prospective));
+        if (prospective.m3) Object.assign(body, normalizeM3WorkflowConfiguration(workflowDb, prospective, { production: true }));
       }
     }
     if (collection === "contents" && RESTRICTED_CONTENT_STATUSES.includes(body.status) && !requireRole(user, [ROLES.SUPER_ADMIN, ROLES.REVIEWER])) {
@@ -1095,7 +1095,7 @@ async function routeProjectItem(req, res, cors, user, projectId, collection, ite
           Object.assign(commitBody, resolveWorkflowCharacterSelection(db, prospective));
         }
         if (prospective.m3) {
-          Object.assign(commitBody, normalizeM3WorkflowConfiguration(db, prospective));
+          Object.assign(commitBody, normalizeM3WorkflowConfiguration(db, prospective, { production: true }));
           validateM3WorkflowActorAccount(db, { ...prospective, ...commitBody }, user);
         }
       }
@@ -2395,7 +2395,7 @@ function createCollectionItem(collection, projectId, body, user, database) {
       updatedAt: now
     };
     if (workflowItem.m3) {
-      Object.assign(workflowItem, normalizeM3WorkflowConfiguration(database || readDatabase(), workflowItem));
+      Object.assign(workflowItem, normalizeM3WorkflowConfiguration(database || readDatabase(), workflowItem, { production: true }));
       validateM3WorkflowActorAccount(database || readDatabase(), workflowItem, user);
       workflowItem.status = workflowItem.m3.enabled ? "active" : workflowItem.status;
     }
