@@ -24,3 +24,32 @@ test("systemd deployment loads the protected application environment file", () =
   const source = fs.readFileSync(path.join(__dirname, "..", "deploy", "deploy.sh"), "utf8");
   assert.match(source, /^EnvironmentFile=-\$APP_DIR\/\.env$/m);
 });
+
+test("Seedance runtime config keeps provider credentials and endpoint IDs server-only", () => {
+  const names = ["SEEDANCE_API_KEY", "DOUBAO_API_KEY", "SEEDANCE_MODEL_ID", "SEEDANCE_BASE_URL"];
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const configPath = require.resolve("../server/config");
+  try {
+    process.env.SEEDANCE_API_KEY = "seedance-key";
+    process.env.DOUBAO_API_KEY = "doubao-key";
+    process.env.SEEDANCE_MODEL_ID = "ep-private-seedance-endpoint";
+    process.env.SEEDANCE_BASE_URL = "https://ark.example.test/api/v3";
+    delete require.cache[configPath];
+    const { config } = require("../server/config");
+    assert.deepEqual({
+      seedanceApiKey: config.seedanceApiKey,
+      seedanceModelId: config.seedanceModelId,
+      seedanceBaseUrl: config.seedanceBaseUrl
+    }, {
+      seedanceApiKey: "seedance-key",
+      seedanceModelId: "ep-private-seedance-endpoint",
+      seedanceBaseUrl: "https://ark.example.test/api/v3"
+    });
+  } finally {
+    for (const name of names) {
+      if (original[name] === undefined) delete process.env[name];
+      else process.env[name] = original[name];
+    }
+    delete require.cache[configPath];
+  }
+});
