@@ -212,9 +212,9 @@ function validateConfig(db, config) {
     }
     try {
       if (selection.primaryModelId || selection.modelId) {
-        validateModelSelection(db, selection.primaryModelId || selection.modelId, capability);
+        validateProductionModelSelection(db, selection.primaryModelId || selection.modelId, capability);
       }
-      if (selection.fallbackModelId) validateModelSelection(db, selection.fallbackModelId, capability);
+      if (selection.fallbackModelId) validateProductionModelSelection(db, selection.fallbackModelId, capability);
     } catch (error) {
       error.statusCode = 400;
       throw error;
@@ -229,16 +229,24 @@ function validateConfig(db, config) {
     }
     try {
       if (selection.primaryModelId || selection.modelId) {
-        validateModelSelection(db, selection.primaryModelId || selection.modelId, spec.capability);
+        validateProductionModelSelection(db, selection.primaryModelId || selection.modelId, spec.capability);
       }
       if (selection.fallbackModelId) {
-        validateModelSelection(db, selection.fallbackModelId, spec.capability);
+        validateProductionModelSelection(db, selection.fallbackModelId, spec.capability);
       }
     } catch (error) {
       error.statusCode = 400;
       throw error;
     }
   }
+}
+
+function validateProductionModelSelection(db, modelId, capability) {
+  const model = validateModelSelection(db, modelId, capability);
+  if (isMockProvider(model.provider)) {
+    throw new Error(`Mock AI model "${modelId}" is not available in production`);
+  }
+  return model;
 }
 
 function modelCapabilities(value) {
@@ -438,6 +446,11 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
       if (!target) {
         const error = new Error("AI model not found");
         error.statusCode = 404;
+        throw error;
+      }
+      if (isMockProvider(target.provider)) {
+        const error = new Error("Mock AI models cannot be updated in production");
+        error.statusCode = 400;
         throw error;
       }
       const provider = modelInput.provider || target.provider;

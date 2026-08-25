@@ -227,13 +227,21 @@ function verifyPassword(password, storedHash) {
 function normalizeDatabase(db) {
   db.settings ||= defaultSettings();
   const defaults = defaultSettings();
+  const productionMigrated = db.settings.productionModelMigrationCompleted === true;
+  const defaultProviders = { ...defaults.providers };
+  if (productionMigrated) delete defaultProviders.mock;
   db.settings.providers = {
-    ...defaults.providers,
+    ...defaultProviders,
     ...(db.settings.providers || {})
   };
-  Object.keys(defaults.providers).forEach((key) => {
-    db.settings.providers[key] = { ...defaults.providers[key], ...(db.settings.providers[key] || {}) };
+  Object.keys(defaultProviders).forEach((key) => {
+    db.settings.providers[key] = { ...defaultProviders[key], ...(db.settings.providers[key] || {}) };
   });
+  if (productionMigrated) {
+    delete db.settings.providers.mock;
+    db.settings.apiMode = "real";
+    if (db.settings.activeProvider === "mock") db.settings.activeProvider = "doubao";
+  }
   db.settings.featureFlags ||= defaultSettings().featureFlags;
   db.settings.autoMode = db.settings.autoMode === true;
   db.settings.reviewGates = { ...defaultReviewGates(), ...(db.settings.reviewGates || {}) };

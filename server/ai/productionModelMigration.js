@@ -1,5 +1,6 @@
 const TEXT_CAPABILITIES = ["text_generation", "reasoning", "review"];
 const VIDEO_CAPABILITIES = ["video_generation"];
+const SEEDANCE_PUBLIC_MODEL_NAME = "seedance-2.0";
 
 function migrationCounts() {
   return {
@@ -47,27 +48,29 @@ function ensureProductionModel(db, wanted, provider, displayName, capabilities, 
   return created;
 }
 
-function selectionsFromConfig(config) {
-  const selections = [];
-  for (const branch of [config?.defaults, config?.stages]) {
-    if (!branch || typeof branch !== "object" || Array.isArray(branch)) continue;
-    for (const selection of Object.values(branch)) selections.push(selection);
-  }
-  return selections;
+function controlledSelections(db) {
+  return controlledSelectionEntries(db).map(({ selection }) => selection);
 }
 
-function controlledSelections(db) {
+function controlledSelectionEntries(db) {
   const selections = [];
   for (const config of [...(Array.isArray(db.projectAiConfigs) ? db.projectAiConfigs : []), ...(Array.isArray(db.accountAiConfigs) ? db.accountAiConfigs : [])]) {
-    selections.push(...selectionsFromConfig(config));
+    for (const [branchName, branch] of [["defaults", config?.defaults], ["stages", config?.stages]]) {
+      if (!branch || typeof branch !== "object" || Array.isArray(branch)) continue;
+      for (const [key, selection] of Object.entries(branch)) selections.push({ branchName, key, selection });
+    }
   }
   for (const workflow of Array.isArray(db.workflows) ? db.workflows : []) {
     for (const branch of [workflow?.nodeAiConfig, workflow?.m3?.nodeAiConfig]) {
       if (!branch || typeof branch !== "object" || Array.isArray(branch)) continue;
-      selections.push(...Object.values(branch));
+      for (const [key, selection] of Object.entries(branch)) selections.push({ branchName: "nodeAiConfig", key, selection });
     }
   }
   return selections;
+}
+
+function isVideoSelection(entry) {
+  return entry.key === "video_generation" || entry.key === "video_generate";
 }
 
 function migrateSelection(selection, mockIds, primaryId, fallbackId, counts) {
@@ -91,15 +94,18 @@ function remainingMockReferences(db, mockIds) {
       || mockIds.has(selection.fallbackModelId)));
 }
 
-function migrateMockRoutes(db, mockIds, mockNames, doubao, counts) {
+function migrateMockRoutes(db, mockIds, mockNames, doubao, seedance, counts) {
   for (const route of Array.isArray(db.modelRoutes) ? db.modelRoutes : []) {
     const isMockRoute = String(route?.provider || "").toLowerCase() === "mock"
       || mockIds.has(route?.modelId)
       || mockNames.has(route?.modelName);
     if (!isMockRoute) continue;
-    route.provider = doubao.provider;
-    route.modelId = doubao.id;
-    route.modelName = doubao.modelName;
+    const target = route.capability === "video_generation" || route.taskType === "video_generate"
+      ? seedance
+      : doubao;
+    route.provider = target.provider;
+    route.modelId = target.id;
+    route.modelName = target.modelName;
     counts.migratedRoutes += 1;
   }
 }
@@ -107,6 +113,7 @@ function migrateMockRoutes(db, mockIds, mockNames, doubao, counts) {
 function migrateProductionSettings(settings, doubao) {
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) return;
   settings.apiMode = "real";
+  settings.productionModelMigrationCompleted = true;
   if (String(settings.activeProvider || "").toLowerCase() === "mock") {
     settings.activeProvider = doubao.provider;
   }
@@ -139,14 +146,32 @@ function migrateProductionModels(db, options) {
   const now = new Date().toISOString();
   const doubao = ensureProductionModel(next, doubaoOption, "doubao", "豆包", TEXT_CAPABILITIES, counts, now);
   const deepseekFallback = ensureProductionModel(next, deepseekOption, "deepseek", "DeepSeek", TEXT_CAPABILITIES, counts, now);
-  ensureProductionModel(next, seedanceOption, "seedance", "Seedance 2.0", VIDEO_CAPABILITIES, counts, now);
+  const seedance = ensureProductionModel(
+    next,
+    { ...seedanceOption, modelName: SEEDANCE_PUBLIC_MODEL_NAME },
+    "seedance",
+    "Seedance 2.0",
+    VIDEO_CAPABILITIES,
+    counts,
+    now
+  );
+  seedance.provider = "seedance";
+  seedance.modelName = SEEDANCE_PUBLIC_MODEL_NAME;
+  seedance.displayName = "Seedance 2.0";
+  seedance.capabilities = VIDEO_CAPABILITIES;
 
   const mockModels = next.aiModels.filter(isMockModel);
   const mockIds = new Set(mockModels.map((model) => model.id).filter(Boolean));
   const mockNames = new Set(mockModels.map((model) => model.modelName).filter(Boolean));
-  migrateMockRoutes(next, mockIds, mockNames, doubao, counts);
-  for (const selection of controlledSelections(next)) {
-    migrateSelection(selection, mockIds, doubao.id, deepseekFallback.id, counts);
+  migrateMockRoutes(next, mockIds, mockNames, doubao, seedance, counts);
+  for (const entry of controlledSelectionEntries(next)) {
+    migrateSelection(
+      entry.selection,
+      mockIds,
+      isVideoSelection(entry) ? seedance.id : doubao.id,
+      isVideoSelection(entry) ? "" : deepseekFallback.id,
+      counts
+    );
   }
   migrateProductionSettings(next.settings, doubao);
   if (remainingMockReferences(next, mockIds).length) {
@@ -164,5 +189,6 @@ function migrateProductionModels(db, options) {
 
 module.exports = {
   migrateProductionModels,
-  migrateSelection
+  migrateSelection,
+  SEEDANCE_PUBLIC_MODEL_NAME
 };

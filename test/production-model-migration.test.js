@@ -1,5 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 const { migrateProductionModels } = require("../server/ai/productionModelMigration");
 const { migrateProductionModelDatabase } = require("../server/migrate-production-models");
@@ -8,7 +12,7 @@ function productionModels() {
   return {
     doubao: { id: "doubao", modelName: "doubao-seed-1-6" },
     deepseekFallback: { id: "deepseek", modelName: "deepseek-chat" },
-    seedance: { id: "seedance", modelName: "seedance-endpoint" }
+    seedance: { id: "seedance", modelName: "seedance-2.0" }
   };
 }
 
@@ -98,6 +102,38 @@ test("production migration is idempotent", () => {
   });
 });
 
+test("production migration routes video selections and routes only to the Seedance catalog model", () => {
+  const db = fixtureWithMockModelsRoutesProjectAccountAndWorkflowRefs();
+  db.projectAiConfigs[0].defaults.video_generation = {
+    primaryModelId: "mock-model-topic",
+    fallbackModelId: "mock-model-copy"
+  };
+  db.workflows[0].nodeAiConfig.video_generate = {
+    modelId: "mock-model-review",
+    fallbackModelId: "mock-model-retro"
+  };
+  db.modelRoutes.push({
+    id: "video-route",
+    taskType: "video_generate",
+    capability: "video_generation",
+    provider: "mock",
+    modelId: "mock-model-topic",
+    modelName: "mock-topic-planner"
+  });
+
+  migrateProductionModels(db, productionModels());
+
+  const videoDefault = db.projectAiConfigs[0].defaults.video_generation;
+  const videoNode = db.workflows[0].nodeAiConfig.video_generate;
+  const videoRoute = db.modelRoutes.find((route) => route.id === "video-route");
+  assert.equal(videoDefault.primaryModelId, "seedance");
+  assert.equal(videoDefault.fallbackModelId, undefined);
+  assert.equal(videoNode.modelId, "seedance");
+  assert.equal(videoNode.fallbackModelId, undefined);
+  assert.equal(videoRoute.modelId, "seedance");
+  assert.equal(videoRoute.provider, "seedance");
+});
+
 test("production migration CLI uses model endpoint environment variables and an existing DeepSeek catalog entry", () => {
   let persisted;
   const fixture = {
@@ -148,6 +184,33 @@ test("production migration CLI uses model endpoint environment variables and an 
   assert.equal(first.createdModels, 2);
   assert.equal(JSON.stringify(persisted).includes("must-never-enter-the-database"), false);
   assert.equal(persisted.aiModels.some((model) => model.modelName === "doubao-endpoint-from-env"), true);
-  assert.equal(persisted.aiModels.some((model) => model.modelName === "seedance-endpoint-from-env"), true);
+  assert.equal(JSON.stringify(persisted).includes("seedance-endpoint-from-env"), false);
+  assert.equal(persisted.aiModels.some((model) => model.modelName === "seedance-2.0"), true);
   assert.equal(persisted.aiModels.some((model) => model.id === "deepseek-existing"), true);
+});
+
+test("writeDatabase preserves a migrated production settings provider set", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ops-production-migration-write-"));
+  const root = path.join(__dirname, "..");
+  const script = [
+    "const { defaultDatabase, writeDatabase } = require('./server/db');",
+    "const { migrateProductionModels } = require('./server/ai/productionModelMigration');",
+    "const db = defaultDatabase();",
+    "db.aiModels.push({ id: 'deepseek', provider: 'deepseek', modelName: 'deepseek-chat', capabilities: ['text_generation', 'reasoning', 'review'], status: 'enabled' });",
+    "migrateProductionModels(db, { doubao: { id: 'doubao', modelName: 'doubao-text-public' }, deepseekFallback: { id: 'deepseek', modelName: 'deepseek-chat' }, seedance: { id: 'seedance', modelName: 'seedance-2.0' } });",
+    "writeDatabase(db);"
+  ].join(" ");
+  try {
+    const result = spawnSync(process.execPath, ["-e", script], {
+      cwd: root,
+      env: { ...process.env, DATA_DIR: dataDir },
+      encoding: "utf8"
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, "ops-platform-db.json"), "utf8"));
+    assert.equal(persisted.settings.providers.mock, undefined);
+    assert.equal(persisted.settings.apiMode, "real");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });

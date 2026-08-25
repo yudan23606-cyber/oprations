@@ -446,6 +446,10 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(projectUpdate.status, 200);
     assert.equal(projectUpdate.body.config.apiKey, undefined);
     assert.equal(projectUpdate.body.effective.reasoning.primaryModel.id, model.id);
+    const mockModelId = db.aiModels.find((item) => item.provider === "mock").id;
+    assert.equal((await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
+      defaults: { reasoning: { primaryModelId: mockModelId } }
+    })).status, 400);
 
     const stageUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/ai-config`, memberToken, {
       stages: {
@@ -469,6 +473,12 @@ test("M1 account and AI configuration API contracts", async (t) => {
     const accountUpdate = await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${account.id}/ai-config`, memberToken, config);
     assert.equal(accountUpdate.status, 200);
     assert.equal(accountUpdate.body.effective.reasoning.source, "account");
+    assert.equal((await request(baseUrl, "PATCH", `/api/projects/${projectId}/platform-accounts/${account.id}/ai-config`, memberToken, {
+      defaults: { reasoning: { fallbackModelId: mockModelId } }
+    })).status, 400);
+    assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${mockModelId}`, adminToken, {
+      status: "enabled"
+    })).status, 400);
     assert.equal((await request(baseUrl, "GET", `/api/projects/${otherProjectId}/platform-accounts/${account.id}/ai-config`, memberToken)).status, 403);
 
     const inheritedAccount = (await request(baseUrl, "POST", `/api/projects/${projectId}/platform-accounts`, memberToken, {

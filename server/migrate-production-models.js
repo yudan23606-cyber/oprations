@@ -18,10 +18,11 @@ function existingDeepSeekModel(db) {
 }
 
 function productionModelsFromEnvironment(db, env = process.env) {
+  requiredEnvironmentValue(env, "SEEDANCE_MODEL_ID");
   return {
     doubao: { id: "model_production_doubao", modelName: requiredEnvironmentValue(env, "DOUBAO_MODEL") },
     deepseekFallback: existingDeepSeekModel(db),
-    seedance: { id: "model_production_seedance", modelName: requiredEnvironmentValue(env, "SEEDANCE_MODEL_ID") }
+    seedance: { id: "model_production_seedance", modelName: "seedance-2.0" }
   };
 }
 
