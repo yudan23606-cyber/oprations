@@ -1,10 +1,11 @@
 const crypto = require("node:crypto");
 const dns = require("node:dns");
 const fs = require("node:fs");
-const net = require("node:net");
+const https = require("node:https");
 const path = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
+const ipaddr = require("ipaddr.js");
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -29,21 +30,56 @@ function segment(value, label) {
   return normalized;
 }
 
-function isPrivateIp(address) {
-  if (!net.isIP(address)) return true;
-  if (address.includes(":")) {
-    const lower = address.toLowerCase();
-    return lower === "::" || lower === "::1" || lower.startsWith("fe80:")
-      || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("::ffff:127.")
-      || lower.startsWith("::ffff:10.") || lower.startsWith("::ffff:192.168.");
+function globalAddress(address) {
+  try {
+    const parsed = ipaddr.process(String(address || ""));
+    if (parsed.range() !== "unicast") return null;
+    return { address: parsed.toString(), family: parsed.kind() === "ipv6" ? 6 : 4 };
+  } catch {
+    return null;
   }
-  const parts = address.split(".").map(Number);
-  return parts[0] === 0 || parts[0] === 10 || parts[0] === 127 || parts[0] >= 224
-    || (parts[0] === 169 && parts[1] === 254)
-    || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
-    || (parts[0] === 192 && parts[1] === 168)
-    || (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127);
 }
+
+function createPinnedHttpsRequest(requestImpl = https.request) {
+  return ({ url, pinnedAddress, hostname, servername, signal }) => new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const request = requestImpl(target, {
+      method: "GET",
+      servername,
+      agent: false,
+      rejectUnauthorized: true,
+      family: pinnedAddress.family,
+      autoSelectFamily: false,
+      headers: { Host: target.host },
+      lookup(_hostname, _options, callback) {
+        callback(null, pinnedAddress.address, pinnedAddress.family);
+      }
+    });
+    const abort = () => request.destroy(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    signal.addEventListener("abort", abort, { once: true });
+    request.once("response", (response) => {
+      signal.removeEventListener("abort", abort);
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(response.headers)) {
+        if (Array.isArray(value)) for (const item of value) headers.append(name, item);
+        else if (value != null) headers.set(name, String(value));
+      }
+      resolve({
+        status: response.statusCode || 0,
+        ok: (response.statusCode || 0) >= 200 && (response.statusCode || 0) < 300,
+        headers,
+        body: response
+      });
+    });
+    request.once("error", (error) => {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+    });
+    request.end();
+  });
+}
+
+const defaultSecureRequest = createPinnedHttpsRequest();
 
 function sdkCall(client, method, params) {
   return new Promise((resolve, reject) => {
@@ -62,11 +98,14 @@ function header(result, name) {
   return undefined;
 }
 
-function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, mediaProbe, resolveHostname } = {}) {
+function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, mediaProbe, resolveHostname } = {}) {
   if (!cosClient || typeof cosClient.putObject !== "function" || typeof cosClient.headObject !== "function") {
     throw storageError("COS_NOT_CONFIGURED", "COS storage is not configured");
   }
-  if (typeof fetchImpl !== "function" || typeof mediaProbe !== "function") {
+  if (secureRequestImpl != null && typeof secureRequestImpl !== "function") {
+    throw storageError("STORAGE_NOT_CONFIGURED", "Secure video transport is not configured");
+  }
+  if (typeof mediaProbe !== "function") {
     throw storageError("STORAGE_NOT_CONFIGURED", "Video storage dependencies are not configured");
   }
   const bucket = segment(config.bucket, "COS bucket");
@@ -80,6 +119,32 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
   const signedExpiry = bounded(config.signedUrlExpiresSeconds, 600, 30, 3600);
   const tempDir = path.join(path.resolve(config.dataDir || process.cwd()), "tmp", "video-transfer");
   const lookup = resolveHostname || ((hostname) => dns.promises.lookup(hostname, { all: true, verbatim: true }));
+  const secureRequest = secureRequestImpl || defaultSecureRequest;
+
+  function parseStoredAsset(asset) {
+    if (!asset || typeof asset !== "object" || Array.isArray(asset)) {
+      throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    }
+    const suppliedBucket = asset.bucket ?? asset.storageBucket;
+    const suppliedRegion = asset.region ?? asset.storageRegion;
+    const objectKey = asset.objectKey ?? asset.storageObjectKey;
+    if ((asset.bucket != null && asset.storageBucket != null && asset.bucket !== asset.storageBucket)
+      || (asset.region != null && asset.storageRegion != null && asset.region !== asset.storageRegion)
+      || (asset.objectKey != null && asset.storageObjectKey != null && asset.objectKey !== asset.storageObjectKey)
+      || suppliedBucket !== bucket || suppliedRegion !== region || typeof objectKey !== "string") {
+      throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    }
+    const match = /^projects\/([^/]+)\/videos\/([^/]+)\/shots\/([^/]+)\/versions\/([^/]+)\/([a-f0-9]{64})\.mp4$/.exec(objectKey);
+    if (!match) throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    for (const [index, label] of [[1, "projectId"], [2, "videoProjectId"], [3, "shotId"], [4, "shotVersionId"]]) {
+      try { segment(match[index], label); } catch { throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid"); }
+    }
+    const contentHash = String(asset.contentHash || "").toLowerCase();
+    if (!HASH.test(contentHash) || contentHash !== match[5]) {
+      throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    }
+    return { bucket, region, objectKey, contentHash };
+  }
 
   function abortable(promise, signal) {
     if (signal.aborted) return Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
@@ -98,14 +163,15 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
       throw storageError("SUPPLIER_HOST_REJECTED", "Supplier download host is not allowed");
     }
     let addresses;
-    try { addresses = net.isIP(hostname) ? [{ address: hostname }] : await abortable(lookup(hostname), signal); } catch (error) {
+    try { addresses = await abortable(lookup(hostname), signal); } catch (error) {
       if (error?.name === "AbortError") throw error;
       throw storageError("SUPPLIER_DNS_FAILED", "Supplier download host could not be resolved", true);
     }
-    if (!Array.isArray(addresses) || !addresses.length || addresses.some((item) => isPrivateIp(item?.address))) {
+    const normalizedAddresses = Array.isArray(addresses) ? addresses.map((item) => globalAddress(item?.address)) : [];
+    if (!normalizedAddresses.length || normalizedAddresses.some((item) => !item)) {
       throw storageError("SUPPLIER_HOST_REJECTED", "Supplier download host is not allowed");
     }
-    return url;
+    return { url, pinnedAddress: normalizedAddresses[0], hostname };
   }
 
   async function fetchFollowingRedirects(initialUrl, signal) {
@@ -118,9 +184,12 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
       connectionTimer.unref?.();
       let response;
       try {
-        const checkedUrl = await validateDownloadUrl(url, requestController.signal);
-        response = await fetchImpl(checkedUrl, { method: "GET", redirect: "manual", signal: requestController.signal });
-        url = checkedUrl;
+        const checked = await validateDownloadUrl(url, requestController.signal);
+        response = await secureRequest({
+          url: checked.url.toString(), pinnedAddress: checked.pinnedAddress,
+          hostname: checked.hostname, servername: checked.hostname, signal: requestController.signal
+        });
+        url = checked.url;
       } finally {
         clearTimeout(connectionTimer);
         signal.removeEventListener("abort", parentAbort);
@@ -231,8 +300,7 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
   async function signReadUrl(asset = {}, options = {}) {
     const expires = bounded(options.expiresSeconds, signedExpiry, 30, signedExpiry);
     segment(options.actor?.id, "actor.id");
-    const objectKey = String(asset.objectKey || "");
-    if (!objectKey.startsWith("projects/") || objectKey.includes("..")) throw storageError("STORAGE_INPUT_INVALID", "Asset object key is invalid");
+    const { objectKey } = parseStoredAsset(asset);
     const result = await sdkCall(cosClient, "getObjectUrl", {
       Bucket: bucket, Region: region, Key: objectKey, Sign: true, Expires: expires
     }).catch(() => { throw storageError("COS_SIGN_UNAVAILABLE", "Video playback is temporarily unavailable", true); });
@@ -242,16 +310,15 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
   }
 
   async function verifyStoredVideo(asset = {}) {
-    if (asset.bucket !== bucket || asset.region !== region || !HASH.test(String(asset.contentHash || ""))
-      || !Number.isSafeInteger(Number(asset.contentLength)) || Number(asset.contentLength) <= 0) return false;
-    const objectKey = String(asset.objectKey || "");
-    if (!objectKey.startsWith("projects/") || objectKey.includes("..")) return false;
-    return verifiedHead(objectKey, Number(asset.contentLength), asset.contentHash);
+    const parsed = parseStoredAsset(asset);
+    if (!Number.isSafeInteger(Number(asset.contentLength)) || Number(asset.contentLength) <= 0) {
+      throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    }
+    return verifiedHead(parsed.objectKey, Number(asset.contentLength), parsed.contentHash);
   }
 
   async function deleteObject(asset = {}) {
-    const objectKey = String(asset.objectKey || "");
-    if (!objectKey.startsWith("projects/") || objectKey.includes("..")) throw storageError("STORAGE_INPUT_INVALID", "Asset object key is invalid");
+    const { objectKey } = parseStoredAsset(asset);
     try {
       await sdkCall(cosClient, "deleteObject", { Bucket: bucket, Region: region, Key: objectKey });
       return { deleted: true };
@@ -265,4 +332,4 @@ function createCosVideoStorage({ cosClient, fetchImpl = fetch, config = {}, medi
   return Object.freeze({ storeSupplierVideo, verifyStoredVideo, signReadUrl, deleteObject });
 }
 
-module.exports = { createCosVideoStorage };
+module.exports = { createCosVideoStorage, createPinnedHttpsRequest };

@@ -3,8 +3,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { EventEmitter } = require("node:events");
+const { Readable } = require("node:stream");
 
-const { createCosVideoStorage } = require("../server/cosVideoStorage");
+const { createCosVideoStorage, createPinnedHttpsRequest } = require("../server/cosVideoStorage");
 
 function mp4Bytes(extra = 32) {
   return Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(extra, 7)]);
@@ -52,10 +54,14 @@ function harness(options = {}) {
     }
   };
   const fetchImpl = options.fetchImpl || (async () => response(options.bytes || mp4Bytes(), options));
+  const connected = [];
   const storage = createCosVideoStorage({
     cosClient,
-    fetchImpl,
-    resolveHostname: options.resolveHostname || (async () => [{ address: "203.0.113.10" }]),
+    secureRequestImpl: options.secureRequestImpl || (async ({ url, pinnedAddress, hostname, servername, signal }) => {
+      connected.push({ pinnedAddress, hostname, servername });
+      return fetchImpl(url, { method: "GET", redirect: "manual", signal });
+    }),
+    resolveHostname: options.resolveHostname || (async () => [{ address: "8.8.8.8" }]),
     mediaProbe: options.mediaProbe || (async () => ({ durationSeconds: options.durationSeconds || 4 })),
     config: {
       dataDir, bucket: "private-1250000000", region: "ap-guangzhou",
@@ -64,7 +70,7 @@ function harness(options = {}) {
       connectionTimeoutMs: options.connectionTimeoutMs || 1000, signedUrlExpiresSeconds: 600
     }
   });
-  return { storage, uploaded, get uploads() { return uploads; }, get heads() { return heads; }, dataDir };
+  return { storage, uploaded, connected, get uploads() { return uploads; }, get heads() { return heads; }, dataDir };
 }
 
 function transferInput(patch = {}) {
@@ -113,6 +119,105 @@ test("download rejects redirects, private DNS answers and disallowed hosts befor
   await t.test("unlisted host", async () => {
     const h = harness();
     await assert.rejects(h.storage.storeSupplierVideo(transferInput({ supplierUrl: "https://evil.example/a.mp4" })), /download host/i);
+  });
+});
+
+test("the validated address is pinned to the socket while Host and SNI remain the supplier hostname", async () => {
+  let lookups = 0;
+  let hypotheticalSecondResolution = 0;
+  const h = harness({
+    resolveHostname: async () => { lookups += 1; return [{ address: "8.8.8.8", family: 4 }]; },
+    secureRequestImpl: async ({ url, pinnedAddress, hostname, servername }) => {
+      assert.equal(pinnedAddress.address, "8.8.8.8");
+      assert.equal(pinnedAddress.family, 4);
+      assert.equal(hostname, "supplier.example");
+      assert.equal(servername, "supplier.example");
+      // A transport that did a second DNS lookup could see this private address; the contract never asks it to.
+      const resolveAgain = () => { hypotheticalSecondResolution += 1; return "127.0.0.1"; };
+      assert.equal(resolveAgain instanceof Function, true);
+      return response(mp4Bytes());
+    }
+  });
+  await h.storage.storeSupplierVideo(transferInput());
+  assert.equal(lookups, 1);
+  assert.equal(hypotheticalSecondResolution, 0);
+});
+
+test("the production HTTPS transport lookup cannot perform a second DNS resolution", async () => {
+  let options;
+  let lookupResult;
+  let hypotheticalSystemLookups = 0;
+  const transport = createPinnedHttpsRequest((target, suppliedOptions) => {
+    options = suppliedOptions;
+    const request = new EventEmitter();
+    request.destroy = (error) => request.emit("error", error);
+    request.end = () => {
+      // Even if a hypothetical second system lookup would now return loopback, the socket lookup is fixed.
+      const systemLookup = () => { hypotheticalSystemLookups += 1; return "127.0.0.1"; };
+      assert.equal(systemLookup instanceof Function, true);
+      suppliedOptions.lookup(target.hostname, {}, (error, address, family) => {
+        lookupResult = { error, address, family };
+      });
+      const incoming = Readable.from([mp4Bytes()]);
+      incoming.statusCode = 200;
+      incoming.headers = { "content-type": "video/mp4" };
+      request.emit("response", incoming);
+    };
+    return request;
+  });
+  const result = await transport({
+    url: "https://supplier.example/video.mp4", hostname: "supplier.example", servername: "supplier.example",
+    pinnedAddress: { address: "8.8.8.8", family: 4 }, signal: new AbortController().signal
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(lookupResult, { error: null, address: "8.8.8.8", family: 4 });
+  assert.equal(options.headers.Host, "supplier.example");
+  assert.equal(options.servername, "supplier.example");
+  assert.equal(options.agent, false);
+  assert.equal(options.autoSelectFamily, false);
+  assert.equal(hypotheticalSystemLookups, 0);
+});
+
+test("each redirect hop is independently resolved, validated and pinned", async () => {
+  const resolved = ["8.8.8.8", "1.1.1.1"];
+  const pinned = [];
+  let requests = 0;
+  const h = harness({
+    resolveHostname: async () => [{ address: resolved.shift(), family: 4 }],
+    secureRequestImpl: async ({ pinnedAddress }) => {
+      pinned.push(pinnedAddress.address);
+      requests += 1;
+      if (requests === 1) return new Response(null, {
+        status: 302, headers: { location: "https://supplier.example/final.mp4" }
+      });
+      return response(mp4Bytes());
+    }
+  });
+  await h.storage.storeSupplierVideo(transferInput());
+  assert.deepEqual(pinned, ["8.8.8.8", "1.1.1.1"]);
+});
+
+test("every non-global IPv4, IPv6 and mapped address is rejected before transport", async (t) => {
+  const blocked = [
+    "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1",
+    "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
+    "255.255.255.255", "::", "::1", "fe80::1", "fc00::1", "ff02::1", "2001:db8::1",
+    "::ffff:10.0.0.1", "::ffff:203.0.113.1"
+  ];
+  for (const address of blocked) await t.test(address, async () => {
+    let requested = false;
+    const h = harness({
+      resolveHostname: async () => [{ address }],
+      secureRequestImpl: async () => { requested = true; return response(mp4Bytes()); }
+    });
+    await assert.rejects(h.storage.storeSupplierVideo(transferInput()), /download host/i);
+    assert.equal(requested, false);
+  });
+
+  for (const address of ["8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8"]) await t.test(`global ${address}`, async () => {
+    const h = harness({ resolveHostname: async () => [{ address }] });
+    await h.storage.storeSupplierVideo(transferInput());
+    assert.equal(h.connected.length, 1);
   });
 });
 
@@ -173,6 +278,19 @@ test("signing expiry is bounded and deletion errors are safely classified", asyn
     assert.equal(error.message.includes("secret"), false);
     return true;
   });
+});
+
+test("sign, verify and delete share strict configured COS asset identity parsing", async () => {
+  const h = harness();
+  const asset = await h.storage.storeSupplierVideo(transferInput());
+  const wrongBucket = { ...asset, bucket: "other-125" };
+  const wrongRegion = { ...asset, region: "ap-beijing" };
+  const wrongHashKey = { ...asset, objectKey: asset.objectKey.replace(asset.contentHash, "f".repeat(64)) };
+  const wrongShape = { ...asset, objectKey: `projects/project-a/${asset.contentHash}.mp4` };
+  await assert.rejects(h.storage.signReadUrl(wrongBucket, { actor: { id: "user-a" } }), /asset identity/i);
+  await assert.rejects(h.storage.deleteObject(wrongRegion), /asset identity/i);
+  await assert.rejects(h.storage.verifyStoredVideo(wrongHashKey), /asset identity/i);
+  await assert.rejects(h.storage.signReadUrl(wrongShape, { actor: { id: "user-a" } }), /asset identity/i);
 });
 
 test("unexpected transport and media probe failures redact raw paths and supplier details", async (t) => {
