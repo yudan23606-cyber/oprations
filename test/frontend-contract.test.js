@@ -45,6 +45,11 @@ test("AI configuration view exposes capability, fallback, and inheritance contra
   assert.doesNotMatch(source, /apiKey|authorization|password|accessToken|refreshToken|clientSecret/);
 });
 
+test("settings view does not offer Mock production controls", () => {
+  const source = read("src/views/settings.js");
+  assert.doesNotMatch(source, /value="mock"/);
+});
+
 test("project space preserves old tabs and integrates account configuration tabs", () => {
   const source = read("src/views/projectSpace.js");
   for (const tab of ["overview", "knowledge", "topics", "leads", "assets", "ingest", "accounts", "ai-config"]) {

@@ -42,6 +42,10 @@ const MODEL_CAPABILITIES = new Set([
   "text_generation", "reasoning", "vision", "image_generation", "video_generation", "review"
 ]);
 
+function isMockProvider(provider) {
+  return String(provider || "").toLowerCase() === "mock";
+}
+
 function decodedBase64LogText(value) {
   if (value.length < MIN_PUBLIC_LOG_BASE64_LENGTH || value.length > MAX_PUBLIC_LOG_BASE64_LENGTH
     || !/^[a-z0-9+/_-]+={0,2}$/i.test(value)) return null;
@@ -260,6 +264,14 @@ function modelMutation(body, { partial = false } = {}) {
     if (value) clean[field] = value.slice(0, 200);
   };
   copyText("provider", true);
+  if (clean.provider) {
+    clean.provider = clean.provider.toLowerCase();
+    if (isMockProvider(clean.provider)) {
+      const error = new Error("Mock AI provider is not available in production");
+      error.statusCode = 400;
+      throw error;
+    }
+  }
   copyText("modelName", true);
   copyText("displayName");
   if (!partial || body.capabilities !== undefined) clean.capabilities = modelCapabilities(body.capabilities);
@@ -315,6 +327,7 @@ function supportedCapabilities(db, projectId, accountId) {
     for (const capability of Object.keys(config?.defaults || config?.capabilities || {})) result.add(capability);
   };
   const addModel = (model) => {
+    if (isMockProvider(model?.provider)) return;
     if (!isEnabled(model)) return;
     if (Array.isArray(model.capabilities)) model.capabilities.forEach((capability) => result.add(capability));
     else if (model.capabilities && typeof model.capabilities === "object") {
@@ -374,8 +387,8 @@ async function handleAiConfigRoutes(req, res, cors, user, url) {
       const db = readDatabase();
       const capability = searchParams.get("capability");
       const items = capability
-        ? listCompatibleModels(db, capability)
-        : db.aiModels.filter(isEnabled).map(publicModel);
+        ? listCompatibleModels(db, capability).filter((model) => !isMockProvider(model.provider))
+        : db.aiModels.filter((model) => isEnabled(model) && !isMockProvider(model.provider)).map(publicModel);
       sendJson(res, 200, { items }, cors);
       return true;
     }

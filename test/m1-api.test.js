@@ -50,6 +50,14 @@ test("M1 account and AI configuration API contracts", async (t) => {
   const { defaultDatabase, hashPassword } = require("../server/db");
   const { ROLES } = require("../server/permissions");
   const db = defaultDatabase();
+  db.aiModels.push({
+    id: "model_production_fixture",
+    provider: "doubao",
+    modelName: "doubao-production-fixture",
+    displayName: "Doubao Production Fixture",
+    capabilities: ["text_generation", "reasoning", "review"],
+    status: "enabled"
+  });
   const admin = db.users[0];
   const member = {
     id: "user_member",
@@ -380,6 +388,13 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(listed.status, 200);
     assert.ok(listed.body.items.length > 0);
     assert.ok(listed.body.items.every((item) => item.capabilities.includes("reasoning")));
+    assert.equal(listed.body.items.some((item) => item.provider === "mock"), false);
+
+    const bootstrap = await request(baseUrl, "GET", "/api/bootstrap", memberToken);
+    assert.equal(bootstrap.status, 200);
+    assert.equal(bootstrap.body.aiModels.some((item) => item.provider === "mock"), false);
+    assert.equal(bootstrap.body.modelRoutes.some((item) => item.provider === "mock"), false);
+    assert.equal(bootstrap.body.settings.providers.mock, undefined);
 
     assert.equal((await request(baseUrl, "POST", "/api/ai-models", memberToken, {
       provider: "openai", modelName: "member-model", capabilities: ["reasoning"]
@@ -400,6 +415,12 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal((await request(baseUrl, "POST", "/api/ai-models", adminToken, {
       provider: "openai", modelName: "bad-capability", capabilities: ["shell_access"]
     })).status, 400);
+    assert.equal((await request(baseUrl, "POST", "/api/ai-models", adminToken, {
+      provider: "mock", modelName: "production-mock", capabilities: ["text_generation"]
+    })).status, 400);
+    assert.equal((await request(baseUrl, "POST", "/api/model-routes", adminToken, {
+      taskType: "mock-route", modelName: "mock-route", provider: "mock"
+    })).status, 400);
     assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${created.body.item.id}`, adminToken, { status: "disabled" })).status, 200);
     assert.equal((await request(baseUrl, "PATCH", `/api/ai-models/${created.body.item.id}`, adminToken, {
       capabilities: ["shell_access"]
@@ -411,7 +432,7 @@ test("M1 account and AI configuration API contracts", async (t) => {
     assert.equal(initial.status, 200);
     assert.equal(initial.body.effective.disabled_only, undefined);
     const stageModelResponse = await request(baseUrl, "POST", "/api/ai-models", adminToken, {
-      provider: "mock", modelName: "stage-specific-model", displayName: "Stage Specific",
+      provider: "doubao", modelName: "stage-specific-model", displayName: "Stage Specific",
       capabilities: ["text_generation", "reasoning", "review"]
     });
     assert.equal(stageModelResponse.status, 201);
@@ -645,6 +666,12 @@ test("M1 account and AI configuration API contracts", async (t) => {
     });
     assert.equal(response.status, 200);
     assert.equal(response.body.settings.autoMode, true);
+    assert.equal((await request(baseUrl, "PATCH", "/api/admin/settings", adminToken, {
+      apiMode: "mock", activeProvider: "mock"
+    })).status, 400);
+    assert.equal((await request(baseUrl, "PATCH", "/api/admin/settings", adminToken, {
+      providers: { mock: { enabled: true } }
+    })).status, 400);
   });
 
   await t.test("workflow PATCH resolves account snapshots and rejects invalid references", async () => {

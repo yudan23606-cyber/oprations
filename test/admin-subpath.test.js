@@ -31,4 +31,11 @@ test("admin page manages the server-side AI model catalog without API keys", () 
   assert.match(source, /data-act='toggleModel'/);
   const adminPage = source.slice(source.indexOf("function sendAdminPage"), source.indexOf("const server ="));
   assert.doesNotMatch(adminPage, /name="apiKey"|name="token"|name="secret"/);
+  const modelForm = source.match(/<form id="modelCatalogForm">[\s\S]*?<\/form>/)?.[0] || "";
+  assert.ok(modelForm, "missing model catalog form");
+  assert.doesNotMatch(modelForm, /value="mock"/);
+  const settingsForm = source.match(/<form id="settingsForm">[\s\S]*?<\/form>/)?.[0] || "";
+  assert.ok(settingsForm, "missing settings form");
+  assert.doesNotMatch(settingsForm, /value="mock"/);
+  assert.doesNotMatch(source, /activeProvider\) \|\| "mock"/);
 });

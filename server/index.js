@@ -68,6 +68,10 @@ const DEFAULT_CONTENT_TYPES = {
   网站: "网页文章"
 };
 
+function isMockProvider(provider) {
+  return String(provider || "").toLowerCase() === "mock";
+}
+
 function forbidden(res, cors, user, action, resourceType, projectId, ip) {
   auditLog({ userId: user.id, action: "denied", resourceType, projectId: projectId || "", detail: { attempted: action }, ip: ip || "" });
   sendJson(res, 403, { error: "无权限执行该操作" }, cors);
@@ -312,10 +316,10 @@ async function route(req, res, cors) {
       publishRecords: db.publishRecords.filter(inScope),
       retroReports: db.retroReports.filter(inScope),
       auditLogs: scopedAuditLogs(user, db).slice(0, 200),
-      modelRoutes: requireRole(user, ROLES.SUPER_ADMIN) ? db.modelRoutes : [],
+      modelRoutes: requireRole(user, ROLES.SUPER_ADMIN) ? db.modelRoutes.filter((route) => !isMockProvider(route.provider)) : [],
       agents: db.agents.filter((item) => !item.projectId || allowed === null || allowed.has(item.projectId)),
       platformAccounts: db.platformAccounts.filter(inScope),
-      aiModels: db.aiModels.map(sanitizeSensitive),
+      aiModels: db.aiModels.filter((model) => !isMockProvider(model.provider)).map(sanitizeSensitive),
       templates: db.templates,
       settings: publicSettings(db.settings),
       goalOptions: goalValues()
@@ -466,7 +470,7 @@ async function route(req, res, cors) {
       forbidden(res, cors, user, "modelRoute:view", "modelRoute", "", req.socket.remoteAddress);
       return;
     }
-    sendJson(res, 200, { modelRoutes: readDatabase().modelRoutes }, cors);
+    sendJson(res, 200, { modelRoutes: readDatabase().modelRoutes.filter((route) => !isMockProvider(route.provider)) }, cors);
     return;
   }
 
@@ -476,12 +480,17 @@ async function route(req, res, cors) {
       return;
     }
     const body = await parseBody(req);
+    if (isMockProvider(body.provider)) {
+      const error = new Error("Mock AI provider is not available in production");
+      error.statusCode = 400;
+      throw error;
+    }
     const routeItem = transaction((db) => {
       const item = {
         id: id("route"),
         taskType: required(body.taskType, "taskType"),
         modelName: required(body.modelName, "modelName"),
-        provider: body.provider || "mock",
+        provider: body.provider || "doubao",
         policy: body.policy || "标准",
         unitCost: Number(body.unitCost || 0.01),
         status: body.status || "启用"
@@ -744,6 +753,23 @@ async function routeAdminSettings(req, res, cors, user) {
 
   if (req.method === "PATCH") {
     const body = await parseBody(req);
+    if (body.apiMode !== undefined && String(body.apiMode) !== "real") {
+      const error = new Error("Production API mode must be real");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (body.activeProvider !== undefined
+      && !["openai", "deepseek", "doubao"].includes(String(body.activeProvider))) {
+      const error = new Error("Unsupported production AI provider");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (body.providers && typeof body.providers === "object"
+      && Object.keys(body.providers).some((provider) => isMockProvider(provider))) {
+      const error = new Error("Mock AI provider is not available in production");
+      error.statusCode = 400;
+      throw error;
+    }
     const settings = transaction((db) => {
       db.settings ||= {};
       if (body.apiMode !== undefined) db.settings.apiMode = String(body.apiMode);
@@ -771,16 +797,18 @@ async function routeAdminSettings(req, res, cors, user) {
 function publicSettings(settings = {}) {
   const next = JSON.parse(JSON.stringify(settings));
   next.providers ||= {};
+  delete next.providers.mock;
+  next.apiMode = "real";
+  if (isMockProvider(next.activeProvider)) next.activeProvider = "doubao";
   Object.entries(next.providers).forEach(([key, provider]) => {
     const configured = providerKeyConfigured(key);
     provider.keyConfigured = configured;
-    provider.maskedKey = key === "mock" ? "无需配置" : configured ? "已通过环境变量配置" : "未配置";
+    provider.maskedKey = configured ? "已通过环境变量配置" : "未配置";
   });
   return next;
 }
 
 function providerKeyConfigured(provider) {
-  if (provider === "mock") return true;
   if (provider === "openai") return Boolean(config.openaiApiKey);
   if (provider === "deepseek") return Boolean(config.deepseekApiKey);
   if (provider === "doubao") return Boolean(config.doubaoApiKey);
@@ -2565,10 +2593,11 @@ function sendAdminPage(res, headers = {}) {
           <section>
             <h2>API 与模型开关</h2>
             <form id="settingsForm">
-              <label>API 模式<select name="apiMode"><option value="mock">Mock 调试</option><option value="real">真实 AI</option></select></label>
-              <label>当前供应商<select name="activeProvider"><option value="mock">内置 Mock</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option></select></label>
+              <label>API 模式<select name="apiMode"><option value="real">真实 AI</option></select></label>
+              <label>当前供应商<select name="activeProvider"><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option><option value="openai">OpenAI</option></select></label>
               <label>OpenAI Base URL<input name="openaiBaseUrl" /></label>
               <label>DeepSeek Base URL<input name="deepseekBaseUrl" /></label>
+              <label>豆包 Base URL<input name="doubaoBaseUrl" placeholder="https://ark.cn-beijing.volces.com/api/v3" /></label>
               <div class="wide stack">
                 <p class="small">API Key 不在网页保存。请在启动后端前通过环境变量配置：OpenAI 用 <code>OPENAI_API_KEY</code>，DeepSeek 用 <code>DEEPSEEK_API_KEY</code>，豆包用 <code>DOUBAO_API_KEY</code>。</p>
                 <div id="keyStatus"></div>
@@ -2617,7 +2646,7 @@ function sendAdminPage(res, headers = {}) {
         <section style="margin-top:16px">
           <div class="toolbar"><div><h2>AI 模型目录</h2><p class="small">这里只登记模型身份和能力；API Key 始终由服务器环境变量管理。</p></div></div>
           <form id="modelCatalogForm">
-            <label>供应商<select name="provider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option><option value="doubao">豆包/火山</option><option value="mock">Mock 测试</option></select></label>
+            <label>供应商<select name="provider"><option value="deepseek">DeepSeek</option><option value="doubao">豆包/火山</option><option value="openai">OpenAI</option></select></label>
             <label>模型 ID<input name="modelName" required placeholder="例如 deepseek-chat" /></label>
             <label>显示名称<input name="displayName" required placeholder="例如 DeepSeek Chat" /></label>
             <label>状态<select name="status"><option value="enabled">启用</option><option value="disabled">停用</option></select></label>
@@ -2666,7 +2695,7 @@ function sendAdminPage(res, headers = {}) {
           return "<tr><td>"+esc(u.name)+"</td><td>"+esc(u.phone)+"</td><td>"+esc(u.role)+"</td><td><span class='tag "+(u.status==="启用"?"green":"red")+"'>"+esc(u.status)+"</span></td><td><button class='ghost' onclick='toggleUser(\\\""+u.id+"\\\",\\\""+(u.status==="启用"?"停用":"启用")+"\\\")'>"+(u.status==="启用"?"停用":"启用")+"</button></td></tr>";
         }).join("");
         el("routesBody").innerHTML = (state.modelRoutes || []).map(function(r){
-          return "<tr><td>"+esc(r.taskType)+"</td><td>"+esc(r.modelName)+"</td><td>"+esc(r.provider || (state.settings && state.settings.activeProvider) || "mock")+"</td><td>"+esc(r.policy)+"</td><td>¥"+Number(r.unitCost || 0).toFixed(3)+"</td></tr>";
+          return "<tr><td>"+esc(r.taskType)+"</td><td>"+esc(r.modelName)+"</td><td>"+esc(r.provider || (state.settings && state.settings.activeProvider) || "doubao")+"</td><td>"+esc(r.policy)+"</td><td>¥"+Number(r.unitCost || 0).toFixed(3)+"</td></tr>";
         }).join("");
         el("auditsBody").innerHTML = (state.auditLogs || []).map(function(a){
           return "<tr><td>"+esc(a.createdAt)+"</td><td>"+esc(a.action)+"</td><td>"+esc(a.resourceType)+"</td><td>"+esc(a.userId)+"</td></tr>";
@@ -2675,11 +2704,12 @@ function sendAdminPage(res, headers = {}) {
         var p = s.providers || {};
         var f = s.featureFlags || {};
         var form = el("settingsForm");
-        form.apiMode.value = s.apiMode || "mock";
-        form.activeProvider.value = s.activeProvider || "mock";
+        form.apiMode.value = "real";
+        form.activeProvider.value = ["openai","deepseek","doubao"].includes(s.activeProvider) ? s.activeProvider : "deepseek";
         form.openaiBaseUrl.value = (p.openai && p.openai.baseUrl) || "";
         form.deepseekBaseUrl.value = (p.deepseek && p.deepseek.baseUrl) || "";
-        el("keyStatus").innerHTML = ["mock","openai","deepseek","doubao"].map(function(key){
+        form.doubaoBaseUrl.value = (p.doubao && p.doubao.baseUrl) || "";
+        el("keyStatus").innerHTML = ["openai","deepseek","doubao"].map(function(key){
           var provider = p[key] || {};
           var ok = !!provider.keyConfigured;
           return "<p class='small'><span class='tag "+(ok ? "green" : "red")+"'>"+(ok ? "已配置" : "未配置")+"</span> "+esc(provider.label || key)+" · "+esc(provider.keyEnv || "无需 API Key")+" · "+esc(provider.maskedKey || "")+"</p>";
@@ -2754,7 +2784,7 @@ function sendAdminPage(res, headers = {}) {
         e.preventDefault();
         var form = e.currentTarget;
         try {
-          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, userManagement:true }, autoMode:form.autoMode.checked, reviewGates:{ topic:form.gateTopic.checked, material:form.gateMaterial.checked, content:form.gateContent.checked, publish:form.gatePublish.checked, retro:form.gateRetro.checked } } });
+          await api("/api/admin/settings", { method:"PATCH", body:{ apiMode:form.apiMode.value, activeProvider:form.activeProvider.value, providers:{ openai:{ baseUrl:form.openaiBaseUrl.value }, deepseek:{ baseUrl:form.deepseekBaseUrl.value }, doubao:{ baseUrl:form.doubaoBaseUrl.value } }, featureFlags:{ markdownImport:form.markdownImport.checked, realAiGateway:form.realAiGateway.checked, auditLog:form.auditLog.checked, userManagement:true }, autoMode:form.autoMode.checked, reviewGates:{ topic:form.gateTopic.checked, material:form.gateMaterial.checked, content:form.gateContent.checked, publish:form.gatePublish.checked, retro:form.gateRetro.checked } } });
           await load();
           alert("已保存");
         } catch (err) { alert("保存失败：" + err.message); }

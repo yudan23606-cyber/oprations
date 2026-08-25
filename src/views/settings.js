@@ -67,8 +67,8 @@ export function renderSettings(root) {
       <section class="card stack">
         <h2>API 与模型开关</h2>
         <form class="form-grid" id="settingsForm">
-          <label>API 模式<select name="apiMode"><option value="mock">Mock 调试</option><option value="real">真实 AI</option></select></label>
-          <label>当前供应商<select name="activeProvider"><option value="mock">内置 Mock</option><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option></select></label>
+          <label>API 模式<select name="apiMode"><option value="real">真实 AI</option></select></label>
+          <label>当前供应商<select name="activeProvider"><option value="deepseek">DeepSeek</option><option value="doubao">豆包</option><option value="openai">OpenAI</option></select></label>
           <button class="primary wide" type="submit">保存开关</button>
         </form>
       </section>
@@ -108,8 +108,10 @@ export function renderSettings(root) {
   bindPasswordForm(root);
 
   const settingsForm = root.querySelector("#settingsForm");
-  settingsForm.apiMode.value = state.settings.apiMode || "mock";
-  settingsForm.activeProvider.value = state.settings.activeProvider || "mock";
+  settingsForm.apiMode.value = "real";
+  settingsForm.activeProvider.value = ["openai", "deepseek", "doubao"].includes(state.settings.activeProvider)
+    ? state.settings.activeProvider
+    : "deepseek";
   settingsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
