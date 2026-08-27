@@ -63,7 +63,7 @@ function stageRows(payload, isAccountScope) {
       <div class="ai-config-row" data-stage="${esc(stageKey)}" data-capability="${esc(spec.capability)}">
         <div><strong>${esc(spec.label || stageKey)}</strong><p class="small muted inherited">当前生效：${esc(inherited)}${esc(reserved)}</p></div>
         <label>主模型<select name="stagePrimaryModelId">${optionsFor(spec.capability, selection.primaryModelId, emptyLabel)}</select></label>
-        <label>备用模型<select name="stageFallbackModelId">${optionsFor(spec.capability, selection.fallbackModelId, "不设置备用模型")}</select></label>
+        ${spec.capability === "video_generation" ? '<span class="small muted">视频阶段不允许备用模型</span>' : `<label>备用模型<select name="stageFallbackModelId">${optionsFor(spec.capability, selection.fallbackModelId, "不设置备用模型")}</select></label>`}
       </div>`;
   }).join("");
 }
@@ -88,7 +88,7 @@ function configRows(payload, isAccountScope) {
       <div class="ai-config-row" data-capability="${esc(capability)}">
         <div><strong>${esc(CAPABILITY_LABELS[capability] || capability)}</strong><p class="small muted inherited">当前生效：${esc(inherited)}</p></div>
         <label>主模型<select name="primaryModelId">${optionsFor(capability, selection.primaryModelId, emptyLabel)}</select></label>
-        <label>备用模型<select name="fallbackModelId">${optionsFor(capability, selection.fallbackModelId, "不设置备用模型")}</select></label>
+        ${capability === "video_generation" ? '<span class="small muted">视频能力不允许备用模型</span>' : `<label>备用模型<select name="fallbackModelId">${optionsFor(capability, selection.fallbackModelId, "不设置备用模型")}</select></label>`}
       </div>`;
   }).join("");
 }
@@ -140,7 +140,7 @@ export function renderProjectAiConfig(root, project) {
       const stageKey = row.dataset.stage;
       const existing = payload?.config?.stages?.[stageKey];
       const primaryModelId = row.querySelector('[name="stagePrimaryModelId"]').value;
-      const fallbackModelId = row.querySelector('[name="stageFallbackModelId"]').value;
+      const fallbackModelId = row.querySelector('[name="stageFallbackModelId"]')?.value || "";
       if (primaryModelId || fallbackModelId || existing) {
         stages[stageKey] = { ...(primaryModelId ? { primaryModelId } : {}), ...(fallbackModelId ? { fallbackModelId } : {}) };
       }
@@ -149,7 +149,7 @@ export function renderProjectAiConfig(root, project) {
       const capability = row.dataset.capability;
       const existing = payload?.config?.defaults?.[capability];
       const primaryModelId = row.querySelector('[name="primaryModelId"]').value;
-      const fallbackModelId = row.querySelector('[name="fallbackModelId"]').value;
+      const fallbackModelId = row.querySelector('[name="fallbackModelId"]')?.value || "";
       if (primaryModelId || fallbackModelId || existing) {
         defaults[capability] = { ...(primaryModelId ? { primaryModelId } : {}), ...(fallbackModelId ? { fallbackModelId } : {}) };
       }

@@ -31,7 +31,8 @@ export const M3_WORKFLOW_NODE_SPECS = Object.freeze({
   shot_prompt_generate: { label: "镜头提示词", capability: "text_generation" },
   shot_route: { label: "镜头路由", capability: "text_generation" },
   asset_rank: { label: "素材排序", capability: "text_generation" },
-  storyboard_review: { label: "分镜审核", capability: "review" }
+  storyboard_review: { label: "分镜审核", capability: "review" },
+  video_generate: { label: "Seedance 视频生成", capability: "video_generation" }
 });
 
 export function selectableWorkflowAccounts(project, accounts = [], access = undefined) {
@@ -72,7 +73,7 @@ function m3NodeModelSelector(nodeKey, spec, config = {}) {
   return `<fieldset class="stack" data-m3-node="${esc(nodeKey)}">
     <legend>${esc(spec.label)}</legend>
     <label>主模型<select name="${nodeKey}PrimaryModelId" data-capability="${spec.capability}">${options(config.primaryModelId || config.modelId || "")}</select></label>
-    <label>备用模型<select name="${nodeKey}FallbackModelId" data-capability="${spec.capability}">${options(config.fallbackModelId || "")}</select></label>
+    ${spec.capability === "video_generation" ? '<p class="small muted">视频生成只使用 Seedance，不允许文本模型或备用模型。</p>' : `<label>备用模型<select name="${nodeKey}FallbackModelId" data-capability="${spec.capability}">${options(config.fallbackModelId || "")}</select></label>`}
   </fieldset>`;
 }
 
@@ -232,10 +233,12 @@ export function workflowPayloadFromFormData(formData) {
       reviewPolicyOverride: formData.get("m3ReviewPolicyOverride") || ""
     };
     for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
-      nodeAiConfig[nodeType] = {
-        primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "",
-        fallbackModelId: formData.get(`${nodeType}FallbackModelId`) || ""
-      };
+      nodeAiConfig[nodeType] = nodeType === "video_generate"
+        ? { primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "" }
+        : {
+            primaryModelId: formData.get(`${nodeType}PrimaryModelId`) || "",
+            fallbackModelId: formData.get(`${nodeType}FallbackModelId`) || ""
+          };
     }
   } else if (formData.get("m3Configured") === "true") {
     data.m3 = { enabled: false };

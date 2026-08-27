@@ -2,6 +2,7 @@ const http = require("node:http");
 const { config } = require("./config");
 const { createCorsHeaders, notFound, parseBody, sendJson, sendNoContent } = require("./http");
 const crypto = require("node:crypto");
+const { execFile } = require("node:child_process");
 const { id, readDatabase, transaction, backupDatabase, verifyPassword, hashPassword } = require("./db");
 const { createUser, login, logout, publicUser, requireAuth, tokenFromRequest, updateUser } = require("./auth");
 const { auditLog } = require("./audit");
@@ -18,6 +19,7 @@ const {
   storyboardJobDto
 } = require("./storyboardJobs");
 const { createSeedanceProvider } = require("./seedanceProvider");
+const { createCosVideoStorage } = require("./cosVideoStorage");
 const {
   recoverDueVideoGenerationTasks,
   registerVideoGenerationJobHandler
@@ -265,7 +267,7 @@ async function route(req, res, cors) {
   if (await handleAiConfigRoutes(req, res, cors, user, url)) return;
   if (await handlePlatformAccountRoutes(req, res, cors, user, pathname)) return;
   if (await handleCharacterRoutes(req, res, cors, user, url)) return;
-  if (await handleStoryboardRoutes(req, res, cors, user, url)) return;
+  if (await handleStoryboardRoutes(req, res, cors, user, url, storyboardVideoDependencies)) return;
 
   // 任何登录用户都能改自己的密码：校验旧密码 + 新密码强度。
   if (req.method === "POST" && pathname === "/api/me/password") {
@@ -1442,7 +1444,55 @@ const seedanceProvider = config.seedanceApiKey && config.seedanceModelId
       modelId: config.seedanceModelId
     })
   : null;
-const videoGenerationDependencies = { provider: seedanceProvider };
+function probeVideo(filePath) {
+  return new Promise((resolve, reject) => execFile("ffprobe", [
+    "-v", "error", "-show_entries", "format=duration", "-of", "json", filePath
+  ], { windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
+    if (error) return reject(new Error("media probe failed"));
+    try { resolve({ durationSeconds: Number(JSON.parse(stdout)?.format?.duration) }); }
+    catch { reject(new Error("media probe failed")); }
+  }));
+}
+function createLazyCosClient(credentials) {
+  let client;
+  const getClient = () => {
+    if (!client) {
+      const COS = require("cos-nodejs-sdk-v5");
+      client = new COS(credentials);
+    }
+    return client;
+  };
+  return new Proxy({}, {
+    get(_target, property) {
+      if (typeof property !== "string") return undefined;
+      return (...args) => {
+        const method = getClient()[property];
+        if (typeof method !== "function") throw new Error("COS operation is unavailable");
+        return method.apply(getClient(), args);
+      };
+    }
+  });
+}
+const cosVideoStorage = config.cosReady && config.videoSupplierHostAllowlist.length
+  ? createCosVideoStorage({
+      cosClient: createLazyCosClient({ SecretId: config.cosSecretId, SecretKey: config.cosSecretKey }),
+      mediaProbe: probeVideo,
+      config: {
+        bucket: config.cosBucket, region: config.cosRegion,
+        supplierHostAllowlist: config.videoSupplierHostAllowlist,
+        maxBytes: config.videoTransferMaxBytes,
+        connectionTimeoutMs: config.videoTransferConnectionTimeoutMs,
+        totalTimeoutMs: config.videoTransferTotalTimeoutMs,
+        signedUrlExpiresSeconds: config.videoSignedUrlExpiresSeconds
+      }
+    })
+  : null;
+const videoGenerationDependencies = { provider: seedanceProvider, videoStorage: cosVideoStorage };
+const storyboardVideoDependencies = {
+  videoGenerationReady: Boolean(seedanceProvider && cosVideoStorage),
+  videoStorage: cosVideoStorage,
+  videoSignedUrlExpiresSeconds: config.videoSignedUrlExpiresSeconds
+};
 registerVideoGenerationJobHandler(jobs, videoGenerationDependencies);
 
 const REVIEW_RISK_WEIGHT = { 高风险: 0, 中风险: 1, 低风险: 2 };

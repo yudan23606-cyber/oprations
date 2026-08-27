@@ -50,6 +50,47 @@ test("settings view does not offer Mock production controls", () => {
   assert.doesNotMatch(source, /value="mock"/);
 });
 
+test("Seedance shot controls are escaped and disabled for stale or active shots", async () => {
+  const { shotVideoControlsMarkup } = await importBrowserModule("src/views/storyboardTimeline.js");
+  const malicious = '<img src=x onerror="globalThis.pwned=1">';
+  const active = shotVideoControlsMarkup({
+    id: "shot-a", currentVersion: { id: "version-a", visualType: "ai_video" },
+    videoTask: { id: "task-a", status: "GENERATING", model: malicious, progress: 45, safeError: { message: malicious } }
+  }, { canOperate: true, currentRevision: true, videoConfigured: true, authorizationValid: true });
+  assert.doesNotMatch(active, /<img/);
+  assert.match(active, /&lt;img/);
+  assert.match(active, /data-cancel-video/);
+  assert.doesNotMatch(active, /data-generate-video/);
+
+  const stale = shotVideoControlsMarkup({
+    id: "shot-a", currentVersion: { id: "version-a", visualType: "ai_video" }
+  }, { canOperate: true, currentRevision: false, videoConfigured: true, authorizationValid: true });
+  assert.match(stale, /data-generate-video[^>]*disabled/);
+});
+
+test("storyboard playback is explicit and signed URLs are never persisted", () => {
+  const source = read("src/views/storyboardTimeline.js");
+  assert.match(source, /data-view-video/);
+  assert.match(source, /onViewVideo/);
+  assert.doesNotMatch(source, /localStorage|sessionStorage/);
+  assert.doesNotMatch(source, /innerHTML\s*=\s*.*(?:url|safeError|model)/i);
+});
+
+test("active Seedance shots expose an explicit status refresh callback", async () => {
+  const { shotVideoControlsMarkup } = await importBrowserModule("src/views/storyboardTimeline.js");
+  const markup = shotVideoControlsMarkup({
+    id: "shot-a",
+    currentVersion: { id: "version-a", visualType: "ai_video" },
+    videoTask: { id: "task-a", status: "GENERATING", model: "Seedance 2.0", progress: 30 }
+  }, { canOperate: true, currentRevision: true, videoConfigured: true, authorizationValid: true });
+  assert.match(markup, /data-refresh-video="shot-a"/);
+  const timelineSource = read("src/views/storyboardTimeline.js");
+  const detailSource = read("src/views/videoProjectDetail.js");
+  assert.match(timelineSource, /onRefreshVideo/);
+  assert.match(detailSource, /onRefreshVideo/);
+  assert.match(detailSource, /api\.get\(`\/api\/projects\/\$\{project\.id\}\/video-projects\/\$\{videoProjectId\}\/shots\/\$\{shotId\}\/video-tasks\/\$\{taskId\}/);
+});
+
 test("project space preserves old tabs and integrates account configuration tabs", () => {
   const source = read("src/views/projectSpace.js");
   for (const tab of ["overview", "knowledge", "topics", "leads", "assets", "ingest", "accounts", "ai-config"]) {

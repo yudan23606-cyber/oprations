@@ -803,7 +803,7 @@ test("M3 planning views never expose media generation, rendering, or publishing 
   assert.doesNotMatch(visibleText(markup), /Seedance|FFmpeg|生成视频|生成图片|生成语音|渲染|成片|发布/);
 });
 
-test("workflow editor serializes optional M3 stable IDs, strict review, duration, and all six model routes", async () => {
+test("workflow editor serializes optional M3 stable IDs, strict review, duration, and all production model routes", async () => {
   const {
     M3_WORKFLOW_NODE_SPECS,
     workflowM3Defaults,
@@ -811,7 +811,7 @@ test("workflow editor serializes optional M3 stable IDs, strict review, duration
   } = await importBrowserModule("src/views/workflows.js");
   assert.deepEqual(Object.keys(M3_WORKFLOW_NODE_SPECS), [
     "video_script", "storyboard_generate", "shot_prompt_generate",
-    "shot_route", "asset_rank", "storyboard_review"
+    "shot_route", "asset_rank", "storyboard_review", "video_generate"
   ]);
 
   const form = new FormData();
@@ -834,10 +834,9 @@ test("workflow editor serializes optional M3 stable IDs, strict review, duration
     reviewPolicyOverride: "manual"
   });
   for (const nodeType of Object.keys(M3_WORKFLOW_NODE_SPECS)) {
-    assert.deepEqual(payload.nodeAiConfig[nodeType], {
-      primaryModelId: `${nodeType}-primary`,
-      fallbackModelId: `${nodeType}-fallback`
-    });
+    assert.deepEqual(payload.nodeAiConfig[nodeType], nodeType === "video_generate"
+      ? { primaryModelId: "video_generate-primary" }
+      : { primaryModelId: `${nodeType}-primary`, fallbackModelId: `${nodeType}-fallback` });
   }
   assert.equal(Object.hasOwn(payload, "characterSnapshot"), false);
   assert.equal(Object.hasOwn(payload, "platformAccounts"), false);

@@ -36,7 +36,34 @@ function assetStateLabel(status) {
   return ASSET_LABELS[String(status || "").toLowerCase()] || ["素材待规划", "blue"];
 }
 
-function shotCard(shot, index, count, characterNames, canEdit, canRegenerate) {
+const ACTIVE_VIDEO_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING"]);
+
+export function shotVideoControlsMarkup(shot, options = {}) {
+  const version = shot?.currentVersion || {};
+  if (version.visualType !== "ai_video") return "";
+  const task = shot.videoTask || null;
+  const writable = options.canOperate === true && options.currentRevision !== false
+    && options.videoConfigured !== false && options.authorizationValid !== false
+    && shot.status !== "AUTHORIZATION_REQUIRED"
+    && !["needs_reconfirmation", "needs_validation"].includes(String(shot.assetConfirmationStatus || "").toLowerCase());
+  const disabled = writable ? "" : " disabled";
+  const status = task?.status || "NOT_STARTED";
+  const model = task?.model || options.modelName || "Seedance 2.0";
+  const progress = Math.max(0, Math.min(100, Number(task?.progress) || 0));
+  const error = task?.safeError?.message || "";
+  let actions = "";
+  if (!task) actions = `<button class="primary small" type="button" data-generate-video="${esc(shot.id)}"${disabled}>生成视频</button>`;
+  else if (ACTIVE_VIDEO_STATES.has(status)) actions = `<button class="secondary small" type="button" data-refresh-video="${esc(shot.id)}" data-video-task-id="${esc(task.id)}">刷新状态</button><button class="danger small" type="button" data-cancel-video="${esc(shot.id)}" data-video-task-id="${esc(task.id)}"${disabled}>取消生成</button>`;
+  else if (status === "SUCCEEDED" && task.resultAssetId) actions = `<button class="secondary small" type="button" data-view-video="${esc(task.resultAssetId)}">查看视频</button><button class="secondary small" type="button" data-retry-video="${esc(shot.id)}"${disabled}>重新生成</button>`;
+  else actions = `<button class="secondary small" type="button" data-retry-video="${esc(shot.id)}"${disabled}>重新生成</button>`;
+  return `<section class="shot-video-controls" data-shot-video-status="${esc(status)}">
+    <div class="row"><span class="tag blue">${esc(model)}</span><span class="small muted">${esc(status)} · ${esc(progress)}%</span></div>
+    ${error ? `<p class="small" role="status">${esc(error)}</p>` : ""}
+    <div class="button-row">${actions}</div>
+  </section>`;
+}
+
+function shotCard(shot, index, count, characterNames, canEdit, canRegenerate, videoOptions) {
   const version = shot.currentVersion || {};
   const [assetLabel, assetClass] = assetStateLabel(shot.assetConfirmationStatus);
   const characters = (version.characterIds || []).map((id) => characterNames.get(id) || "角色暂不可用");
@@ -54,6 +81,7 @@ function shotCard(shot, index, count, characterNames, canEdit, canRegenerate) {
         <div><dt>运镜</dt><dd>${esc(version.camera?.movement || "待补充")}</dd></div>
         <div><dt>当前版本</dt><dd>版本 ${esc(version.version || "-")}</dd></div>
       </dl>
+      ${shotVideoControlsMarkup(shot, videoOptions)}
       ${canEdit ? `<div class="button-row timeline-actions">
         <button class="ghost small" type="button" data-move-shot="up" data-shot-id="${esc(shot.id)}" ${index === 0 ? "disabled" : ""}>上移</button>
         <button class="ghost small" type="button" data-move-shot="down" data-shot-id="${esc(shot.id)}" ${index === count - 1 ? "disabled" : ""}>下移</button>
@@ -66,7 +94,9 @@ function shotCard(shot, index, count, characterNames, canEdit, canRegenerate) {
 }
 
 export function storyboardTimelineMarkup({
-  storyboard, characterNames = new Map(), canEdit = false, canRegenerate = canEdit
+  storyboard, characterNames = new Map(), canEdit = false, canRegenerate = canEdit,
+  canOperateVideo = canEdit, currentRevision = true, videoConfigured = true, authorizationValid = true,
+  videoModelName = "Seedance 2.0"
 } = {}) {
   const shots = (storyboard?.shots || []).filter((shot) => shot.status !== "INACTIVE");
   const duration = shots.reduce((total, shot) => total + Number(shot.currentVersion?.durationSeconds || 0), 0);
@@ -80,7 +110,9 @@ export function storyboardTimelineMarkup({
       <div class="button-row"><span class="tag ${reviewClass}">${reviewLabel}</span>${canEdit ? `<button class="secondary small" type="button" data-create-shot>新增镜头</button>` : ""}</div>
     </div>
     <div class="timeline-list">
-      ${shots.length ? shots.map((shot, index) => shotCard(shot, index, shots.length, characterNames, canEdit, canRegenerate)).join("") : `<div class="empty">还没有分镜。确认剧本后，可以先生成分镜草案。</div>`}
+      ${shots.length ? shots.map((shot, index) => shotCard(shot, index, shots.length, characterNames, canEdit, canRegenerate, {
+        canOperate: canOperateVideo, currentRevision, videoConfigured, authorizationValid, modelName: videoModelName
+      })).join("") : `<div class="empty">还没有分镜。确认剧本后，可以先生成分镜草案。</div>`}
     </div>
   </section>`;
 }
@@ -92,6 +124,11 @@ export function renderStoryboardTimeline(root, options = {}) {
   root.querySelector("[data-create-shot]")?.addEventListener("click", () => options.onCreate?.());
   $all("[data-regenerate-shot]", root).forEach((button) => button.addEventListener("click", () => options.onRegenerate?.(button.dataset.regenerateShot)));
   $all("[data-deactivate-shot]", root).forEach((button) => button.addEventListener("click", () => options.onDeactivate?.(button.dataset.deactivateShot)));
+  $all("[data-generate-video]", root).forEach((button) => button.addEventListener("click", () => options.onGenerateVideo?.(button.dataset.generateVideo)));
+  $all("[data-refresh-video]", root).forEach((button) => button.addEventListener("click", () => options.onRefreshVideo?.(button.dataset.refreshVideo, button.dataset.videoTaskId)));
+  $all("[data-cancel-video]", root).forEach((button) => button.addEventListener("click", () => options.onCancelVideo?.(button.dataset.cancelVideo, button.dataset.videoTaskId)));
+  $all("[data-retry-video]", root).forEach((button) => button.addEventListener("click", () => options.onRetryVideo?.(button.dataset.retryVideo)));
+  $all("[data-view-video]", root).forEach((button) => button.addEventListener("click", () => options.onViewVideo?.(button.dataset.viewVideo)));
   $all("[data-move-shot]", root).forEach((button) => button.addEventListener("click", () => {
     const currentIndex = shots.findIndex((shot) => shot.id === button.dataset.shotId);
     const targetIndex = currentIndex + (button.dataset.moveShot === "up" ? -1 : 1);

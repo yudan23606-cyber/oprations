@@ -293,6 +293,13 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
     const storyboardCurrent = storyboardMatchesCurrentScript(videoProject, storyboard);
     const canEditStoryboard = canEdit && storyboardCurrent && !IN_FLIGHT_STATUSES.has(videoProject.status);
     const canRegenerateShot = canEditStoryboard && SHOT_REGEN_STATUSES.has(videoProject.status);
+    const seedanceModels = state.aiModels.filter((model) => {
+      const enabled = !["disabled", "inactive", "停用"].includes(String(model.status || "enabled").toLowerCase());
+      const supportsVideo = Array.isArray(model.capabilities)
+        ? model.capabilities.includes("video_generation")
+        : model.capabilities?.video_generation === true;
+      return enabled && supportsVideo && String(model.provider || "").toLowerCase() === "seedance";
+    });
     root.innerHTML = videoProjectDetailMarkup({
       project,
       videoProject,
@@ -485,6 +492,10 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
       characterNames,
       canEdit: canEditStoryboard,
       canRegenerate: canRegenerateShot,
+      canOperateVideo: canEdit && storyboardCurrent,
+      currentRevision: storyboardCurrent,
+      videoConfigured: seedanceModels.length > 0,
+      videoModelName: seedanceModels[0]?.displayName || seedanceModels[0]?.modelName || "Seedance 2.0",
       onCreate: createShot,
       onEdit: openShot,
       onRegenerate: (shotId) => {
@@ -494,6 +505,45 @@ export async function renderVideoProjectDetail(root, project, seedVideoProject, 
           expectedRevision: storyboard.revision,
           expectedCurrentVersionId: shot.currentVersionId
         }), { shotId, success: "单镜头重新策划任务已提交。" });
+      },
+      onGenerateVideo: (shotId) => {
+        const shot = storyboard.shots.find((item) => item.id === shotId);
+        mutate(() => api.post(`/api/projects/${project.id}/video-projects/${videoProjectId}/shots/${shotId}/video-tasks`, {
+          accountId: videoProject.platformAccountId,
+          expectedRevision: storyboard.revision,
+          expectedShotVersionId: shot.currentVersionId
+        }), { shotId, success: "Seedance 视频任务已进入队列。" });
+      },
+      onRefreshVideo: (shotId, taskId) => {
+        mutate(() => api.get(`/api/projects/${project.id}/video-projects/${videoProjectId}/shots/${shotId}/video-tasks/${taskId}?accountId=${encodeURIComponent(videoProject.platformAccountId)}`), {
+          shotId,
+          success: "视频任务状态已刷新。"
+        });
+      },
+      onCancelVideo: (shotId, taskId) => {
+        const shot = storyboard.shots.find((item) => item.id === shotId);
+        mutate(() => api.post(`/api/projects/${project.id}/video-projects/${videoProjectId}/shots/${shotId}/video-tasks/${taskId}/cancel`, {
+          accountId: videoProject.platformAccountId,
+          expectedRevision: storyboard.revision,
+          expectedShotVersionId: shot.currentVersionId
+        }), { shotId, success: "视频生成已取消。" });
+      },
+      onRetryVideo: (shotId) => {
+        const shot = storyboard.shots.find((item) => item.id === shotId);
+        mutate(() => api.post(`/api/projects/${project.id}/video-projects/${videoProjectId}/shots/${shotId}/video-tasks/regenerate`, {
+          accountId: videoProject.platformAccountId,
+          expectedRevision: storyboard.revision,
+          expectedShotVersionId: shot.currentVersionId
+        }), { shotId, success: "新版本视频任务已进入队列。" });
+      },
+      onViewVideo: async (assetId) => {
+        const messageRoot = root.querySelector("#videoProjectMessage");
+        try {
+          const playback = await api.get(`/api/projects/${project.id}/video-assets/${assetId}/playback`);
+          window.open(playback.url, "_blank", "noopener,noreferrer");
+        } catch (error) {
+          if (messageRoot) messageRoot.textContent = `播放失败：${error.message}`;
+        }
       },
       onDeactivate: (shotId) => {
         const shot = storyboard.shots.find((item) => item.id === shotId);

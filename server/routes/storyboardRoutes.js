@@ -40,6 +40,9 @@ const {
   workflowForAccount
 } = require("../videoProjects");
 const { id } = require("../id");
+const { resolveModelConfig } = require("../ai/modelResolver");
+const { validateProductionModelSelection } = require("../ai/modelCatalog");
+const { queueShotVideoGeneration } = require("../videoGenerationJobs");
 
 const VIDEO_FIELDS = Object.freeze([
   "id", "projectId", "platformAccountId", "platform", "workflowId", "title", "topic",
@@ -133,6 +136,52 @@ function routeError(message, statusCode = 400) {
   return error;
 }
 
+function videoTaskProgress(task) {
+  if (task.status === "SUCCEEDED") return 100;
+  if (["FAILED", "CANCELLED"].includes(task.status)) return 0;
+  if (task.status === "TRANSFERRING") return 90;
+  if (task.status === "GENERATING") return Math.min(85, 30 + Math.max(0, Number(task.pollCount) || 0) * 5);
+  return 10;
+}
+
+function videoGenerationTaskDto(task, model) {
+  const safeError = task.safeErrorCode || task.safeErrorMessage
+    ? { code: String(task.safeErrorCode || "VIDEO_GENERATION_FAILED").slice(0, 100), message: String(task.safeErrorMessage || "Video generation failed safely.").slice(0, 500) }
+    : null;
+  return {
+    id: task.id, projectId: task.projectId, accountId: task.accountId,
+    videoProjectId: task.videoProjectId, storyboardId: task.storyboardId,
+    shotId: task.shotId, shotVersionId: task.shotVersionId,
+    status: task.status, model: "Seedance 2.0",
+    progress: videoTaskProgress(task), safeError,
+    createdAt: task.createdAt || null, updatedAt: task.updatedAt || null,
+    submittedAt: task.submittedAt || null, completedAt: task.completedAt || null,
+    resultAssetId: task.resultAssetId || null
+  };
+}
+
+function playbackExpiry(nowValue, expiresSeconds) {
+  const now = new Date(nowValue);
+  if (!Number.isFinite(now.valueOf())) throw routeError("Playback clock is invalid", 500);
+  const seconds = Math.max(30, Math.min(3600, Number(expiresSeconds) || 600));
+  return new Date(now.valueOf() + seconds * 1000).toISOString();
+}
+
+function cancelShotVideoGeneration(db, taskId, scope, nowValue = new Date().toISOString()) {
+  const task = collection(db, "videoGenerationTasks").find((item) => item.id === taskId
+    && item.projectId === scope.projectId && item.accountId === scope.accountId
+    && item.videoProjectId === scope.videoProjectId && item.storyboardId === scope.storyboardId
+    && item.shotId === scope.shotId && item.shotVersionId === scope.shotVersionId);
+  if (!task) throw routeError("Video task not found", 404);
+  if (task.status === "CANCELLED") return task;
+  if (["SUCCEEDED", "FAILED"].includes(task.status)) throw routeError("Video task is already completed", 409);
+  task.status = "CANCELLED";
+  task.completedAt = nowValue;
+  task.nextPollAt = null;
+  task.updatedAt = nowValue;
+  return task;
+}
+
 function requiredText(value, field) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text) throw routeError(`${field} is required`);
@@ -222,6 +271,13 @@ function shotDto(db, value) {
   const current = collection(db, "shotVersions")
     .find((version) => version.id === value.currentVersionId && version.shotId === value.id);
   if (current) item.currentVersion = shotVersionDto(current);
+  const task = collection(db, "videoGenerationTasks")
+    .filter((candidate) => candidate.shotId === value.id && candidate.shotVersionId === value.currentVersionId)
+    .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")))[0];
+  if (task) {
+    const model = collection(db, "aiModels").find((candidate) => candidate.id === task.modelId);
+    item.videoTask = videoGenerationTaskDto(task, model);
+  }
   return item;
 }
 
@@ -1371,9 +1427,69 @@ function findShotVideoProject(db, projectId, shotId, requestedVideoProjectId) {
   return { shot, videoProject };
 }
 
-async function routeStoryboardRequest(req, res, cors, user, url) {
+function currentVideoScope(db, projectId, videoProjectId, shotId, body = {}, requireConcurrency = false) {
+  const videoProject = rawVideoProject(db, projectId, videoProjectId);
+  if (body.accountId !== undefined && body.accountId !== null
+    && videoProject.platformAccountId !== body.accountId) {
+    throw routeError("Video project not found", 404);
+  }
+  const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
+    && item.videoProjectId === videoProject.id);
+  const shot = collection(db, "shots").find((item) => item.id === shotId
+    && item.videoProjectId === videoProject.id && item.storyboardId === board?.id && item.status !== "INACTIVE");
+  const version = shot && collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId && item.shotId === shot.id);
+  if (!board || !shot || !version) throw routeError("Shot not found", 404);
+  if (requireConcurrency && (Number(body.expectedRevision) !== board.revision
+    || body.expectedShotVersionId !== shot.currentVersionId)) throw routeError("Storyboard or shot version conflict", 409);
+  return { videoProject, board, shot, version };
+}
+
+function effectiveSeedanceModel(db, scope) {
+  const workflow = collection(db, "workflows").find((item) => item.id === scope.videoProject.workflowId
+    && item.projectId === scope.videoProject.projectId && isEnabledStatus(item.status));
+  let resolved;
+  try {
+    resolved = resolveModelConfig(db, {
+      projectId: scope.videoProject.projectId, accountId: scope.videoProject.platformAccountId,
+      nodeKey: "video_generate", taskType: "video_generate", capability: "video_generation",
+      nodeConfig: workflow?.nodeAiConfig?.video_generate || {}, production: true
+    });
+  } catch {
+    throw routeError("Seedance video model is not configured", 409);
+  }
+  if (resolved.fallbackModel) throw routeError("Video generation fallback is not allowed", 409);
+  const model = validateProductionModelSelection(db, resolved.primaryModel.id, "video_generation");
+  if (String(model.provider || "").trim().toLowerCase() !== "seedance") {
+    throw routeError("Seedance video model is not configured", 409);
+  }
+  return model;
+}
+
+function shotGenerationInput(db, scope, actor, model) {
+  if (scope.version.visualType !== "ai_video") throw routeError("Shot does not use AI video", 409);
+  const characterIds = [...new Set((scope.version.characterBindings || []).map((item) => item?.characterId).filter(Boolean))];
+  const referenceAssetIds = collection(db, "assetConfirmations")
+    .filter((item) => item.projectId === scope.videoProject.projectId
+      && item.videoProjectId === scope.videoProject.id && item.shotId === scope.shot.id
+      && item.shotVersionId === scope.version.id && item.status === "confirmed")
+    .map((item) => item.assetId).filter(Boolean);
+  const prompt = [scope.version.scene, scope.version.description, scope.version.action,
+    scope.version.camera?.movement || scope.version.camera, scope.version.style, scope.version.lighting]
+    .filter((item) => typeof item === "string" && item.trim()).join(". ").slice(0, 12000);
+  if (!prompt) throw routeError("Current shot has no generation instructions", 409);
+  return {
+    projectId: scope.videoProject.projectId, accountId: scope.videoProject.platformAccountId,
+    videoProjectId: scope.videoProject.id, storyboardId: scope.board.id,
+    shotId: scope.shot.id, shotVersionId: scope.version.id, modelId: model.id,
+    prompt, aspectRatio: scope.videoProject.aspectRatio,
+    durationSeconds: Math.max(1, Math.min(30, Math.round(Number(scope.version.durationSeconds) || 1))),
+    resolution: "1080p", watermark: false, characterIds, referenceAssetIds
+  };
+}
+
+async function routeStoryboardRequest(req, res, cors, user, url, dependencies = {}) {
   const pathname = url.pathname;
-  const scoped = pathname.match(/^\/api\/projects\/([^/]+)\/(?:video-projects|shots|accounts)\b/);
+  const scoped = pathname.match(/^\/api\/projects\/([^/]+)\/(?:video-projects|video-assets|shots|accounts)\b/);
   if (!scoped) return false;
   const projectId = scoped[1];
   let db = projectFirst(req, res, cors, user, projectId);
@@ -1591,6 +1707,100 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
       scriptVersionId: item.scriptVersionId, status: "READY_FOR_VIDEO"
     });
     sendJson(res, 200, { item }, cors);
+    return true;
+  }
+
+  const queueVideo = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/shots\/([^/]+)\/video-tasks$/);
+  if (queueVideo && req.method === "POST") {
+    if (!dependencies.videoGenerationReady) throw routeError("Seedance and COS video generation are not configured", 503);
+    const body = await parseRouteBody(req);
+    const item = transaction((nextDb) => {
+      const scope = currentVideoScope(nextDb, projectId, queueVideo[2], queueVideo[3], body, true);
+      const actor = liveOperator(nextDb, user, scope.videoProject);
+      const model = effectiveSeedanceModel(nextDb, scope);
+      return queueShotVideoGeneration(nextDb, shotGenerationInput(nextDb, scope, actor, model), actor);
+    });
+    db = readDatabase();
+    const stored = collection(db, "videoGenerationTasks").find((candidate) => candidate.id === item.id);
+    const model = collection(db, "aiModels").find((candidate) => candidate.id === stored.modelId);
+    sendJson(res, 202, { task: videoGenerationTaskDto(stored, model) }, cors);
+    return true;
+  }
+
+  const videoTask = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/shots\/([^/]+)\/video-tasks\/([^/]+)$/);
+  if (videoTask && req.method === "GET") {
+    const scope = currentVideoScope(db, projectId, videoTask[2], videoTask[3], {
+      accountId: url.searchParams.get("accountId")
+    });
+    const task = collection(db, "videoGenerationTasks").find((item) => item.id === videoTask[4]
+      && item.projectId === projectId && item.accountId === scope.videoProject.platformAccountId
+      && item.videoProjectId === scope.videoProject.id && item.storyboardId === scope.board.id
+      && item.shotId === scope.shot.id && item.shotVersionId === scope.version.id);
+    if (!task) throw routeError("Video task not found", 404);
+    const model = collection(db, "aiModels").find((item) => item.id === task.modelId);
+    sendJson(res, 200, { task: videoGenerationTaskDto(task, model) }, cors);
+    return true;
+  }
+
+  const cancelVideo = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/shots\/([^/]+)\/video-tasks\/([^/]+)\/cancel$/);
+  if (cancelVideo && req.method === "POST") {
+    const body = await parseRouteBody(req);
+    const item = transaction((nextDb) => {
+      const scope = currentVideoScope(nextDb, projectId, cancelVideo[2], cancelVideo[3], body, true);
+      liveOperator(nextDb, user, scope.videoProject);
+      return cancelShotVideoGeneration(nextDb, cancelVideo[4], {
+        projectId, accountId: scope.videoProject.platformAccountId, videoProjectId: scope.videoProject.id,
+        storyboardId: scope.board.id, shotId: scope.shot.id, shotVersionId: scope.version.id
+      });
+    });
+    db = readDatabase();
+    const model = collection(db, "aiModels").find((candidate) => candidate.id === item.modelId);
+    sendJson(res, 200, { task: videoGenerationTaskDto(item, model) }, cors);
+    return true;
+  }
+
+  const regenerateVideo = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/shots\/([^/]+)\/video-tasks\/regenerate$/);
+  if (regenerateVideo && req.method === "POST") {
+    if (!dependencies.videoGenerationReady) throw routeError("Seedance and COS video generation are not configured", 503);
+    const body = await parseRouteBody(req);
+    const item = transaction((nextDb) => {
+      const scope = currentVideoScope(nextDb, projectId, regenerateVideo[2], regenerateVideo[3], body, true);
+      const actor = liveOperator(nextDb, user, scope.videoProject);
+      if (collection(nextDb, "videoGenerationTasks").some((task) => task.shotId === scope.shot.id
+        && task.shotVersionId === scope.version.id && !["SUCCEEDED", "FAILED", "CANCELLED"].includes(task.status))) {
+        throw routeError("An active video task already exists", 409);
+      }
+      const newVersion = createShotVersion(nextDb, context(projectId, scope.videoProject.id), scope.shot.id,
+        scope.version, scope.version.id, actor);
+      const refreshed = currentVideoScope(nextDb, projectId, scope.videoProject.id, scope.shot.id, {
+        accountId: scope.videoProject.platformAccountId
+      });
+      const model = effectiveSeedanceModel(nextDb, refreshed);
+      return queueShotVideoGeneration(nextDb, shotGenerationInput(nextDb, refreshed, actor, model), actor);
+    });
+    db = readDatabase();
+    const stored = collection(db, "videoGenerationTasks").find((candidate) => candidate.id === item.id);
+    const model = collection(db, "aiModels").find((candidate) => candidate.id === stored.modelId);
+    sendJson(res, 202, { task: videoGenerationTaskDto(stored, model) }, cors);
+    return true;
+  }
+
+  const playback = pathname.match(/^\/api\/projects\/([^/]+)\/video-assets\/([^/]+)\/playback$/);
+  if (playback && req.method === "GET") {
+    if (!dependencies.videoStorage) throw routeError("Video playback is not configured", 503);
+    const asset = collection(db, "assets").find((item) => item.id === playback[2]
+      && item.projectId === projectId && item.sourceType === "generated_video"
+      && item.status === "active");
+    if (!asset) throw routeError("Video asset not found", 404);
+    const videoProject = rawVideoProject(db, projectId, asset.videoProjectId);
+    assertOperator(db, user, videoProject);
+    const shot = collection(db, "shots").find((item) => item.id === asset.shotId
+      && item.videoProjectId === videoProject.id && item.currentVersionId === asset.shotVersionId);
+    if (!shot || shot.storyboardId !== videoProject.storyboardId) throw routeError("Video asset not found", 404);
+    const now = new Date().toISOString();
+    const expiresSeconds = dependencies.videoSignedUrlExpiresSeconds || 600;
+    const urlValue = await dependencies.videoStorage.signReadUrl(asset, { actor: liveActor(db, user), expiresSeconds });
+    sendJson(res, 200, { url: urlValue, expiresAt: playbackExpiry(now, expiresSeconds) }, cors);
     return true;
   }
 
@@ -1814,9 +2024,9 @@ async function routeStoryboardRequest(req, res, cors, user, url) {
   return false;
 }
 
-async function handleStoryboardRoutes(req, res, cors, user, url) {
+async function handleStoryboardRoutes(req, res, cors, user, url, dependencies = {}) {
   try {
-    return await routeStoryboardRequest(req, res, cors, user, url);
+    return await routeStoryboardRequest(req, res, cors, user, url, dependencies);
   } catch (error) {
     const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
     const original = typeof error?.message === "string" ? error.message : "";
@@ -1831,5 +2041,8 @@ async function handleStoryboardRoutes(req, res, cors, user, url) {
 
 module.exports = {
   handleStoryboardRoutes,
-  buildReadyForVideoManifest
+  buildReadyForVideoManifest,
+  videoGenerationTaskDto,
+  cancelShotVideoGeneration,
+  playbackExpiry
 };
