@@ -12,6 +12,195 @@ const PROJECT_COLLECTIONS = [
   "retroReports"
 ];
 const MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS = 5;
+const MAX_COS_CLEANUP_ATTEMPTS = 5;
+const COS_CLEANUP_STATUSES = new Set(["RETRY_PENDING", "CLAIMED", "DELETED", "MANUAL_REQUIRED"]);
+const SAFE_COS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+const COS_HASH = /^[a-f0-9]{64}$/;
+const COS_OBJECT_KEY = /^projects\/([A-Za-z0-9._-]+)\/videos\/([A-Za-z0-9._-]+)\/shots\/([A-Za-z0-9._-]+)\/versions\/([A-Za-z0-9._-]+)\/([a-f0-9]{64})\.mp4$/;
+const ACTIVE_COS_CLEANUPS = new Set();
+
+function isoTime(value) {
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) ? date.toISOString() : null;
+}
+
+function cleanupNow(now) {
+  const value = typeof now === "function" ? now() : now;
+  const date = value == null ? new Date() : new Date(value);
+  return Number.isFinite(date.valueOf()) ? date : new Date();
+}
+
+function cleanupIdentity(candidate) {
+  const value = candidate && typeof candidate === "object" ? candidate : {};
+  const bucket = value.storageBucket || value.bucket;
+  const region = value.storageRegion || value.region;
+  const objectKey = value.storageObjectKey || value.objectKey;
+  const contentHash = value.contentHash;
+  const match = typeof objectKey === "string" ? COS_OBJECT_KEY.exec(objectKey) : null;
+  const valid = SAFE_COS_ID.test(String(bucket || "")) && SAFE_COS_ID.test(String(region || ""))
+    && match && COS_HASH.test(String(contentHash || "")) && match[5] === contentHash;
+  return {
+    valid: Boolean(valid), bucket: valid ? bucket : null, region: valid ? region : null,
+    objectKey: valid ? objectKey : null, contentHash: valid ? contentHash : null,
+    keyProjectId: valid ? match[1] : null, videoProjectId: valid ? match[2] : null,
+    shotId: valid ? match[3] : null, shotVersionId: valid ? match[4] : null
+  };
+}
+
+function normalizeCosCleanupTask(record, options = {}) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  const identity = cleanupIdentity(record);
+  const projectId = SAFE_COS_ID.test(String(record.projectId || "")) ? record.projectId : null;
+  const status = String(record.status || "").trim().toUpperCase();
+  const statusValid = COS_CLEANUP_STATUSES.has(status);
+  const ownershipValid = identity.valid && projectId && identity.keyProjectId === projectId;
+  const normalizedStatus = statusValid ? status : "MANUAL_REQUIRED";
+  const claimActive = normalizedStatus === "CLAIMED" && (options.preserveClaimed === true
+    || ACTIVE_COS_CLEANUPS.has(record.id));
+  const attempts = Number.isSafeInteger(Number(record.attempts)) && Number(record.attempts) >= 0
+    ? Math.min(Number(record.attempts), MAX_COS_CLEANUP_ATTEMPTS) : 0;
+  const normalized = {
+    id: SAFE_COS_ID.test(String(record.id || "")) ? record.id : `cos_cleanup_${crypto.randomUUID()}`,
+    projectId,
+    assetId: SAFE_COS_ID.test(String(record.assetId || "")) ? record.assetId : null,
+    videoGenerationTaskId: SAFE_COS_ID.test(String(record.videoGenerationTaskId || "")) ? record.videoGenerationTaskId : null,
+    bucket: identity.bucket, region: identity.region, objectKey: identity.objectKey, contentHash: identity.contentHash,
+    attempts, maxAttempts: MAX_COS_CLEANUP_ATTEMPTS,
+    status: ownershipValid && normalizedStatus !== "CLAIMED" ? normalizedStatus
+      : ownershipValid && claimActive ? "CLAIMED" : ownershipValid ? "RETRY_PENDING" : "MANUAL_REQUIRED",
+    nextAttemptAt: isoTime(record.nextAttemptAt),
+    reason: /^[A-Z][A-Z0-9_]{2,80}$/.test(String(record.reason || "")) ? record.reason : "LEGACY_CLEANUP",
+    safeErrorCode: typeof record.safeErrorCode === "string" && /^[A-Z][A-Z0-9_]{2,80}$/.test(record.safeErrorCode)
+      ? record.safeErrorCode : !ownershipValid ? "INVALID_COS_OWNERSHIP"
+        : !statusValid ? "INVALID_COS_CLEANUP_RECORD" : null,
+    createdAt: isoTime(record.createdAt), updatedAt: isoTime(record.updatedAt), lastAttemptAt: isoTime(record.lastAttemptAt)
+  };
+  if (normalized.status === "RETRY_PENDING" && !normalized.nextAttemptAt) normalized.nextAttemptAt = normalized.createdAt || new Date(0).toISOString();
+  return normalized;
+}
+
+function stageCosAssetCleanup(db, assets, reason = "PROJECT_DELETED") {
+  db.cosCleanupTasks ||= [];
+  const now = new Date().toISOString();
+  const staged = [];
+  for (const candidate of Array.isArray(assets) ? assets : []) {
+    const identity = cleanupIdentity(candidate);
+    const projectId = SAFE_COS_ID.test(String(candidate?.expectedProjectId || candidate?.projectId || ""))
+      ? (candidate.expectedProjectId || candidate.projectId) : null;
+    const ambiguous = !identity.valid || !projectId || identity.keyProjectId !== projectId
+      || (candidate?.projectId && candidate.projectId !== projectId);
+    const duplicate = identity.valid && db.cosCleanupTasks.find((item) => {
+      const existing = normalizeCosCleanupTask(item);
+      return existing?.bucket === identity.bucket && existing?.region === identity.region
+        && existing?.objectKey === identity.objectKey;
+    });
+    if (duplicate) continue;
+    const record = normalizeCosCleanupTask({
+      id: `cos_cleanup_${crypto.randomUUID()}`, projectId,
+      assetId: candidate?.assetId || candidate?.id || null,
+      videoGenerationTaskId: candidate?.videoGenerationTaskId || null,
+      bucket: identity.bucket, region: identity.region, objectKey: identity.objectKey,
+      contentHash: identity.contentHash, attempts: 0,
+      status: ambiguous ? "MANUAL_REQUIRED" : "RETRY_PENDING",
+      nextAttemptAt: ambiguous ? null : now, reason,
+      safeErrorCode: ambiguous ? "INVALID_COS_OWNERSHIP" : null,
+      createdAt: now, updatedAt: now, lastAttemptAt: null
+    });
+    db.cosCleanupTasks.push(record);
+    staged.push(record);
+  }
+  return staged;
+}
+
+function cosRetryDelay(attempts, random = Math.random) {
+  const base = Math.min(60 * 60 * 1000, 5_000 * (2 ** Math.max(0, attempts - 1)));
+  return base + Math.floor(base * 0.2 * Math.max(0, Math.min(1, Number(random()) || 0)));
+}
+
+async function retryPendingCosCleanups(options = {}) {
+  const now = cleanupNow(options.now);
+  const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
+  const claimAttemptIds = [];
+  const claimFrom = (db) => {
+    db.cosCleanupTasks = (Array.isArray(db.cosCleanupTasks) ? db.cosCleanupTasks : [])
+      .map((task) => normalizeCosCleanupTask(task)).filter(Boolean);
+    const due = db.cosCleanupTasks.filter((task) => task.status === "RETRY_PENDING"
+      && (!task.nextAttemptAt || new Date(task.nextAttemptAt) <= now)).slice(0, limit);
+    for (const task of due) {
+      ACTIVE_COS_CLEANUPS.add(task.id);
+      claimAttemptIds.push(task.id);
+      task.status = "CLAIMED";
+      task.updatedAt = now.toISOString();
+    }
+    return due;
+  };
+  const durable = typeof options.transaction === "function";
+  const db = options.db;
+  if (!durable && (!db || typeof db !== "object")) throw new Error("COS cleanup database is required");
+  let claimed;
+  try {
+    claimed = durable ? options.transaction(claimFrom) : claimFrom(db);
+  } catch (error) {
+    for (const taskId of claimAttemptIds) ACTIVE_COS_CLEANUPS.delete(taskId);
+    throw error;
+  }
+  const update = (task, mutate) => {
+    if (!durable) return mutate(task);
+    return options.transaction((currentDb) => {
+      const current = (currentDb.cosCleanupTasks || []).find((item) => item.id === task.id);
+      if (!current || current.status !== "CLAIMED") return false;
+      mutate(current);
+      return true;
+    });
+  };
+  const summary = { attempted: 0, deleted: 0, retried: 0, exhausted: 0 };
+  for (const task of claimed) {
+    summary.attempted += 1;
+    try {
+      if (!options.storage || typeof options.storage.deleteObject !== "function") {
+        throw Object.assign(new Error("COS deletion unavailable"), { code: "COS_DELETE_UNAVAILABLE", retryable: true });
+      }
+      await options.storage.deleteObject({
+        storageBucket: task.bucket, storageRegion: task.region, storageObjectKey: task.objectKey,
+        contentHash: task.contentHash
+      });
+      update(task, (current) => {
+        current.status = "DELETED"; current.safeErrorCode = null; current.nextAttemptAt = null;
+        current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
+      });
+      summary.deleted += 1;
+    } catch (error) {
+      if (Number(error?.statusCode) === 404 || ["NoSuchKey", "NotFound"].includes(error?.code)) {
+        update(task, (current) => {
+          current.status = "DELETED"; current.safeErrorCode = null; current.nextAttemptAt = null;
+          current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
+        });
+        summary.deleted += 1;
+        ACTIVE_COS_CLEANUPS.delete(task.id);
+        continue;
+      }
+      task.attempts += 1;
+      if (error?.retryable === false || task.attempts >= task.maxAttempts) {
+        update(task, (current) => {
+          current.attempts = task.attempts; current.status = "MANUAL_REQUIRED"; current.nextAttemptAt = null;
+          current.safeErrorCode = error?.retryable === false ? "COS_DELETE_REJECTED" : "COS_DELETE_UNAVAILABLE";
+          current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
+        });
+        summary.exhausted += 1;
+      } else {
+        const nextAttemptAt = new Date(now.valueOf() + cosRetryDelay(task.attempts, options.random)).toISOString();
+        update(task, (current) => {
+          current.attempts = task.attempts; current.status = "RETRY_PENDING"; current.nextAttemptAt = nextAttemptAt;
+          current.safeErrorCode = "COS_DELETE_UNAVAILABLE";
+          current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
+        });
+        summary.retried += 1;
+      }
+    }
+    ACTIVE_COS_CLEANUPS.delete(task.id);
+  }
+  return summary;
+}
 
 function safeProjectId(value) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -127,6 +316,40 @@ function explicitlyOwnedByOtherProject(item, projectId) {
   return typeof item?.projectId === "string" && item.projectId && item.projectId !== projectId;
 }
 
+function collectProjectCosCleanupCandidates(db, projectId) {
+  const videoIds = new Set((db.videoProjects || []).filter((item) => item?.projectId === projectId).map((item) => item.id));
+  const storyboardIds = new Set((db.storyboards || []).filter((item) => videoIds.has(item?.videoProjectId)).map((item) => item.id));
+  const shotIds = new Set((db.shots || []).filter((item) => videoIds.has(item?.videoProjectId)
+    || storyboardIds.has(item?.storyboardId)).map((item) => item.id));
+  const versionIds = new Set((db.shotVersions || []).filter((item) => shotIds.has(item?.shotId)).map((item) => item.id));
+  const linkedAssetIds = new Set((db.shotVersions || []).filter((item) => versionIds.has(item?.id))
+    .map((item) => item.generatedVideoAssetId).filter(Boolean));
+  const candidates = [];
+  for (const asset of db.assets || []) {
+    const owned = asset?.projectId === projectId || linkedAssetIds.has(asset?.id)
+      || videoIds.has(asset?.videoProjectId) || shotIds.has(asset?.shotId) || versionIds.has(asset?.shotVersionId);
+    if (!owned || asset?.storageProvider !== "cos" || asset?.sourceType !== "generated_video") continue;
+    candidates.push({ ...asset, assetId: asset.id, expectedProjectId: projectId });
+  }
+  for (const task of db.videoGenerationTasks || []) {
+    const owned = task?.projectId === projectId || videoIds.has(task?.videoProjectId)
+      || shotIds.has(task?.shotId) || versionIds.has(task?.shotVersionId);
+    if (!owned) continue;
+    for (const intent of [task.transferStorageIntent, task.cancellationStorage]) {
+      if (intent) candidates.push({ ...intent, projectId: task.projectId, expectedProjectId: projectId,
+        videoGenerationTaskId: task.id });
+    }
+    if (task.storageProvider === "cos" && task.storageObjectKey) {
+      candidates.push({
+        projectId: task.projectId, expectedProjectId: projectId, videoGenerationTaskId: task.id,
+        bucket: task.storageBucket, region: task.storageRegion, objectKey: task.storageObjectKey,
+        contentHash: task.contentHash
+      });
+    }
+  }
+  return candidates;
+}
+
 function removeM3ProjectData(db, projectId, accountIds) {
   const videoProjectIds = new Set((db.videoProjects || [])
     .filter((item) => item?.projectId === projectId)
@@ -168,6 +391,7 @@ function removeM3ProjectData(db, projectId, accountIds) {
   db.storyboards = (db.storyboards || []).filter((item) => !storyboardIds.has(item.id));
   db.shots = (db.shots || []).filter((item) => !shotIds.has(item.id));
   db.shotVersions = (db.shotVersions || []).filter((item) => !shotVersionIds.has(item.id));
+  db.videoGenerationTasks = (db.videoGenerationTasks || []).filter((item) => !ownedM3Item(item));
   for (const key of [
     "assetCandidates", "assetConfirmations", "assetRequirements", "storyboardReviews",
     "storyboardReviewPolicies"
@@ -184,6 +408,8 @@ function cascadeProjectData(db, projectId) {
     .filter((item) => item.projectId === projectId).map((item) => item.id));
   const characterIds = new Set((db.characters || [])
     .filter((item) => item.projectId === projectId).map((item) => item.id));
+
+  stageCosAssetCleanup(db, collectProjectCosCleanupCandidates(db, projectId), "PROJECT_DELETED");
 
   removeM3ProjectData(db, projectId, accountIds);
   db.projects = (db.projects || []).filter((item) => item.id !== projectId);
@@ -204,11 +430,16 @@ function cascadeProjectData(db, projectId) {
 
 module.exports = {
   cascadeProjectData,
+  collectProjectCosCleanupCandidates,
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanup,
   finalizeProjectAssetCleanupDurably,
   MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+  MAX_COS_CLEANUP_ATTEMPTS,
+  normalizeCosCleanupTask,
   projectAssetRoot,
   retryPendingProjectAssetCleanups,
+  retryPendingCosCleanups,
+  stageCosAssetCleanup,
   stageProjectAssetCleanup
 };

@@ -75,6 +75,7 @@ function defaultDatabase() {
     storyboardReviews: [],
     storyboardReviewPolicies: [],
     assetCleanupTasks: [],
+    cosCleanupTasks: [],
     projectAiConfigs: [],
     accountAiConfigs: [],
     aiExecutionLogs: [],
@@ -297,6 +298,8 @@ function normalizeDatabase(db) {
   db.accountAiConfigs ||= [];
   db.aiExecutionLogs ||= [];
   db.assetCleanupTasks ||= [];
+  db.cosCleanupTasks = (Array.isArray(db.cosCleanupTasks) ? db.cosCleanupTasks : [])
+    .map(require("./projectDeletion").normalizeCosCleanupTask).filter(Boolean);
   db.jobs ||= [];
   db.ingestKeys ||= [];
   db.metricSnapshots ||= [];

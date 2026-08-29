@@ -14,8 +14,12 @@ const {
   finalizeProjectAssetCleanup,
   finalizeProjectAssetCleanupDurably,
   MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+  MAX_COS_CLEANUP_ATTEMPTS,
+  normalizeCosCleanupTask,
   projectAssetRoot,
+  retryPendingCosCleanups,
   retryPendingProjectAssetCleanups,
+  stageCosAssetCleanup,
   stageProjectAssetCleanup
 } = require("../server/projectDeletion");
 
@@ -193,4 +197,160 @@ test("failed project cleanup persists a bounded safe retry record and persistenc
     remove: () => { throw new Error("cleanup failed"); },
     persistRetry: () => { throw new Error("database failed"); }
   }), /retry record could not be persisted/i);
+});
+
+function cosIdentity(overrides = {}) {
+  const contentHash = "a".repeat(64);
+  return {
+    id: "asset-cos", projectId: "owner", videoProjectId: "video-owner",
+    shotId: "shot-owner", shotVersionId: "shot-version-owner",
+    sourceType: "generated_video", storageProvider: "cos", storageBucket: "bucket-1",
+    storageRegion: "ap-guangzhou",
+    storageObjectKey: `projects/owner/videos/video-owner/shots/shot-owner/versions/shot-version-owner/${contentHash}.mp4`,
+    contentHash, ...overrides
+  };
+}
+
+test("project cascade stages linked assets and transfer/cancellation intents before removing domain rows", () => {
+  const db = fixture();
+  addM3State(db);
+  const asset = cosIdentity();
+  db.assets = [asset];
+  db.shotVersions[0].generatedVideoAssetId = asset.id;
+  db.videoGenerationTasks = [{
+    id: "task-owner", projectId: "owner", videoProjectId: "video-owner", storyboardId: "board-owner",
+    shotId: "shot-owner", shotVersionId: "shot-version-owner",
+    transferStorageIntent: {
+      bucket: asset.storageBucket, region: asset.storageRegion, objectKey: asset.storageObjectKey,
+      contentHash: asset.contentHash, contentType: "video/mp4", contentLength: 10, durationSeconds: 4
+    },
+    cancellationStorage: {
+      bucket: asset.storageBucket, region: asset.storageRegion, objectKey: asset.storageObjectKey,
+      contentHash: asset.contentHash, contentType: "video/mp4", contentLength: 10, durationSeconds: 4
+    }
+  }];
+
+  assert.equal(cascadeProjectData(db, "owner"), true);
+  assert.equal(db.assets.length, 0);
+  assert.equal(db.videoGenerationTasks.length, 0);
+  assert.equal(db.cosCleanupTasks.length, 1, "same COS object is deduplicated");
+  assert.equal(db.cosCleanupTasks[0].status, "RETRY_PENDING");
+});
+
+test("COS cleanup succeeds idempotently, retries durably, and exhausts to manual review", async () => {
+  const db = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(db, [cosIdentity()], "PROJECT_DELETED");
+  db.cosCleanupTasks[0].nextAttemptAt = "2026-08-25T00:00:00.000Z";
+  let calls = 0;
+  const storage = { deleteObject: async () => {
+    calls += 1;
+    if (calls < 2) throw Object.assign(new Error("temporary secret path"), { code: "COS_DELETE_UNAVAILABLE", retryable: true });
+    return { deleted: true };
+  } };
+  const first = await retryPendingCosCleanups({ db, storage, now: () => new Date("2026-08-25T00:00:00Z"), random: () => 0 });
+  assert.deepEqual(first, { attempted: 1, deleted: 0, retried: 1, exhausted: 0 });
+  assert.equal(db.cosCleanupTasks[0].status, "RETRY_PENDING");
+  assert.equal(JSON.stringify(db.cosCleanupTasks).includes("secret"), false);
+  db.cosCleanupTasks[0].nextAttemptAt = "2026-08-25T00:00:00.000Z";
+  const second = await retryPendingCosCleanups({ db, storage, now: () => new Date("2026-08-25T00:00:01Z") });
+  assert.deepEqual(second, { attempted: 1, deleted: 1, retried: 0, exhausted: 0 });
+  assert.equal(db.cosCleanupTasks[0].status, "DELETED");
+});
+
+test("COS cleanup claims concurrently and ambiguous ownership fails closed", async () => {
+  const db = { cosCleanupTasks: [] };
+  const bad = cosIdentity({ projectId: "consumer" });
+  const [manual] = stageCosAssetCleanup(db, [bad], "PROJECT_DELETED");
+  assert.equal(manual.status, "MANUAL_REQUIRED");
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  stageCosAssetCleanup(db, [cosIdentity({ id: "asset-second", contentHash: "b".repeat(64), storageObjectKey: `projects/owner/videos/video-owner/shots/shot-owner/versions/shot-version-owner/${"b".repeat(64)}.mp4` })], "PROJECT_DELETED");
+  db.cosCleanupTasks.find((task) => task.status === "RETRY_PENDING").nextAttemptAt = "2026-08-25T00:00:00.000Z";
+  const storage = { deleteObject: async () => { calls += 1; await blocked; return { deleted: true }; } };
+  const first = retryPendingCosCleanups({ db, storage, now: () => new Date("2026-08-25T00:00:00Z") });
+  const second = await retryPendingCosCleanups({ db, storage, now: () => new Date("2026-08-25T00:00:00Z") });
+  release();
+  await first;
+  assert.equal(calls, 1);
+  assert.equal(second.attempted, 0);
+});
+
+test("durable cleanup claims survive database normalization and expired claims recover after restart", async () => {
+  const persisted = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(persisted, [cosIdentity()], "PROJECT_DELETED");
+  persisted.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const transaction = (mutator) => {
+    const draft = structuredClone(persisted);
+    const result = mutator(draft);
+    draft.cosCleanupTasks = draft.cosCleanupTasks.map((task) => normalizeCosCleanupTask(task, {
+      now: () => new Date("2026-08-25T00:00:00Z")
+    }));
+    persisted.cosCleanupTasks = draft.cosCleanupTasks;
+    return result;
+  };
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  const options = {
+    transaction, now: () => new Date("2026-08-25T00:00:00Z"),
+    storage: { deleteObject: async () => { calls += 1; await blocked; return { deleted: true }; } }
+  };
+  const first = retryPendingCosCleanups(options);
+  const concurrent = await retryPendingCosCleanups(options);
+  assert.equal(concurrent.attempted, 0);
+  release();
+  await first;
+  assert.equal(calls, 1);
+
+  const expired = normalizeCosCleanupTask({ ...cosIdentity(), id: "restarted-claim", assetId: "asset-cos",
+    bucket: "bucket-1", region: "ap-guangzhou", objectKey: cosIdentity().storageObjectKey,
+    status: "CLAIMED", attempts: 0, reason: "PROJECT_DELETED" });
+  assert.equal(expired.status, "RETRY_PENDING");
+  assert.equal(Object.hasOwn(expired, "claimExpiresAt"), false);
+});
+
+test("missing COS objects are idempotent success and terminal errors retain manual evidence", async () => {
+  const missingDb = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(missingDb, [cosIdentity()], "PROJECT_DELETED");
+  missingDb.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const missing = await retryPendingCosCleanups({
+    db: missingDb,
+    storage: { deleteObject: async () => { throw Object.assign(new Error("not found"), { statusCode: 404 }); } }
+  });
+  assert.deepEqual(missing, { attempted: 1, deleted: 1, retried: 0, exhausted: 0 });
+
+  const terminalDb = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(terminalDb, [cosIdentity()], "PROJECT_DELETED");
+  terminalDb.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const terminal = await retryPendingCosCleanups({
+    db: terminalDb,
+    storage: { deleteObject: async () => { throw Object.assign(new Error("denied raw sdk response"), { retryable: false }); } }
+  });
+  assert.deepEqual(terminal, { attempted: 1, deleted: 0, retried: 0, exhausted: 1 });
+  assert.equal(terminalDb.cosCleanupTasks[0].status, "MANUAL_REQUIRED");
+  assert.equal(JSON.stringify(terminalDb.cosCleanupTasks).includes("raw sdk"), false);
+});
+
+test("retry ceiling and corrupt legacy cleanup records normalize fail closed", async () => {
+  const valid = stageCosAssetCleanup({ cosCleanupTasks: [] }, [cosIdentity()], "PROJECT_DELETED")[0];
+  valid.attempts = MAX_COS_CLEANUP_ATTEMPTS - 1;
+  valid.nextAttemptAt = new Date(0).toISOString();
+  const db = { cosCleanupTasks: [valid] };
+  const result = await retryPendingCosCleanups({
+    db, storage: { deleteObject: async () => { throw new Error("temporary"); } }
+  });
+  assert.equal(result.exhausted, 1);
+  assert.equal(db.cosCleanupTasks[0].status, "MANUAL_REQUIRED");
+
+  const normalized = normalizeCosCleanupTask({
+    id: "legacy", projectId: "owner", bucket: "bucket-1", region: "ap-guangzhou",
+    objectKey: "projects/consumer/videos/v/shots/s/versions/x/not-a-hash.mp4",
+    status: "CLAIMED", signedUrl: "https://secret.example/?signature=secret",
+    credentials: { SecretKey: "do-not-store" }
+  });
+  assert.equal(normalized.status, "MANUAL_REQUIRED");
+  assert.equal(normalized.safeErrorCode, "INVALID_COS_OWNERSHIP");
+  assert.equal(JSON.stringify(normalized).includes("signature"), false);
+  assert.equal(JSON.stringify(normalized).includes("SecretKey"), false);
 });

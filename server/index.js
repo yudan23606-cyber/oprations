@@ -58,6 +58,7 @@ const {
   compensateProjectAssetCleanup,
   finalizeProjectAssetCleanupDurably,
   MAX_PROJECT_ASSET_CLEANUP_ATTEMPTS,
+  retryPendingCosCleanups,
   retryPendingProjectAssetCleanups,
   stageProjectAssetCleanup
 } = require("./projectDeletion");
@@ -887,8 +888,10 @@ async function routeProjectDetail(req, res, cors, user, projectId) {
       })
     });
     const assetCleanupPending = cleanup.pending;
+    const cosCleanupPending = readDatabase().cosCleanupTasks.some((task) => task.projectId === projectId
+      && ["RETRY_PENDING", "CLAIMED", "MANUAL_REQUIRED"].includes(task.status));
     auditLog({ userId: user.id, action: "delete", resourceType: "project", resourceId: projectId, projectId, ip: req.socket.remoteAddress });
-    sendJson(res, 200, { ok: true, assetCleanupPending }, cors);
+    sendJson(res, 200, { ok: true, assetCleanupPending, cosCleanupPending }, cors);
     return;
   }
 
@@ -2936,12 +2939,18 @@ function resumePendingAssetCleanups() {
   });
 }
 
+async function resumePendingCosCleanups() {
+  if (!cosVideoStorage) return { attempted: 0, deleted: 0, retried: 0, exhausted: 0 };
+  return retryPendingCosCleanups({ storage: cosVideoStorage, transaction, limit: 20 });
+}
+
 backupDatabase();
 
 server.listen(config.port, () => {
   console.log(`API server listening on http://127.0.0.1:${config.port}`);
   warnIfDefaultAdminPassword();
   resumePendingAssetCleanups();
+  void resumePendingCosCleanups().catch(() => {});
   resumePendingCharacterReferenceCleanups();
   jobs.resumeStaleJobs();
   scheduler.start();
@@ -2950,5 +2959,8 @@ server.listen(config.port, () => {
     setInterval(() => {
       void recoverDueVideoGenerationTasks(videoGenerationDependencies).catch(() => {});
     }, 60_000).unref();
+  }
+  if (cosVideoStorage) {
+    setInterval(() => { void resumePendingCosCleanups().catch(() => {}); }, 60_000).unref();
   }
 });
