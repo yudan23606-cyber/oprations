@@ -12,7 +12,7 @@ const {
 } = require("./db");
 
 const VIDEO_GENERATION_JOB_TYPE = "video.shot.generate";
-const RECOVERABLE_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING"]);
+const RECOVERABLE_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING", "CANCEL_REQUESTED"]);
 const TERMINAL_STATES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
 const RETRYABLE_PROVIDER_CODES = new Set([
   "PROVIDER_TIMEOUT", "PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE"
@@ -318,19 +318,21 @@ function claimTask(taskId, dependencies) {
     if (TERMINAL_STATES.has(task.status)) return { terminal: safeTask(task), task: null };
     if (!RECOVERABLE_STATES.has(task.status)) throw fail("Video generation task is not claimable");
     if (task.leaseToken && !leaseExpired(task, now)) throw fail("Video generation task is not claimable");
-    if ((task.status === "GENERATING" || task.status === "TRANSFERRING")
+    if (["GENERATING", "TRANSFERRING", "CANCEL_REQUESTED"].includes(task.status)
       && task.nextPollAt && new Date(task.nextPollAt) > now) return { deferred: safeTask(task), task: null };
-    try {
-      findBindings(db, task);
-    } catch (error) {
-      task.status = "FAILED";
-      task.safeErrorCode = "INPUT_INVALIDATED";
-      task.safeErrorMessage = "Video generation inputs are no longer current.";
-      task.completedAt = now.toISOString();
-      task.leaseToken = null;
-      task.leaseExpiresAt = null;
-      task.updatedAt = now.toISOString();
-      return { invalidated: String(error?.message || "Video generation inputs changed"), task: null };
+    if (task.status !== "CANCEL_REQUESTED") {
+      try {
+        findBindings(db, task);
+      } catch (error) {
+        task.status = "FAILED";
+        task.safeErrorCode = "INPUT_INVALIDATED";
+        task.safeErrorMessage = "Video generation inputs are no longer current.";
+        task.completedAt = now.toISOString();
+        task.leaseToken = null;
+        task.leaseExpiresAt = null;
+        task.updatedAt = now.toISOString();
+        return { invalidated: String(error?.message || "Video generation inputs changed"), task: null };
+      }
     }
     task.leaseToken = crypto.randomBytes(18).toString("base64url");
     task.leaseExpiresAt = new Date(now.valueOf() + leaseMs(dependencies)).toISOString();
@@ -363,7 +365,14 @@ function startLeaseHeartbeat(task, dependencies) {
 function liveOwnedTask(db, taskId, leaseToken) {
   const task = (db.videoGenerationTasks || []).find((item) => item.id === taskId);
   if (!task) throw fail("Video generation task is not available", 404);
-  if (task.status === "CANCELLED") throw fail("Video generation task was cancelled");
+  if (["CANCEL_REQUESTED", "CANCELLED"].includes(task.status)) throw fail("Video generation task cancellation was requested");
+  if (task.leaseToken !== leaseToken) throw fail("Video generation task lease ownership changed");
+  return task;
+}
+
+function leasedTask(db, taskId, leaseToken) {
+  const task = (db.videoGenerationTasks || []).find((item) => item.id === taskId);
+  if (!task) throw fail("Video generation task is not available", 404);
   if (task.leaseToken !== leaseToken) throw fail("Video generation task lease ownership changed");
   return task;
 }
@@ -575,6 +584,37 @@ function recordFailure(task, dependencies, error) {
   });
 }
 
+function closeCancellation(task, dependencies) {
+  return transact(dependencies, (db) => {
+    const stored = leasedTask(db, task.id, task.leaseToken);
+    if (stored.status !== "CANCEL_REQUESTED") throw fail("Video generation task cancellation state changed");
+    stored.status = "CANCELLED";
+    stored.safeErrorCode = null;
+    stored.safeErrorMessage = null;
+    stored.nextPollAt = null;
+    stored.completedAt = clock(dependencies).toISOString();
+    stored.leaseToken = null;
+    stored.leaseExpiresAt = null;
+    stored.updatedAt = clock(dependencies).toISOString();
+    return safeTask(stored);
+  });
+}
+
+function retryCancellation(task, dependencies) {
+  return transact(dependencies, (db) => {
+    const stored = leasedTask(db, task.id, task.leaseToken);
+    if (stored.status !== "CANCEL_REQUESTED") throw fail("Video generation task cancellation state changed");
+    stored.safeErrorCode = "PROVIDER_UNAVAILABLE";
+    stored.safeErrorMessage = SAFE_FAILURE_MESSAGES.PROVIDER_UNAVAILABLE;
+    stored.attemptCount = (Number(stored.attemptCount) || 0) + 1;
+    stored.nextPollAt = new Date(clock(dependencies).valueOf() + pollDelay(stored, dependencies)).toISOString();
+    stored.leaseToken = null;
+    stored.leaseExpiresAt = null;
+    stored.updatedAt = clock(dependencies).toISOString();
+    return safeTask(stored);
+  });
+}
+
 async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   const dependencies = {
     readDatabase: defaultReadDatabase,
@@ -592,6 +632,17 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   ACTIVE_VIDEO_TASKS.add(task.id);
   const stopLeaseHeartbeat = startLeaseHeartbeat(task, dependencies);
   try {
+    if (task.status === "CANCEL_REQUESTED") {
+      if (!task.providerTaskId) return closeCancellation(task, dependencies);
+      if (typeof dependencies.provider.cancelTask !== "function") return retryCancellation(task, dependencies);
+      try {
+        const result = await dependencies.provider.cancelTask(task.providerTaskId);
+        if (!["CANCELLED", "SUCCEEDED"].includes(result?.status)) return retryCancellation(task, dependencies);
+        return closeCancellation(task, dependencies);
+      } catch {
+        return retryCancellation(task, dependencies);
+      }
+    }
     if (!task.providerTaskId) {
       if (typeof dependencies.provider.createTask !== "function") throw fail("Video generation provider is invalid", 500);
       const created = await dependencies.provider.createTask(providerInput(task));
@@ -602,6 +653,13 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
         // Persist the supplier identity even if cancellation won the race, preventing a later duplicate submission.
         stored.providerTaskId ||= requiredId(created?.providerTaskId, "providerTaskId");
         stored.submittedAt ||= created?.submittedAt || clock(dependencies).toISOString();
+        if (stored.status === "CANCEL_REQUESTED") {
+          stored.leaseToken = null;
+          stored.leaseExpiresAt = null;
+          stored.nextPollAt = clock(dependencies).toISOString();
+          stored.updatedAt = clock(dependencies).toISOString();
+          return { cancelRequested: true, task: safeTask(stored) };
+        }
         if (stored.status === "CANCELLED") {
           stored.leaseToken = null;
           stored.leaseExpiresAt = null;
@@ -620,9 +678,10 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
         stored.leaseToken = null;
         stored.leaseExpiresAt = null;
         stored.updatedAt = clock(dependencies).toISOString();
-        return { cancelled: false, task: safeTask(stored) };
+        return { cancelled: false, cancelRequested: false, task: safeTask(stored) };
       });
       if (committed.cancelled) throw fail("Video generation task was cancelled");
+      if (committed.cancelRequested) return committed.task;
       if (committed.invalidated) throw fail(committed.invalidated);
       return committed.task;
     }

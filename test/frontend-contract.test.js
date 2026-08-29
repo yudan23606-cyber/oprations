@@ -91,6 +91,12 @@ test("active Seedance shots expose an explicit status refresh callback", async (
   assert.match(detailSource, /api\.get\(`\/api\/projects\/\$\{project\.id\}\/video-projects\/\$\{videoProjectId\}\/shots\/\$\{shotId\}\/video-tasks\/\$\{taskId\}/);
 });
 
+test("storyboard video controls use server readiness rather than the public model catalog", () => {
+  const detailSource = read("src/views/videoProjectDetail.js");
+  assert.match(detailSource, /storyboard\?\.videoGeneration\?\.ready === true/);
+  assert.doesNotMatch(detailSource, /videoConfigured:\s*seedanceModels\.length\s*>\s*0/);
+});
+
 test("project space preserves old tabs and integrates account configuration tabs", () => {
   const source = read("src/views/projectSpace.js");
   for (const tab of ["overview", "knowledge", "topics", "leads", "assets", "ingest", "accounts", "ai-config"]) {

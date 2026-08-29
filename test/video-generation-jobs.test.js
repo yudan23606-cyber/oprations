@@ -380,10 +380,62 @@ test("cancellation racing with provider completion cannot advance or attach", as
   const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
   Object.assign(db.videoGenerationTasks[0], { status: "GENERATING", providerTaskId: "supplier-1", nextPollAt: NOW });
   const provider = { getTask: async () => {
-    db.videoGenerationTasks[0].status = "CANCELLED";
+    db.videoGenerationTasks[0].status = "CANCEL_REQUESTED";
+    db.videoGenerationTasks[0].cancelRequestedAt = NOW;
     return { status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/video.mp4" };
   } };
-  await assert.rejects(processVideoGenerationTask(task.id, deps(db, provider)), /cancelled/i);
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, provider)), /cancel/i);
+  assert.equal(db.videoGenerationTasks[0].status, "CANCEL_REQUESTED");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+});
+
+test("a submitted cancel request calls the provider asynchronously before closing locally", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "CANCEL_REQUESTED", providerTaskId: "supplier-1", cancelRequestedAt: NOW,
+    nextPollAt: NOW, leaseToken: null, leaseExpiresAt: null
+  });
+  let cancelledId;
+  let polled = false;
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    cancelTask: async (providerTaskId) => { cancelledId = providerTaskId; return { status: "CANCELLED" }; },
+    getTask: async () => { polled = true; return { status: "SUCCEEDED" }; }
+  }));
+  assert.equal(cancelledId, "supplier-1");
+  assert.equal(polled, false);
+  assert.equal(result.status, "CANCELLED");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+});
+
+test("an unsubmitted cancel request closes locally without calling the provider", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "CANCEL_REQUESTED", cancelRequestedAt: NOW, nextPollAt: NOW,
+    leaseToken: null, leaseExpiresAt: null
+  });
+  let providerCalled = false;
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    cancelTask: async () => { providerCalled = true; return { status: "CANCELLED" }; }
+  }));
+  assert.equal(providerCalled, false);
+  assert.equal(result.status, "CANCELLED");
+});
+
+test("recovery includes due durable cancel requests", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "CANCEL_REQUESTED", providerTaskId: "supplier-due", cancelRequestedAt: NOW,
+    nextPollAt: NOW, leaseToken: null, leaseExpiresAt: null
+  });
+  const cancelled = [];
+  const count = await recoverDueVideoGenerationTasks(deps(db, {
+    cancelTask: async (id) => { cancelled.push(id); return { status: "SUCCEEDED" }; }
+  }));
+  assert.equal(count, 1);
+  assert.deepEqual(cancelled, ["supplier-due"]);
   assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
   assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
 });
@@ -398,14 +450,16 @@ test("supplier id survives a transactional cancellation race so recovery cannot 
     Object.assign(db, draft);
     return result;
   };
-  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+  await processVideoGenerationTask(task.id, deps(db, {
     createTask: async () => {
-      db.videoGenerationTasks[0].status = "CANCELLED";
+      db.videoGenerationTasks[0].status = "CANCEL_REQUESTED";
+      db.videoGenerationTasks[0].cancelRequestedAt = NOW;
       return { providerTaskId: "supplier-cancelled", status: "GENERATING", submittedAt: NOW };
     }
-  }, { transaction: transactional })), /cancelled/i);
+  }, { transaction: transactional }));
   assert.equal(db.videoGenerationTasks[0].providerTaskId, "supplier-cancelled");
-  assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
+  assert.equal(db.videoGenerationTasks[0].status, "CANCEL_REQUESTED");
+  assert.equal(db.videoGenerationTasks[0].nextPollAt, NOW);
 });
 
 test("authorization revoked during supplier creation persists the supplier id and fails closed", async () => {

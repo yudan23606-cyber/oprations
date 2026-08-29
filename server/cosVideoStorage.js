@@ -143,7 +143,10 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
     if (!HASH.test(contentHash) || contentHash !== match[5]) {
       throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
     }
-    return { bucket, region, objectKey, contentHash };
+    return {
+      bucket, region, objectKey, contentHash,
+      projectId: match[1], videoProjectId: match[2], shotId: match[3], shotVersionId: match[4]
+    };
   }
 
   function abortable(promise, signal) {
@@ -329,7 +332,7 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
     }
   }
 
-  return Object.freeze({ storeSupplierVideo, verifyStoredVideo, signReadUrl, deleteObject });
+  return Object.freeze({ storeSupplierVideo, verifyStoredVideo, signReadUrl, deleteObject, parseStoredAsset });
 }
 
 module.exports = { createCosVideoStorage, createPinnedHttpsRequest };

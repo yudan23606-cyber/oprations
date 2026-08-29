@@ -335,7 +335,7 @@ function normalizeDatabase(db) {
 }
 
 const VIDEO_TASK_STATUSES = new Set([
-  "QUEUED", "SUBMITTING", "GENERATING", "TRANSFERRING", "SUCCEEDED", "FAILED", "CANCELLED"
+  "QUEUED", "SUBMITTING", "GENERATING", "TRANSFERRING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED"
 ]);
 const VIDEO_TASK_COPY_FIELDS = Object.freeze([
   "id", "projectId", "accountId", "videoProjectId", "storyboardId", "shotId", "shotVersionId",
@@ -416,6 +416,7 @@ function normalizeVideoGenerationTask(record) {
   normalized.safeErrorMessage = typeof record.safeErrorMessage === "string"
     ? record.safeErrorMessage.slice(0, 300) : null;
   normalized.submittedAt = normalizedVideoTaskTime(record.submittedAt);
+  normalized.cancelRequestedAt = normalizedVideoTaskTime(record.cancelRequestedAt);
   normalized.completedAt = normalizedVideoTaskTime(record.completedAt);
   normalized.createdAt = normalizedVideoTaskTime(record.createdAt);
   normalized.updatedAt = normalizedVideoTaskTime(record.updatedAt);

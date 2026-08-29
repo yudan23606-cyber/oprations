@@ -283,6 +283,11 @@ test("signing expiry is bounded and deletion errors are safely classified", asyn
 test("sign, verify and delete share strict configured COS asset identity parsing", async () => {
   const h = harness();
   const asset = await h.storage.storeSupplierVideo(transferInput());
+  assert.deepEqual(h.storage.parseStoredAsset(asset), {
+    bucket: asset.bucket, region: asset.region, objectKey: asset.objectKey,
+    contentHash: asset.contentHash, projectId: "project-a", videoProjectId: "video-a",
+    shotId: "shot-a", shotVersionId: "version-a"
+  });
   const wrongBucket = { ...asset, bucket: "other-125" };
   const wrongRegion = { ...asset, region: "ap-beijing" };
   const wrongHashKey = { ...asset, objectKey: asset.objectKey.replace(asset.contentHash, "f".repeat(64)) };

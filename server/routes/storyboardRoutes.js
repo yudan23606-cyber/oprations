@@ -139,6 +139,7 @@ function routeError(message, statusCode = 400) {
 function videoTaskProgress(task) {
   if (task.status === "SUCCEEDED") return 100;
   if (["FAILED", "CANCELLED"].includes(task.status)) return 0;
+  if (task.status === "CANCEL_REQUESTED") return Math.min(95, Math.max(10, Number(task.pollCount) || 0));
   if (task.status === "TRANSFERRING") return 90;
   if (task.status === "GENERATING") return Math.min(85, 30 + Math.max(0, Number(task.pollCount) || 0) * 5);
   return 10;
@@ -173,11 +174,11 @@ function cancelShotVideoGeneration(db, taskId, scope, nowValue = new Date().toIS
     && item.videoProjectId === scope.videoProjectId && item.storyboardId === scope.storyboardId
     && item.shotId === scope.shotId && item.shotVersionId === scope.shotVersionId);
   if (!task) throw routeError("Video task not found", 404);
-  if (task.status === "CANCELLED") return task;
+  if (["CANCEL_REQUESTED", "CANCELLED"].includes(task.status)) return task;
   if (["SUCCEEDED", "FAILED"].includes(task.status)) throw routeError("Video task is already completed", 409);
-  task.status = "CANCELLED";
-  task.completedAt = nowValue;
-  task.nextPollAt = null;
+  task.status = "CANCEL_REQUESTED";
+  task.cancelRequestedAt ||= nowValue;
+  task.nextPollAt = nowValue;
   task.updatedAt = nowValue;
   return task;
 }
@@ -287,7 +288,7 @@ function consumerFactSourceDtos(db, projectId) {
     .map((item) => pick(item, ["id", "title", "name", "label"]));
 }
 
-function storyboardDto(db, videoProject) {
+function storyboardDto(db, videoProject, videoGeneration = null) {
   const board = collection(db, "storyboards")
     .find((item) => item.id === videoProject.storyboardId && item.videoProjectId === videoProject.id);
   if (!board) throw routeError("Storyboard not found", 404);
@@ -301,7 +302,8 @@ function storyboardDto(db, videoProject) {
     ...pick(board, ["id", "videoProjectId", "scriptVersionId", "revision", "createdBy", "createdAt", "updatedBy", "updatedAt"]),
     shots: shots.map((shot) => shotDto(db, shot)),
     reviews,
-    consumerFactSources: consumerFactSourceDtos(db, videoProject.projectId)
+    consumerFactSources: consumerFactSourceDtos(db, videoProject.projectId),
+    ...(videoGeneration ? { videoGeneration } : {})
   });
 }
 
@@ -1462,7 +1464,38 @@ function effectiveSeedanceModel(db, scope) {
   if (String(model.provider || "").trim().toLowerCase() !== "seedance") {
     throw routeError("Seedance video model is not configured", 409);
   }
+  const activeRoute = collection(db, "modelRoutes").some((route) => route.taskType === "video_generate"
+    && route.capability === "video_generation" && route.modelId === model.id
+    && isEnabledStatus(route.status));
+  if (!activeRoute) throw routeError("Seedance video model is not configured", 409);
   return model;
+}
+
+function videoGenerationReadiness(db, videoProject, user, dependencies) {
+  const result = { ready: false, model: "Seedance 2.0" };
+  if (dependencies.videoGenerationReady !== true) return result;
+  try {
+    liveOperator(db, user, videoProject);
+    const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
+      && item.videoProjectId === videoProject.id);
+    if (!board) return result;
+    const shots = collection(db, "shots").filter((item) => item.storyboardId === board.id
+      && item.videoProjectId === videoProject.id && item.status !== "INACTIVE");
+    const aiVersions = shots.map((shot) => ({
+      shot,
+      version: collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+        && item.shotId === shot.id)
+    })).filter(({ version }) => version?.visualType === "ai_video");
+    if (!aiVersions.length) return result;
+    effectiveSeedanceModel(db, {
+      videoProject, board, shot: aiVersions[0].shot, version: aiVersions[0].version
+    });
+    const now = new Date().toISOString();
+    for (const { version } of aiVersions) validateBindings(db, videoProject, version.characterBindings, now);
+    return { ready: true, model: "Seedance 2.0" };
+  } catch {
+    return result;
+  }
 }
 
 function shotGenerationInput(db, scope, actor, model) {
@@ -1628,7 +1661,9 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
   const boardRead = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/storyboard$/);
   if (boardRead && req.method === "GET") {
     const videoProject = rawVideoProject(db, projectId, boardRead[2]);
-    sendJson(res, 200, { item: storyboardDto(db, videoProject) }, cors);
+    sendJson(res, 200, { item: storyboardDto(
+      db, videoProject, videoGenerationReadiness(db, videoProject, user, dependencies)
+    ) }, cors);
     return true;
   }
 
@@ -1797,6 +1832,28 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
     const shot = collection(db, "shots").find((item) => item.id === asset.shotId
       && item.videoProjectId === videoProject.id && item.currentVersionId === asset.shotVersionId);
     if (!shot || shot.storyboardId !== videoProject.storyboardId) throw routeError("Video asset not found", 404);
+    const version = collection(db, "shotVersions").find((item) => item.id === asset.shotVersionId
+      && item.shotId === shot.id && item.generatedVideoAssetId === asset.id);
+    const succeededTask = collection(db, "videoGenerationTasks").find((item) => item.status === "SUCCEEDED"
+      && item.resultAssetId === asset.id && item.projectId === projectId
+      && item.accountId === videoProject.platformAccountId && item.videoProjectId === videoProject.id
+      && item.storyboardId === videoProject.storyboardId && item.shotId === shot.id
+      && item.shotVersionId === version?.id);
+    if (!version || !succeededTask) throw routeError("Video asset not found", 404);
+    try {
+      validateBindings(db, videoProject, version.characterBindings, new Date().toISOString());
+    } catch {
+      throw routeError("Video asset is no longer authorized", 409);
+    }
+    let parsed;
+    try {
+      parsed = dependencies.videoStorage.parseStoredAsset(asset);
+    } catch {
+      throw routeError("Video asset not found", 404);
+    }
+    if (parsed.projectId !== asset.projectId || parsed.videoProjectId !== asset.videoProjectId
+      || parsed.shotId !== asset.shotId || parsed.shotVersionId !== asset.shotVersionId
+      || parsed.contentHash !== asset.contentHash) throw routeError("Video asset not found", 404);
     const now = new Date().toISOString();
     const expiresSeconds = dependencies.videoSignedUrlExpiresSeconds || 600;
     const urlValue = await dependencies.videoStorage.signReadUrl(asset, { actor: liveActor(db, user), expiresSeconds });

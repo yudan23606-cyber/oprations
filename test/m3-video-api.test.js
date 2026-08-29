@@ -53,15 +53,18 @@ test("video task DTO never falls back to a provider endpoint model name", () => 
   assert.equal(JSON.stringify(dto).includes("private-seedance-endpoint-id"), false);
 });
 
-test("cancellation is owned, idempotent, and never changes a succeeded task", () => {
+test("cancellation is owned, durable, idempotent, and never claims provider completion", () => {
   const db = { videoGenerationTasks: [
     { id: "task-active", projectId: "project-a", accountId: "account-a", videoProjectId: "video-a", storyboardId: "board-a", shotId: "shot-a", shotVersionId: "version-a", status: "GENERATING", leaseToken: "active-lease", leaseExpiresAt: "2026-08-25T00:05:00.000Z" },
     { id: "task-done", projectId: "project-a", accountId: "account-a", videoProjectId: "video-a", storyboardId: "board-a", shotId: "shot-a", shotVersionId: "version-a", status: "SUCCEEDED", resultAssetId: "asset-a" }
   ] };
   const scope = { projectId: "project-a", accountId: "account-a", videoProjectId: "video-a", storyboardId: "board-a", shotId: "shot-a", shotVersionId: "version-a" };
-  assert.equal(cancelShotVideoGeneration(db, "task-active", scope, "2026-08-25T00:02:00.000Z").status, "CANCELLED");
+  assert.equal(cancelShotVideoGeneration(db, "task-active", scope, "2026-08-25T00:02:00.000Z").status, "CANCEL_REQUESTED");
+  assert.equal(db.videoGenerationTasks[0].cancelRequestedAt, "2026-08-25T00:02:00.000Z");
+  assert.equal(db.videoGenerationTasks[0].nextPollAt, "2026-08-25T00:02:00.000Z");
   assert.equal(db.videoGenerationTasks[0].leaseToken, "active-lease", "in-flight worker must checkpoint a supplier id after cancellation wins");
-  assert.equal(cancelShotVideoGeneration(db, "task-active", scope, "2026-08-25T00:03:00.000Z").status, "CANCELLED");
+  assert.equal(cancelShotVideoGeneration(db, "task-active", scope, "2026-08-25T00:03:00.000Z").status, "CANCEL_REQUESTED");
+  assert.equal(db.videoGenerationTasks[0].cancelRequestedAt, "2026-08-25T00:02:00.000Z");
   assert.throws(() => cancelShotVideoGeneration(db, "task-done", scope), /completed/i);
   assert.equal(db.videoGenerationTasks[1].status, "SUCCEEDED");
   assert.throws(() => cancelShotVideoGeneration(db, "task-active", { ...scope, accountId: "account-b" }), /not found/i);
@@ -119,9 +122,24 @@ function apiSeed({ revoked = false } = {}) {
   return db;
 }
 
-async function startApi(t, { ready = true, revoked = false } = {}) {
+async function startApi(t, { ready = true, revoked = false, playbackReady = false, seedMutator } = {}) {
   const temp = createTempDataDir();
-  fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(apiSeed({ revoked })));
+  const seed = apiSeed({ revoked });
+  if (playbackReady) {
+    seed.shotVersions[0].generatedVideoAssetId = "generated-a";
+    seed.videoGenerationTasks.push({
+      id: "video-task-succeeded", projectId: "project-a", accountId: "account-a",
+      videoProjectId: "video-a", storyboardId: "board-a", shotId: "shot-a",
+      shotVersionId: "version-a", modelId: "seedance-public", status: "SUCCEEDED",
+      actorId: "operator", provider: "seedance", providerTaskId: "supplier-succeeded",
+      controlledInput: { prompt: "museum", aspectRatio: "9:16", durationSeconds: 5, resolution: "1080p", watermark: false, characterIds: ["character-a"], referenceAssetIds: [] },
+      controlledInputHash: "b".repeat(64), idempotencyKey: "c".repeat(64),
+      characterSnapshots: [{ characterId: "character-a", promptVersionId: "prompt-a", grantId: null }],
+      assetSnapshots: [], resultAssetId: "generated-a", createdAt: "2026-08-24T00:00:00.000Z"
+    });
+  }
+  seedMutator?.(seed);
+  fs.writeFileSync(path.join(temp.dataDir, "ops-platform-db.json"), JSON.stringify(seed));
   const listenPort = await port();
   const baseUrl = `http://127.0.0.1:${listenPort}`;
   const env = { ...process.env, DATA_DIR: temp.dataDir, PORT: String(listenPort),
@@ -172,8 +190,30 @@ test("missing Seedance/COS configuration fails safely without a fallback task", 
   assert.equal(db.videoGenerationTasks.length, 0);
 });
 
+test("storyboard readiness is server-authoritative for runtime, route, operator and current authorization", async (t) => {
+  const readyServer = await startApi(t);
+  const ready = await call(readyServer.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.equal(ready.status, 200, JSON.stringify(ready.body));
+  assert.deepEqual(ready.body.item.videoGeneration, { ready: true, model: "Seedance 2.0" });
+
+  const reader = await call(readyServer.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "reader-token");
+  assert.deepEqual(reader.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+
+  const missingRuntime = await startApi(t, { ready: false });
+  const unconfigured = await call(missingRuntime.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.deepEqual(unconfigured.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+
+  const invalidRoute = await startApi(t, { seedMutator: (db) => { db.modelRoutes[0].status = "disabled"; } });
+  const unrouted = await call(invalidRoute.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.deepEqual(unrouted.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+
+  const invalidCharacter = await startApi(t, { seedMutator: (db) => { db.characters[0].status = "inactive"; } });
+  const unauthorized = await call(invalidCharacter.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.deepEqual(unauthorized.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+});
+
 test("cancel and regenerate require exact live ownership and immutable version tokens", async (t) => {
-  const { baseUrl } = await startApi(t);
+  const { baseUrl, temp } = await startApi(t);
   const root = "/api/projects/project-a/video-projects/video-a/shots/shot-a/video-tasks";
   const tokens = { accountId: "account-a", expectedRevision: 4, expectedShotVersionId: "version-a" };
   const queued = await call(baseUrl, "POST", root, "operator-token", tokens);
@@ -182,15 +222,17 @@ test("cancel and regenerate require exact live ownership and immutable version t
   assert.equal((await call(baseUrl, "POST", `${root}/${queued.body.task.id}/cancel`, "operator-token", { ...tokens, expectedShotVersionId: "stale" })).status, 409);
   const cancelled = await call(baseUrl, "POST", `${root}/${queued.body.task.id}/cancel`, "operator-token", tokens);
   assert.equal(cancelled.status, 200);
-  assert.equal(cancelled.body.task.status, "CANCELLED");
-  const regenerated = await call(baseUrl, "POST", `${root}/regenerate`, "operator-token", tokens);
+  assert.equal(cancelled.body.task.status, "CANCEL_REQUESTED");
+  assert.equal((await call(baseUrl, "POST", `${root}/regenerate`, "operator-token", tokens)).status, 409);
+  const regenServer = await startApi(t);
+  const regenerated = await call(regenServer.baseUrl, "POST", `${root}/regenerate`, "operator-token", tokens);
   assert.equal(regenerated.status, 202, JSON.stringify(regenerated.body));
   assert.notEqual(regenerated.body.task.shotVersionId, "version-a");
-  assert.equal((await call(baseUrl, "POST", `${root}/regenerate`, "operator-token", tokens)).status, 409);
+  assert.equal((await call(regenServer.baseUrl, "POST", `${root}/regenerate`, "operator-token", tokens)).status, 409);
 });
 
 test("playback signs only a live owned generated COS asset and rechecks revoked access", async (t) => {
-  const { baseUrl, temp } = await startApi(t);
+  const { baseUrl, temp } = await startApi(t, { playbackReady: true });
   const dbPath = path.join(temp.dataDir, "ops-platform-db.json");
   const playback = await call(baseUrl, "GET", "/api/projects/project-a/video-assets/generated-a/playback", "operator-token");
   assert.equal(playback.status, 200, JSON.stringify(playback.body));
@@ -200,6 +242,20 @@ test("playback signs only a live owned generated COS asset and rechecks revoked 
   const persisted = fs.readFileSync(dbPath, "utf8");
   assert.equal(persisted.includes("q-sign-algorithm"), false, "signed URLs must not be persisted");
   assert.equal((await call(baseUrl, "GET", "/api/projects/project-a/video-assets/generated-a/playback", "reader-token")).status, 403);
-  const revokedServer = await startApi(t, { revoked: true });
+  const revokedServer = await startApi(t, { revoked: true, playbackReady: true });
   assert.equal((await call(revokedServer.baseUrl, "GET", "/api/projects/project-a/video-assets/generated-a/playback", "operator-token")).status, 403);
+});
+
+test("playback requires the current version link, succeeded task, live character and parsed object identity", async (t) => {
+  const cases = [
+    ["version link", (db) => { delete db.shotVersions[0].generatedVideoAssetId; }],
+    ["task result", (db) => { db.videoGenerationTasks[0].resultAssetId = "other-asset"; }],
+    ["character authorization", (db) => { db.characters[0].status = "inactive"; }],
+    ["object identity", (db) => { db.assets[0].storageObjectKey = db.assets[0].storageObjectKey.replace("shots/shot-a", "shots/shot-other"); }]
+  ];
+  for (const [name, seedMutator] of cases) await t.test(name, async (st) => {
+    const { baseUrl } = await startApi(st, { playbackReady: true, seedMutator });
+    const response = await call(baseUrl, "GET", "/api/projects/project-a/video-assets/generated-a/playback", "operator-token");
+    assert.equal(response.status >= 400 && response.status < 500, true, JSON.stringify(response.body));
+  });
 });

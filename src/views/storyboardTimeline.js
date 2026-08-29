@@ -36,7 +36,7 @@ function assetStateLabel(status) {
   return ASSET_LABELS[String(status || "").toLowerCase()] || ["素材待规划", "blue"];
 }
 
-const ACTIVE_VIDEO_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING"]);
+const ACTIVE_VIDEO_STATES = new Set(["SUBMITTING", "GENERATING", "TRANSFERRING", "CANCEL_REQUESTED"]);
 
 export function shotVideoControlsMarkup(shot, options = {}) {
   const version = shot?.currentVersion || {};
