@@ -6,7 +6,7 @@ const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { Readable } = require("node:stream");
 
-const { createCosVideoStorage, createPinnedHttpsRequest } = require("../server/cosVideoStorage");
+const { createCosVideoCleanupStorage, createCosVideoStorage, createPinnedHttpsRequest } = require("../server/cosVideoStorage");
 
 function mp4Bytes(extra = 32) {
   return Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(extra, 7)]);
@@ -319,6 +319,31 @@ test("sign, verify and delete share strict configured COS asset identity parsing
   await assert.rejects(h.storage.deleteObject(wrongRegion), /asset identity/i);
   await assert.rejects(h.storage.verifyStoredVideo(wrongHashKey), /asset identity/i);
   await assert.rejects(h.storage.signReadUrl(wrongShape, { actor: { id: "user-a" } }), /asset identity/i);
+});
+
+test("delete-only COS storage works without supplier allowlist, transport, or media probe", async () => {
+  let deleted;
+  const storage = createCosVideoCleanupStorage({
+    cosClient: { deleteObject(params, callback) { deleted = params; callback(null, {}); } },
+    config: { bucket: "bucket-1", region: "ap-guangzhou" }
+  });
+  const hash = "a".repeat(64);
+  assert.deepEqual(await storage.deleteObject({
+    storageBucket: "bucket-1", storageRegion: "ap-guangzhou",
+    storageObjectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/version-a/${hash}.mp4`,
+    contentHash: hash
+  }), { deleted: true });
+  assert.equal(deleted.Bucket, "bucket-1");
+  assert.equal(deleted.Region, "ap-guangzhou");
+});
+
+test("delete-only COS storage fails closed when credentials client or object scope is unavailable", async () => {
+  assert.throws(() => createCosVideoCleanupStorage({
+    cosClient: null, config: { bucket: "bucket-1", region: "ap-guangzhou" }
+  }), /not configured/i);
+  assert.throws(() => createCosVideoCleanupStorage({
+    cosClient: { deleteObject() {} }, config: { bucket: "", region: "ap-guangzhou" }
+  }), /invalid/i);
 });
 
 test("unexpected transport and media probe failures redact raw paths and supplier details", async (t) => {

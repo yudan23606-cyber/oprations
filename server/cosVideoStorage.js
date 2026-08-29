@@ -346,4 +346,42 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
   return Object.freeze({ storeSupplierVideo, verifyStoredVideo, signReadUrl, deleteObject, parseStoredAsset });
 }
 
-module.exports = { createCosVideoStorage, createPinnedHttpsRequest };
+function createCosVideoCleanupStorage({ cosClient, config = {} } = {}) {
+  if (!cosClient || typeof cosClient.deleteObject !== "function") {
+    throw storageError("COS_NOT_CONFIGURED", "COS storage is not configured");
+  }
+  const bucket = segment(config.bucket, "COS bucket");
+  const region = segment(config.region, "COS region");
+  const parseStoredAsset = (asset = {}) => {
+    const suppliedBucket = asset.bucket ?? asset.storageBucket;
+    const suppliedRegion = asset.region ?? asset.storageRegion;
+    const objectKey = asset.objectKey ?? asset.storageObjectKey;
+    const contentHash = String(asset.contentHash || "").toLowerCase();
+    const match = typeof objectKey === "string"
+      ? /^projects\/([^/]+)\/videos\/([^/]+)\/shots\/([^/]+)\/versions\/([^/]+)\/([a-f0-9]{64})\.mp4$/.exec(objectKey)
+      : null;
+    if (suppliedBucket !== bucket || suppliedRegion !== region || !match || !HASH.test(contentHash)
+      || match[5] !== contentHash) {
+      throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid");
+    }
+    for (const [index, label] of [[1, "projectId"], [2, "videoProjectId"], [3, "shotId"], [4, "shotVersionId"]]) {
+      try { segment(match[index], label); } catch { throw storageError("STORAGE_INPUT_INVALID", "Stored video asset identity is invalid"); }
+    }
+    return { objectKey };
+  };
+  const deleteObject = async (asset = {}) => {
+    const { objectKey } = parseStoredAsset(asset);
+    try {
+      await sdkCall(cosClient, "deleteObject", { Bucket: bucket, Region: region, Key: objectKey });
+      return { deleted: true };
+    } catch (error) {
+      if (Number(error?.statusCode) === 404 || ["NoSuchKey", "NotFound"].includes(error?.code)) return { deleted: true };
+      const retryable = Number(error?.statusCode) >= 500 || ["RequestTimeout", "NetworkingError", "SlowDown"].includes(error?.code);
+      throw storageError(retryable ? "COS_DELETE_UNAVAILABLE" : "COS_DELETE_REJECTED",
+        retryable ? "COS deletion is temporarily unavailable" : "COS object could not be deleted", retryable);
+    }
+  };
+  return Object.freeze({ deleteObject });
+}
+
+module.exports = { createCosVideoCleanupStorage, createCosVideoStorage, createPinnedHttpsRequest };

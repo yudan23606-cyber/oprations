@@ -19,7 +19,7 @@ const {
   storyboardJobDto
 } = require("./storyboardJobs");
 const { createSeedanceProvider } = require("./seedanceProvider");
-const { createCosVideoStorage } = require("./cosVideoStorage");
+const { createCosVideoCleanupStorage, createCosVideoStorage } = require("./cosVideoStorage");
 const {
   recoverDueVideoGenerationTasks,
   registerVideoGenerationJobHandler
@@ -1476,9 +1476,13 @@ function createLazyCosClient(credentials) {
     }
   });
 }
+const cosClient = config.cosReady
+  ? createLazyCosClient({ SecretId: config.cosSecretId, SecretKey: config.cosSecretKey }) : null;
+const cosCleanupStorage = config.cosReady
+  ? createCosVideoCleanupStorage({ cosClient, config: { bucket: config.cosBucket, region: config.cosRegion } }) : null;
 const cosVideoStorage = config.cosReady && config.videoSupplierHostAllowlist.length
   ? createCosVideoStorage({
-      cosClient: createLazyCosClient({ SecretId: config.cosSecretId, SecretKey: config.cosSecretKey }),
+      cosClient,
       mediaProbe: probeVideo,
       config: {
         bucket: config.cosBucket, region: config.cosRegion,
@@ -2940,8 +2944,8 @@ function resumePendingAssetCleanups() {
 }
 
 async function resumePendingCosCleanups() {
-  if (!cosVideoStorage) return { attempted: 0, deleted: 0, retried: 0, exhausted: 0 };
-  return retryPendingCosCleanups({ storage: cosVideoStorage, transaction, limit: 20 });
+  if (!cosCleanupStorage) return { attempted: 0, deleted: 0, retried: 0, exhausted: 0 };
+  return retryPendingCosCleanups({ storage: cosCleanupStorage, transaction, limit: 20 });
 }
 
 backupDatabase();
@@ -2960,7 +2964,7 @@ server.listen(config.port, () => {
       void recoverDueVideoGenerationTasks(videoGenerationDependencies).catch(() => {});
     }, 60_000).unref();
   }
-  if (cosVideoStorage) {
+  if (cosCleanupStorage) {
     setInterval(() => { void resumePendingCosCleanups().catch(() => {}); }, 60_000).unref();
   }
 });

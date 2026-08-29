@@ -297,17 +297,55 @@ test("durable cleanup claims survive database normalization and expired claims r
     storage: { deleteObject: async () => { calls += 1; await blocked; return { deleted: true }; } }
   };
   const first = retryPendingCosCleanups(options);
+  assert.match(persisted.cosCleanupTasks[0].claimToken || "", /^[A-Za-z0-9_-]{16,200}$/);
+  assert.ok(persisted.cosCleanupTasks[0].claimExpiresAt);
   const concurrent = await retryPendingCosCleanups(options);
   assert.equal(concurrent.attempted, 0);
   release();
   await first;
   assert.equal(calls, 1);
 
-  const expired = normalizeCosCleanupTask({ ...cosIdentity(), id: "restarted-claim", assetId: "asset-cos",
+  const active = normalizeCosCleanupTask({ ...cosIdentity(), id: "active-claim", assetId: "asset-cos",
     bucket: "bucket-1", region: "ap-guangzhou", objectKey: cosIdentity().storageObjectKey,
-    status: "CLAIMED", attempts: 0, reason: "PROJECT_DELETED" });
+    status: "CLAIMED", claimToken: "token_active_claim_1234", claimExpiresAt: "2026-08-25T00:02:00.000Z",
+    attempts: 0, reason: "PROJECT_DELETED" }, { now: () => new Date("2026-08-25T00:01:00Z") });
+  assert.equal(active.status, "CLAIMED");
+  const expired = normalizeCosCleanupTask({ ...active, id: "restarted-claim",
+    claimExpiresAt: "2026-08-25T00:00:00.000Z" }, { now: () => new Date("2026-08-25T00:01:00Z") });
   assert.equal(expired.status, "RETRY_PENDING");
-  assert.equal(Object.hasOwn(expired, "claimExpiresAt"), false);
+  assert.equal(expired.claimToken, null);
+  assert.equal(expired.claimExpiresAt, null);
+});
+
+test("an expired worker claim cannot overwrite a newer cleanup claim", async () => {
+  const persisted = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(persisted, [cosIdentity()], "PROJECT_DELETED");
+  persisted.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const transaction = (mutator) => {
+    const draft = structuredClone(persisted);
+    const result = mutator(draft);
+    persisted.cosCleanupTasks = draft.cosCleanupTasks;
+    return structuredClone(result);
+  };
+  let releaseFirst;
+  const firstBlocked = new Promise((resolve) => { releaseFirst = resolve; });
+  let calls = 0;
+  const storage = { deleteObject: async () => {
+    calls += 1;
+    if (calls === 1) { await firstBlocked; return { deleted: true }; }
+    throw Object.assign(new Error("retry"), { retryable: true });
+  } };
+  const first = retryPendingCosCleanups({ transaction, storage,
+    now: () => new Date("2026-08-25T00:00:00Z"), randomToken: () => "token_first_worker_1234" });
+  const second = await retryPendingCosCleanups({ transaction, storage,
+    now: () => new Date("2026-08-25T00:02:00Z"), random: () => 0,
+    randomToken: () => "token_second_worker_123" });
+  assert.equal(second.retried, 1);
+  releaseFirst();
+  const stale = await first;
+  assert.equal(stale.deleted, 0);
+  assert.equal(persisted.cosCleanupTasks[0].status, "RETRY_PENDING");
+  assert.equal(persisted.cosCleanupTasks[0].attempts, 1);
 });
 
 test("missing COS objects are idempotent success and terminal errors retain manual evidence", async () => {

@@ -17,7 +17,8 @@ const COS_CLEANUP_STATUSES = new Set(["RETRY_PENDING", "CLAIMED", "DELETED", "MA
 const SAFE_COS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const COS_HASH = /^[a-f0-9]{64}$/;
 const COS_OBJECT_KEY = /^projects\/([A-Za-z0-9._-]+)\/videos\/([A-Za-z0-9._-]+)\/shots\/([A-Za-z0-9._-]+)\/versions\/([A-Za-z0-9._-]+)\/([a-f0-9]{64})\.mp4$/;
-const ACTIVE_COS_CLEANUPS = new Set();
+const COS_CLEANUP_CLAIM_MS = 60_000;
+const SAFE_CLAIM_TOKEN = /^[A-Za-z0-9_-]{16,200}$/;
 
 function isoTime(value) {
   const date = new Date(value);
@@ -55,8 +56,11 @@ function normalizeCosCleanupTask(record, options = {}) {
   const statusValid = COS_CLEANUP_STATUSES.has(status);
   const ownershipValid = identity.valid && projectId && identity.keyProjectId === projectId;
   const normalizedStatus = statusValid ? status : "MANUAL_REQUIRED";
-  const claimActive = normalizedStatus === "CLAIMED" && (options.preserveClaimed === true
-    || ACTIVE_COS_CLEANUPS.has(record.id));
+  const now = cleanupNow(options.now);
+  const claimToken = SAFE_CLAIM_TOKEN.test(String(record.claimToken || "")) ? record.claimToken : null;
+  const claimExpiresAt = isoTime(record.claimExpiresAt);
+  const claimActive = normalizedStatus === "CLAIMED" && claimToken && claimExpiresAt
+    && new Date(claimExpiresAt) > now;
   const attempts = Number.isSafeInteger(Number(record.attempts)) && Number(record.attempts) >= 0
     ? Math.min(Number(record.attempts), MAX_COS_CLEANUP_ATTEMPTS) : 0;
   const normalized = {
@@ -73,6 +77,8 @@ function normalizeCosCleanupTask(record, options = {}) {
     safeErrorCode: typeof record.safeErrorCode === "string" && /^[A-Z][A-Z0-9_]{2,80}$/.test(record.safeErrorCode)
       ? record.safeErrorCode : !ownershipValid ? "INVALID_COS_OWNERSHIP"
         : !statusValid ? "INVALID_COS_CLEANUP_RECORD" : null,
+    claimToken: claimActive ? claimToken : null,
+    claimExpiresAt: claimActive ? claimExpiresAt : null,
     createdAt: isoTime(record.createdAt), updatedAt: isoTime(record.updatedAt), lastAttemptAt: isoTime(record.lastAttemptAt)
   };
   if (normalized.status === "RETRY_PENDING" && !normalized.nextAttemptAt) normalized.nextAttemptAt = normalized.createdAt || new Date(0).toISOString();
@@ -120,16 +126,19 @@ function cosRetryDelay(attempts, random = Math.random) {
 async function retryPendingCosCleanups(options = {}) {
   const now = cleanupNow(options.now);
   const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
-  const claimAttemptIds = [];
+  const randomToken = typeof options.randomToken === "function" ? options.randomToken
+    : () => crypto.randomBytes(24).toString("base64url");
   const claimFrom = (db) => {
     db.cosCleanupTasks = (Array.isArray(db.cosCleanupTasks) ? db.cosCleanupTasks : [])
-      .map((task) => normalizeCosCleanupTask(task)).filter(Boolean);
+      .map((task) => normalizeCosCleanupTask(task, { now })).filter(Boolean);
     const due = db.cosCleanupTasks.filter((task) => task.status === "RETRY_PENDING"
       && (!task.nextAttemptAt || new Date(task.nextAttemptAt) <= now)).slice(0, limit);
     for (const task of due) {
-      ACTIVE_COS_CLEANUPS.add(task.id);
-      claimAttemptIds.push(task.id);
+      const token = String(randomToken());
+      if (!SAFE_CLAIM_TOKEN.test(token)) throw new Error("COS cleanup claim token is invalid");
       task.status = "CLAIMED";
+      task.claimToken = token;
+      task.claimExpiresAt = new Date(now.valueOf() + COS_CLEANUP_CLAIM_MS).toISOString();
       task.updatedAt = now.toISOString();
     }
     return due;
@@ -138,18 +147,22 @@ async function retryPendingCosCleanups(options = {}) {
   const db = options.db;
   if (!durable && (!db || typeof db !== "object")) throw new Error("COS cleanup database is required");
   let claimed;
-  try {
-    claimed = durable ? options.transaction(claimFrom) : claimFrom(db);
-  } catch (error) {
-    for (const taskId of claimAttemptIds) ACTIVE_COS_CLEANUPS.delete(taskId);
-    throw error;
-  }
+  claimed = durable ? options.transaction(claimFrom) : claimFrom(db);
   const update = (task, mutate) => {
-    if (!durable) return mutate(task);
+    if (!durable) {
+      const current = (db.cosCleanupTasks || []).find((item) => item.id === task.id);
+      if (!current || current.status !== "CLAIMED" || current.claimToken !== task.claimToken) return false;
+      mutate(current);
+      current.claimToken = null;
+      current.claimExpiresAt = null;
+      return true;
+    }
     return options.transaction((currentDb) => {
       const current = (currentDb.cosCleanupTasks || []).find((item) => item.id === task.id);
-      if (!current || current.status !== "CLAIMED") return false;
+      if (!current || current.status !== "CLAIMED" || current.claimToken !== task.claimToken) return false;
       mutate(current);
+      current.claimToken = null;
+      current.claimExpiresAt = null;
       return true;
     });
   };
@@ -164,40 +177,38 @@ async function retryPendingCosCleanups(options = {}) {
         storageBucket: task.bucket, storageRegion: task.region, storageObjectKey: task.objectKey,
         contentHash: task.contentHash
       });
-      update(task, (current) => {
+      const completed = update(task, (current) => {
         current.status = "DELETED"; current.safeErrorCode = null; current.nextAttemptAt = null;
         current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
       });
-      summary.deleted += 1;
+      if (completed !== false) summary.deleted += 1;
     } catch (error) {
       if (Number(error?.statusCode) === 404 || ["NoSuchKey", "NotFound"].includes(error?.code)) {
-        update(task, (current) => {
+        const completed = update(task, (current) => {
           current.status = "DELETED"; current.safeErrorCode = null; current.nextAttemptAt = null;
           current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
         });
-        summary.deleted += 1;
-        ACTIVE_COS_CLEANUPS.delete(task.id);
+        if (completed !== false) summary.deleted += 1;
         continue;
       }
       task.attempts += 1;
       if (error?.retryable === false || task.attempts >= task.maxAttempts) {
-        update(task, (current) => {
+        const completed = update(task, (current) => {
           current.attempts = task.attempts; current.status = "MANUAL_REQUIRED"; current.nextAttemptAt = null;
           current.safeErrorCode = error?.retryable === false ? "COS_DELETE_REJECTED" : "COS_DELETE_UNAVAILABLE";
           current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
         });
-        summary.exhausted += 1;
+        if (completed !== false) summary.exhausted += 1;
       } else {
         const nextAttemptAt = new Date(now.valueOf() + cosRetryDelay(task.attempts, options.random)).toISOString();
-        update(task, (current) => {
+        const completed = update(task, (current) => {
           current.attempts = task.attempts; current.status = "RETRY_PENDING"; current.nextAttemptAt = nextAttemptAt;
           current.safeErrorCode = "COS_DELETE_UNAVAILABLE";
           current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
         });
-        summary.retried += 1;
+        if (completed !== false) summary.retried += 1;
       }
     }
-    ACTIVE_COS_CLEANUPS.delete(task.id);
   }
   return summary;
 }
