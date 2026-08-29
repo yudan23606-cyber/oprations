@@ -96,6 +96,26 @@ test("supplier video is streamed, validated, uploaded privately and HEAD-verifie
   assert.equal(JSON.stringify(result).includes(h.dataDir), false);
 });
 
+test("validated deterministic storage intent is committed before any COS lookup or upload", async () => {
+  const h = harness();
+  let prepared;
+  const stored = await h.storage.storeSupplierVideo(transferInput({
+    beforeUpload: async (intent) => {
+      prepared = intent;
+      assert.equal(h.uploads, 0);
+      assert.equal(h.heads, 0);
+    }
+  }));
+  assert.deepEqual(prepared, stored);
+
+  const blocked = harness();
+  await assert.rejects(blocked.storage.storeSupplierVideo(transferInput({
+    beforeUpload: async () => { throw new Error("intent commit interrupted"); }
+  })), /transfer|unavailable/i);
+  assert.equal(blocked.uploads, 0);
+  assert.equal(blocked.heads, 0);
+});
+
 test("a matching deterministic COS object is reused without uploading", async () => {
   const h = harness();
   const first = await h.storage.storeSupplierVideo(transferInput());

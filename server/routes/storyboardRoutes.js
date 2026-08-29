@@ -1475,6 +1475,20 @@ function effectiveSeedanceModel(db, scope) {
   return model;
 }
 
+function validateVideoGenerationMaterials(db, videoProject, board, shot, version, now) {
+  validateBindings(db, videoProject, version.characterBindings, now);
+  const candidates = collection(db, "assetCandidates").filter((item) => item.videoProjectId === videoProject.id
+    && item.storyboardId === board.id && item.shotId === shot.id && item.shotVersionId === version.id);
+  const confirmations = collection(db, "assetConfirmations").filter((item) => item.videoProjectId === videoProject.id
+    && item.storyboardId === board.id && item.shotId === shot.id && item.shotVersionId === version.id);
+  if (candidates.some(blockingValue) || confirmations.some(blockingValue)) {
+    throw routeError("Asset candidate needs validation or reconfirmation", 409);
+  }
+  const confirmed = confirmations.filter((item) => item.status === "confirmed");
+  if (confirmed.length > 1) throw routeError("A shot has multiple confirmed assets", 409);
+  if (confirmed.length === 1) validateConfirmedAsset(db, videoProject, board, shot, version, confirmed[0], now);
+}
+
 function videoGenerationReadiness(db, videoProject, shot, user, dependencies) {
   const result = { ready: false, model: "Seedance 2.0" };
   if (dependencies.videoGenerationReady !== true) return result;
@@ -1490,15 +1504,7 @@ function videoGenerationReadiness(db, videoProject, shot, user, dependencies) {
     if (version?.visualType !== "ai_video") return result;
     effectiveSeedanceModel(db, { videoProject, board, shot, version });
     const now = new Date().toISOString();
-    validateBindings(db, videoProject, version.characterBindings, now);
-    const confirmations = collection(db, "assetConfirmations").filter((item) => item.projectId === videoProject.projectId
-      && item.videoProjectId === videoProject.id && item.shotId === shot.id
-      && item.shotVersionId === version.id && item.status === "confirmed");
-    for (const confirmation of confirmations) {
-      const asset = collection(db, "assets").find((item) => item.id === confirmation.assetId
-        && item.projectId === videoProject.projectId && isEnabledStatus(item.status));
-      if (!asset) return result;
-    }
+    validateVideoGenerationMaterials(db, videoProject, board, shot, version, now);
     return { ready: true, model: "Seedance 2.0" };
   } catch {
     return result;
@@ -1759,6 +1765,8 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
       const scope = currentVideoScope(nextDb, projectId, queueVideo[2], queueVideo[3], body, true);
       const actor = liveOperator(nextDb, user, scope.videoProject);
       const model = effectiveSeedanceModel(nextDb, scope);
+      validateVideoGenerationMaterials(nextDb, scope.videoProject, scope.board, scope.shot, scope.version,
+        new Date().toISOString());
       return queueShotVideoGeneration(nextDb, shotGenerationInput(nextDb, scope, actor, model), actor);
     });
     db = readDatabase();

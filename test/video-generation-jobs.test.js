@@ -506,6 +506,68 @@ test("transient orphan deletion failure remains durable and restart recovery del
   assert.equal(db.assets.some((item) => item.sourceType === "generated_video"), false);
 });
 
+test("a committed transfer intent survives upload interruption and cancellation cleans it without supplier access", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-expired", nextPollAt: NOW
+  });
+  const record = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"f".repeat(64)}.mp4`,
+    contentHash: "f".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/once.mp4" })
+  }, { videoStorage: {
+    storeSupplierVideo: async (request) => {
+      await request.beforeUpload(record);
+      throw Object.assign(new Error("worker interrupted after put"), { statusCode: 503 });
+    }
+  } })), /interrupted/i);
+  assert.equal(db.videoGenerationTasks[0].transferStorageIntent.objectKey, record.objectKey);
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "CANCEL_REQUESTED", cancelOriginStatus: "TRANSFERRING", cancelRequestedAt: NOW,
+    nextPollAt: NOW, leaseToken: null, leaseExpiresAt: null
+  });
+  normalizeDatabase(db);
+  let supplierCalls = 0;
+  let deleted;
+  const recovered = await recoverDueVideoGenerationTasks(deps(db, {
+    getTask: async () => { supplierCalls += 1; throw new Error("supplier URL expired"); }
+  }, { videoStorage: {
+    deleteObject: async (identity) => { deleted = identity; return { deleted: true }; }
+  } }));
+  assert.equal(recovered, 1);
+  assert.equal(supplierCalls, 0);
+  assert.equal(deleted.objectKey, record.objectKey);
+  assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
+  assert.equal(db.assets.some((item) => item.sourceType === "generated_video"), false);
+});
+
+test("restart HEAD-reuses a committed transfer intent and links without an expired supplier URL", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const record = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"1".repeat(64)}.mp4`,
+    contentHash: "1".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-expired", transferStorageIntent: record,
+    nextPollAt: NOW, leaseToken: null, leaseExpiresAt: null
+  });
+  normalizeDatabase(db);
+  let supplierCalls = 0;
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => { supplierCalls += 1; throw new Error("supplier URL expired"); }
+  }, { videoStorage: { verifyStoredVideo: async () => true } }));
+  assert.equal(result.status, "SUCCEEDED");
+  assert.equal(supplierCalls, 0);
+  assert.equal(db.shotVersions[0].generatedVideoAssetId != null, true);
+  assert.equal(db.videoGenerationTasks[0].transferStorageIntent, undefined);
+});
+
 test("supplier id survives a transactional cancellation race so recovery cannot double-submit", async () => {
   const db = fixture();
   const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });

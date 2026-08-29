@@ -342,7 +342,7 @@ const VIDEO_TASK_COPY_FIELDS = Object.freeze([
   "modelId", "provider", "actorId", "controlledInput", "controlledInputHash", "idempotencyKey",
   "characterSnapshots", "assetSnapshots", "providerTaskId", "resultAssetId", "storageProvider",
   "storageBucket", "storageRegion", "storageObjectKey", "contentHash", "contentType", "contentLength",
-  "durationSeconds", "cancelOriginStatus", "cancellationStorage"
+  "durationSeconds", "cancelOriginStatus", "cancellationStorage", "transferStorageIntent"
 ]);
 const TERMINAL_VIDEO_TASK_STATUSES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
 const VIDEO_TASK_SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
@@ -391,8 +391,7 @@ function validVideoTaskStructure(record, status) {
     && (typeof record.providerTaskId !== "string" || !VIDEO_TASK_SAFE_ID.test(record.providerTaskId))) return false;
   if (record.providerTaskId != null
     && (typeof record.providerTaskId !== "string" || !VIDEO_TASK_SAFE_ID.test(record.providerTaskId))) return false;
-  if (record.cancellationStorage != null) {
-    const storage = record.cancellationStorage;
+  for (const storage of [record.cancellationStorage, record.transferStorageIntent].filter((item) => item != null)) {
     const expectedPrefix = `projects/${record.projectId}/videos/${record.videoProjectId}/shots/${record.shotId}/versions/${record.shotVersionId}/`;
     if (!storage || typeof storage !== "object" || Array.isArray(storage)
       || !VIDEO_TASK_SAFE_ID.test(storage.bucket || "") || !VIDEO_TASK_SAFE_ID.test(storage.region || "")

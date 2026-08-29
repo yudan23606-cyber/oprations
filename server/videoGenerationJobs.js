@@ -482,12 +482,30 @@ async function transferSucceededVideo(task, temporaryVideoUrl, dependencies) {
     videoProjectId: task.videoProjectId,
     shotId: task.shotId,
     shotVersionId: task.shotVersionId,
-    expectedDurationSeconds: task.controlledInput.durationSeconds
+    expectedDurationSeconds: task.controlledInput.durationSeconds,
+    beforeUpload: (intent) => persistTransferIntent(task, dependencies, intent)
   }));
   const afterUpload = dependencies.readDatabase().videoGenerationTasks?.find((item) => item.id === task.id);
   if (afterUpload?.status === "CANCEL_REQUESTED") {
     return cleanupCancellationObject(task, dependencies, storedVideo);
   }
+  return commitStoredVideo(task, storedVideo, dependencies);
+}
+
+function persistTransferIntent(task, dependencies, intent) {
+  const normalized = storageRecord(intent);
+  return transact(dependencies, (db) => {
+    const stored = leasedTask(db, task.id, task.leaseToken);
+    if (!["TRANSFERRING", "CANCEL_REQUESTED"].includes(stored.status)) {
+      throw fail("Video generation task transfer state changed");
+    }
+    stored.transferStorageIntent = normalized;
+    stored.updatedAt = clock(dependencies).toISOString();
+    return structuredClone(normalized);
+  });
+}
+
+function commitStoredVideo(task, storedVideo, dependencies) {
   return release(task, dependencies, (stored, db) => {
     let asset = (db.assets || []).find((item) => item.projectId === stored.projectId
       && item.videoProjectId === stored.videoProjectId && item.shotId === stored.shotId
@@ -521,12 +539,21 @@ async function transferSucceededVideo(task, temporaryVideoUrl, dependencies) {
     stored.contentType = storedVideo.contentType;
     stored.contentLength = storedVideo.contentLength;
     stored.durationSeconds = storedVideo.durationSeconds;
+    delete stored.transferStorageIntent;
     stored.status = "SUCCEEDED";
     stored.safeErrorCode = null;
     stored.safeErrorMessage = null;
     stored.completedAt = clock(dependencies).toISOString();
     stored.nextPollAt = null;
   });
+}
+
+async function reuseTransferIntent(task, dependencies) {
+  if (task.status !== "TRANSFERRING" || !task.transferStorageIntent
+    || typeof dependencies.videoStorage?.verifyStoredVideo !== "function") return null;
+  const intent = storageRecord(task.transferStorageIntent);
+  if (!(await dependencies.videoStorage.verifyStoredVideo(intent))) return null;
+  return commitStoredVideo(task, intent, dependencies);
 }
 
 async function reuseExistingAsset(task, dependencies) {
@@ -625,6 +652,9 @@ async function cleanupCancellationObject(task, dependencies, uploadedRecord = nu
     const stored = leasedTask(db, task.id, task.leaseToken);
     if (stored.status !== "CANCEL_REQUESTED") throw fail("Video generation task cancellation state changed");
     if (uploadedRecord) stored.cancellationStorage = storageRecord(uploadedRecord);
+    else if (!stored.cancellationStorage && stored.transferStorageIntent) {
+      stored.cancellationStorage = storageRecord(stored.transferStorageIntent);
+    }
     if (!stored.cancellationStorage) throw fail("Cancelled video cleanup identity is unavailable");
     stored.updatedAt = clock(dependencies).toISOString();
     return structuredClone(stored.cancellationStorage);
@@ -658,7 +688,7 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   const stopLeaseHeartbeat = startLeaseHeartbeat(task, dependencies);
   try {
     if (task.status === "CANCEL_REQUESTED") {
-      if (task.cancellationStorage) return cleanupCancellationObject(task, dependencies);
+      if (task.cancellationStorage || task.transferStorageIntent) return cleanupCancellationObject(task, dependencies);
       if (!task.providerTaskId) return closeCancellation(task, dependencies);
       if (task.cancelOriginStatus === "TRANSFERRING" && typeof dependencies.provider.getTask === "function") {
         try {
@@ -671,7 +701,8 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
               supplierUrl: result.temporaryVideoUrl,
               projectId: task.projectId, videoProjectId: task.videoProjectId,
               shotId: task.shotId, shotVersionId: task.shotVersionId,
-              expectedDurationSeconds: task.controlledInput.durationSeconds
+              expectedDurationSeconds: task.controlledInput.durationSeconds,
+              beforeUpload: (intent) => persistTransferIntent(task, dependencies, intent)
             }));
             return cleanupCancellationObject(task, dependencies, storedVideo);
           }
@@ -732,6 +763,8 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
       return committed.task;
     }
     if (task.status === "TRANSFERRING" && !dependencies.videoStorage) return release(task, dependencies, () => {});
+    const reusedIntent = await reuseTransferIntent(task, dependencies);
+    if (reusedIntent) return reusedIntent;
     const reused = await reuseExistingAsset(task, dependencies);
     if (reused) return reused;
     if (typeof dependencies.provider.getTask !== "function") throw fail("Video generation provider is invalid", 500);

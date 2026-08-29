@@ -5,6 +5,7 @@ const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { createTempDataDir } = require("./helpers/temp-db");
+const { discoverAssetCandidates, confirmAssetCandidate } = require("../server/storyboardAssets");
 
 const {
   cancelShotVideoGeneration,
@@ -213,13 +214,45 @@ test("storyboard readiness is server-authoritative and independent per current s
 
   const split = await startApi(t, { seedMutator: (db) => {
     db.shots.push({ id: "shot-b", videoProjectId: "video-a", storyboardId: "board-a", currentVersionId: "version-b", sequence: 2, status: "ACTIVE" });
-    db.shotVersions.push({ id: "version-b", shotId: "shot-b", version: 1, visualType: "ai_video", durationSeconds: 5, scene: "A second gallery", action: "A visitor looks at an exhibit", camera: { movement: "static" }, characterBindings: [] });
-    db.assets.push({ id: "reference-b", projectId: "project-a", status: "inactive", version: 1, contentHash: "reference-b-hash" });
-    db.assetConfirmations.push({ id: "confirmation-b", projectId: "project-a", videoProjectId: "video-a", shotId: "shot-b", shotVersionId: "version-b", assetId: "reference-b", status: "confirmed" });
+    db.characters.push({ id: "character-b", projectId: "project-a", ownerAccountId: "account-a", status: "inactive", currentPromptVersionId: "prompt-b" });
+    db.characterPromptVersions.push({ id: "prompt-b", characterId: "character-b", version: 1, prompt: "private" });
+    db.shotVersions.push({ id: "version-b", shotId: "shot-b", version: 1, visualType: "ai_video", durationSeconds: 5, scene: "A second gallery", action: "A visitor looks at an exhibit", camera: { movement: "static" }, characterBindings: [{ role: "primary", characterId: "character-b", promptVersionId: "prompt-b", accessSource: "owned", grantId: null }] });
   } });
   const independentlyReady = await call(split.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
   assert.equal(independentlyReady.body.item.shots.find((shot) => shot.id === "shot-a").videoGeneration.ready, true);
   assert.equal(independentlyReady.body.item.shots.find((shot) => shot.id === "shot-b").videoGeneration.ready, false);
+});
+
+test("per-shot readiness reuses full confirmed candidate identity and authorization validation", async (t) => {
+  const withConfirmedReference = (db) => {
+    db.assets = [{
+      id: "reference-current", projectId: "project-a", title: "Portrait museum reference",
+      status: "active", assetSource: "project_asset", assetType: "image", version: 1,
+      aspectRatio: "9:16", width: 1080, height: 1920, capabilities: ["ai_video"], usageRight: "internal"
+    }];
+    db.assetCandidates = [];
+    db.assetConfirmations = [];
+    const [candidate] = discoverAssetCandidates(db, { projectId: "project-a", videoProjectId: "video-a" }, "shot-a", new Date().toISOString());
+    confirmAssetCandidate(db, { projectId: "project-a", videoProjectId: "video-a" }, "shot-a", candidate.id, "version-a", { id: "operator" });
+  };
+  const cases = [
+    ["asset version", (db) => { db.assets[0].version = 2; }],
+    ["candidate authorization", (db) => { db.assetCandidates[0].status = "superseded"; }],
+    ["source identity", (db) => { db.assetConfirmations[0].assetSource = "account_asset"; }],
+    ["unique confirmation", (db) => { db.assetConfirmations.push({ ...db.assetConfirmations[0], id: "duplicate-confirmation" }); }]
+  ];
+  const valid = await startApi(t, { seedMutator: withConfirmedReference });
+  const validResponse = await call(valid.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.equal(validResponse.body.item.shots[0].videoGeneration.ready, true, JSON.stringify(validResponse.body));
+  for (const [name, mutate] of cases) await t.test(name, async (st) => {
+    const server = await startApi(st, { seedMutator: (db) => { withConfirmedReference(db); mutate(db); } });
+    const response = await call(server.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+    assert.equal(response.body.item.shots[0].videoGeneration.ready, false, JSON.stringify(response.body));
+    const queued = await call(server.baseUrl, "POST", "/api/projects/project-a/video-projects/video-a/shots/shot-a/video-tasks", "operator-token", {
+      accountId: "account-a", expectedRevision: 4, expectedShotVersionId: "version-a"
+    });
+    assert.equal(queued.status, 409, `${name}: ${JSON.stringify(queued.body)}`);
+  });
 });
 
 test("cancel and regenerate require exact live ownership and immutable version tokens", async (t) => {

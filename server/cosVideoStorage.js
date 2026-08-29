@@ -280,6 +280,14 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
         throw storageError("MEDIA_DURATION_INVALID", "Supplier video duration is invalid");
       }
       const objectKey = `projects/${ids.projectId}/videos/${ids.videoProjectId}/shots/${ids.shotId}/versions/${ids.shotVersionId}/${contentHash}.mp4`;
+      const storageIntent = {
+        bucket, region, objectKey, contentHash, contentType: "video/mp4",
+        contentLength: length, durationSeconds
+      };
+      if (input.beforeUpload !== undefined) {
+        if (typeof input.beforeUpload !== "function") throw storageError("STORAGE_INPUT_INVALID", "beforeUpload is invalid");
+        await input.beforeUpload(structuredClone(storageIntent));
+      }
       if (!(await verifiedHead(objectKey, length, contentHash))) {
         await sdkCall(cosClient, "putObject", {
           Bucket: bucket, Region: region, Key: objectKey, ACL: "private", ContentType: "video/mp4",
@@ -289,7 +297,7 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
           throw storageError("COS_HEAD_MISMATCH", "COS object verification failed", true);
         }
       }
-      return { bucket, region, objectKey, contentHash, contentType: "video/mp4", contentLength: length, durationSeconds };
+      return storageIntent;
     } catch (error) {
       if (error?.name === "AbortError") throw storageError("SUPPLIER_TIMEOUT", "Supplier video transfer timed out", true);
       if (typeof error?.code === "string" && /^(?:SUPPLIER|MEDIA|COS|STORAGE|VIDEO_TRANSFER)_[A-Z0-9_]{2,80}$/.test(error.code)) throw error;
