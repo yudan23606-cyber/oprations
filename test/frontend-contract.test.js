@@ -93,7 +93,8 @@ test("active Seedance shots expose an explicit status refresh callback", async (
 
 test("storyboard video controls use server readiness rather than the public model catalog", () => {
   const detailSource = read("src/views/videoProjectDetail.js");
-  assert.match(detailSource, /storyboard\?\.videoGeneration\?\.ready === true/);
+  const timelineSource = read("src/views/storyboardTimeline.js");
+  assert.match(timelineSource, /shot\?\.videoGeneration\?\.ready === true/);
   assert.doesNotMatch(detailSource, /videoConfigured:\s*seedanceModels\.length\s*>\s*0/);
 });
 

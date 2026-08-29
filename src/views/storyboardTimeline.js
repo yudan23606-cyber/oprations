@@ -42,13 +42,14 @@ export function shotVideoControlsMarkup(shot, options = {}) {
   const version = shot?.currentVersion || {};
   if (version.visualType !== "ai_video") return "";
   const task = shot.videoTask || null;
+  const shotReady = shot?.videoGeneration?.ready === true;
   const writable = options.canOperate === true && options.currentRevision !== false
-    && options.videoConfigured !== false && options.authorizationValid !== false
+    && shotReady && options.authorizationValid !== false
     && shot.status !== "AUTHORIZATION_REQUIRED"
     && !["needs_reconfirmation", "needs_validation"].includes(String(shot.assetConfirmationStatus || "").toLowerCase());
   const disabled = writable ? "" : " disabled";
   const status = task?.status || "NOT_STARTED";
-  const model = task?.model || options.modelName || "Seedance 2.0";
+  const model = task?.model || shot.videoGeneration?.model || options.modelName || "Seedance 2.0";
   const progress = Math.max(0, Math.min(100, Number(task?.progress) || 0));
   const error = task?.safeError?.message || "";
   let actions = "";

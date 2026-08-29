@@ -278,6 +278,9 @@ test("signing expiry is bounded and deletion errors are safely classified", asyn
     assert.equal(error.message.includes("secret"), false);
     return true;
   });
+
+  const missing = harness({ deleteError: Object.assign(new Error("missing"), { statusCode: 404, code: "NoSuchKey" }) });
+  assert.deepEqual(await missing.storage.deleteObject(asset), { deleted: true });
 });
 
 test("sign, verify and delete share strict configured COS asset identity parsing", async () => {

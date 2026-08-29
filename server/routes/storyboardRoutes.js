@@ -176,6 +176,7 @@ function cancelShotVideoGeneration(db, taskId, scope, nowValue = new Date().toIS
   if (!task) throw routeError("Video task not found", 404);
   if (["CANCEL_REQUESTED", "CANCELLED"].includes(task.status)) return task;
   if (["SUCCEEDED", "FAILED"].includes(task.status)) throw routeError("Video task is already completed", 409);
+  task.cancelOriginStatus ||= task.status;
   task.status = "CANCEL_REQUESTED";
   task.cancelRequestedAt ||= nowValue;
   task.nextPollAt = nowValue;
@@ -288,7 +289,7 @@ function consumerFactSourceDtos(db, projectId) {
     .map((item) => pick(item, ["id", "title", "name", "label"]));
 }
 
-function storyboardDto(db, videoProject, videoGeneration = null) {
+function storyboardDto(db, videoProject, readinessForShot = null) {
   const board = collection(db, "storyboards")
     .find((item) => item.id === videoProject.storyboardId && item.videoProjectId === videoProject.id);
   if (!board) throw routeError("Storyboard not found", 404);
@@ -300,10 +301,13 @@ function storyboardDto(db, videoProject, videoGeneration = null) {
     .map((review) => pick(review, REVIEW_FIELDS));
   return structuredClone({
     ...pick(board, ["id", "videoProjectId", "scriptVersionId", "revision", "createdBy", "createdAt", "updatedBy", "updatedAt"]),
-    shots: shots.map((shot) => shotDto(db, shot)),
+    shots: shots.map((shot) => {
+      const item = shotDto(db, shot);
+      if (readinessForShot) item.videoGeneration = readinessForShot(shot);
+      return item;
+    }),
     reviews,
-    consumerFactSources: consumerFactSourceDtos(db, videoProject.projectId),
-    ...(videoGeneration ? { videoGeneration } : {})
+    consumerFactSources: consumerFactSourceDtos(db, videoProject.projectId)
   });
 }
 
@@ -1471,7 +1475,7 @@ function effectiveSeedanceModel(db, scope) {
   return model;
 }
 
-function videoGenerationReadiness(db, videoProject, user, dependencies) {
+function videoGenerationReadiness(db, videoProject, shot, user, dependencies) {
   const result = { ready: false, model: "Seedance 2.0" };
   if (dependencies.videoGenerationReady !== true) return result;
   try {
@@ -1479,19 +1483,22 @@ function videoGenerationReadiness(db, videoProject, user, dependencies) {
     const board = collection(db, "storyboards").find((item) => item.id === videoProject.storyboardId
       && item.videoProjectId === videoProject.id);
     if (!board) return result;
-    const shots = collection(db, "shots").filter((item) => item.storyboardId === board.id
-      && item.videoProjectId === videoProject.id && item.status !== "INACTIVE");
-    const aiVersions = shots.map((shot) => ({
-      shot,
-      version: collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
-        && item.shotId === shot.id)
-    })).filter(({ version }) => version?.visualType === "ai_video");
-    if (!aiVersions.length) return result;
-    effectiveSeedanceModel(db, {
-      videoProject, board, shot: aiVersions[0].shot, version: aiVersions[0].version
-    });
+    if (!shot || shot.storyboardId !== board.id || shot.videoProjectId !== videoProject.id
+      || shot.status === "INACTIVE") return result;
+    const version = collection(db, "shotVersions").find((item) => item.id === shot.currentVersionId
+      && item.shotId === shot.id);
+    if (version?.visualType !== "ai_video") return result;
+    effectiveSeedanceModel(db, { videoProject, board, shot, version });
     const now = new Date().toISOString();
-    for (const { version } of aiVersions) validateBindings(db, videoProject, version.characterBindings, now);
+    validateBindings(db, videoProject, version.characterBindings, now);
+    const confirmations = collection(db, "assetConfirmations").filter((item) => item.projectId === videoProject.projectId
+      && item.videoProjectId === videoProject.id && item.shotId === shot.id
+      && item.shotVersionId === version.id && item.status === "confirmed");
+    for (const confirmation of confirmations) {
+      const asset = collection(db, "assets").find((item) => item.id === confirmation.assetId
+        && item.projectId === videoProject.projectId && isEnabledStatus(item.status));
+      if (!asset) return result;
+    }
     return { ready: true, model: "Seedance 2.0" };
   } catch {
     return result;
@@ -1661,9 +1668,8 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
   const boardRead = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects\/([^/]+)\/storyboard$/);
   if (boardRead && req.method === "GET") {
     const videoProject = rawVideoProject(db, projectId, boardRead[2]);
-    sendJson(res, 200, { item: storyboardDto(
-      db, videoProject, videoGenerationReadiness(db, videoProject, user, dependencies)
-    ) }, cors);
+    sendJson(res, 200, { item: storyboardDto(db, videoProject,
+      (shot) => videoGenerationReadiness(db, videoProject, shot, user, dependencies)) }, cors);
     return true;
   }
 

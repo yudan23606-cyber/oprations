@@ -440,6 +440,72 @@ test("recovery includes due durable cancel requests", async () => {
   assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
 });
 
+test("cancellation during deferred COS upload persists identity, deletes the object and never links an asset", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "TRANSFERRING", providerTaskId: "supplier-uploading", nextPollAt: NOW
+  });
+  const record = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"d".repeat(64)}.mp4`,
+    contentHash: "d".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  const deleted = [];
+  const result = await processVideoGenerationTask(task.id, deps(db, {
+    getTask: async () => ({ status: "SUCCEEDED", temporaryVideoUrl: "https://supplier.example/fresh.mp4" })
+  }, { videoStorage: {
+    storeSupplierVideo: async () => {
+      Object.assign(db.videoGenerationTasks[0], {
+        status: "CANCEL_REQUESTED", cancelOriginStatus: "TRANSFERRING", cancelRequestedAt: NOW
+      });
+      return record;
+    },
+    deleteObject: async (identity) => { deleted.push(identity); return { deleted: true }; }
+  } }));
+  assert.equal(result.status, "CANCELLED");
+  assert.equal(deleted.length, 1);
+  assert.equal(deleted[0].objectKey, record.objectKey);
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+  assert.equal(db.assets.some((item) => item.sourceType === "generated_video"), false);
+  assert.equal(JSON.stringify(result).includes(record.objectKey), false);
+});
+
+test("transient orphan deletion failure remains durable and restart recovery deletes before cancellation closes", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  const record = {
+    bucket: "private-125", region: "ap-guangzhou",
+    objectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/shot-v1/${"e".repeat(64)}.mp4`,
+    contentHash: "e".repeat(64), contentType: "video/mp4", contentLength: 48, durationSeconds: 5
+  };
+  Object.assign(db.videoGenerationTasks[0], {
+    status: "CANCEL_REQUESTED", providerTaskId: "supplier-finished", cancelOriginStatus: "TRANSFERRING",
+    cancelRequestedAt: NOW, cancellationStorage: record, nextPollAt: NOW
+  });
+  const retryable = Object.assign(new Error("raw COS delete failure"), { code: "COS_DELETE_UNAVAILABLE", retryable: true });
+  const first = await processVideoGenerationTask(task.id, deps(db, {}, {
+    videoStorage: { deleteObject: async () => { throw retryable; } }
+  }));
+  assert.equal(first.status, "CANCEL_REQUESTED");
+  assert.equal(db.videoGenerationTasks[0].cancellationStorage.objectKey, record.objectKey);
+  assert.equal(db.videoGenerationTasks[0].completedAt, null);
+  assert.equal(JSON.stringify(first).includes(record.objectKey), false);
+
+  normalizeDatabase(db);
+  assert.equal(db.videoGenerationTasks[0].cancellationStorage.objectKey, record.objectKey);
+  db.videoGenerationTasks[0].nextPollAt = NOW;
+  let deletes = 0;
+  const recovered = await recoverDueVideoGenerationTasks(deps(db, {}, {
+    videoStorage: { deleteObject: async () => { deletes += 1; return { deleted: true }; } }
+  }));
+  assert.equal(recovered, 1);
+  assert.equal(deletes, 1);
+  assert.equal(db.videoGenerationTasks[0].status, "CANCELLED");
+  assert.equal(db.shotVersions[0].generatedVideoAssetId, undefined);
+  assert.equal(db.assets.some((item) => item.sourceType === "generated_video"), false);
+});
+
 test("supplier id survives a transactional cancellation race so recovery cannot double-submit", async () => {
   const db = fixture();
   const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });

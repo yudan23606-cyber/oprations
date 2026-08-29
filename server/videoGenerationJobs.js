@@ -37,6 +37,7 @@ const SAFE_FAILURE_MESSAGES = Object.freeze({
   COS_UPLOAD_UNAVAILABLE: "Generated video storage is temporarily unavailable.",
   COS_HEAD_UNAVAILABLE: "Generated video storage is temporarily unavailable.",
   COS_HEAD_MISMATCH: "Generated video storage verification failed.",
+  COS_DELETE_UNAVAILABLE: "Generated video cleanup is temporarily unavailable.",
   MEDIA_TYPE_INVALID: "Generated video media validation failed.",
   MEDIA_TOO_LARGE: "Generated video media validation failed.",
   MEDIA_LENGTH_MISMATCH: "Generated video media validation failed.",
@@ -483,6 +484,10 @@ async function transferSucceededVideo(task, temporaryVideoUrl, dependencies) {
     shotVersionId: task.shotVersionId,
     expectedDurationSeconds: task.controlledInput.durationSeconds
   }));
+  const afterUpload = dependencies.readDatabase().videoGenerationTasks?.find((item) => item.id === task.id);
+  if (afterUpload?.status === "CANCEL_REQUESTED") {
+    return cleanupCancellationObject(task, dependencies, storedVideo);
+  }
   return release(task, dependencies, (stored, db) => {
     let asset = (db.assets || []).find((item) => item.projectId === stored.projectId
       && item.videoProjectId === stored.videoProjectId && item.shotId === stored.shotId
@@ -600,12 +605,12 @@ function closeCancellation(task, dependencies) {
   });
 }
 
-function retryCancellation(task, dependencies) {
+function retryCancellation(task, dependencies, code = "PROVIDER_UNAVAILABLE") {
   return transact(dependencies, (db) => {
     const stored = leasedTask(db, task.id, task.leaseToken);
     if (stored.status !== "CANCEL_REQUESTED") throw fail("Video generation task cancellation state changed");
-    stored.safeErrorCode = "PROVIDER_UNAVAILABLE";
-    stored.safeErrorMessage = SAFE_FAILURE_MESSAGES.PROVIDER_UNAVAILABLE;
+    stored.safeErrorCode = code;
+    stored.safeErrorMessage = SAFE_FAILURE_MESSAGES[code] || SAFE_FAILURE_MESSAGES.PROVIDER_UNAVAILABLE;
     stored.attemptCount = (Number(stored.attemptCount) || 0) + 1;
     stored.nextPollAt = new Date(clock(dependencies).valueOf() + pollDelay(stored, dependencies)).toISOString();
     stored.leaseToken = null;
@@ -613,6 +618,26 @@ function retryCancellation(task, dependencies) {
     stored.updatedAt = clock(dependencies).toISOString();
     return safeTask(stored);
   });
+}
+
+async function cleanupCancellationObject(task, dependencies, uploadedRecord = null) {
+  const identity = transact(dependencies, (db) => {
+    const stored = leasedTask(db, task.id, task.leaseToken);
+    if (stored.status !== "CANCEL_REQUESTED") throw fail("Video generation task cancellation state changed");
+    if (uploadedRecord) stored.cancellationStorage = storageRecord(uploadedRecord);
+    if (!stored.cancellationStorage) throw fail("Cancelled video cleanup identity is unavailable");
+    stored.updatedAt = clock(dependencies).toISOString();
+    return structuredClone(stored.cancellationStorage);
+  });
+  if (typeof dependencies.videoStorage?.deleteObject !== "function") {
+    return retryCancellation(task, dependencies, "COS_DELETE_UNAVAILABLE");
+  }
+  try {
+    await dependencies.videoStorage.deleteObject(identity);
+  } catch {
+    return retryCancellation(task, dependencies, "COS_DELETE_UNAVAILABLE");
+  }
+  return closeCancellation(task, dependencies);
 }
 
 async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
@@ -633,7 +658,28 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   const stopLeaseHeartbeat = startLeaseHeartbeat(task, dependencies);
   try {
     if (task.status === "CANCEL_REQUESTED") {
+      if (task.cancellationStorage) return cleanupCancellationObject(task, dependencies);
       if (!task.providerTaskId) return closeCancellation(task, dependencies);
+      if (task.cancelOriginStatus === "TRANSFERRING" && typeof dependencies.provider.getTask === "function") {
+        try {
+          const result = await dependencies.provider.getTask(task.providerTaskId);
+          if (result?.status === "SUCCEEDED") {
+            if (typeof dependencies.videoStorage?.storeSupplierVideo !== "function") {
+              return retryCancellation(task, dependencies, "COS_DELETE_UNAVAILABLE");
+            }
+            const storedVideo = storageRecord(await dependencies.videoStorage.storeSupplierVideo({
+              supplierUrl: result.temporaryVideoUrl,
+              projectId: task.projectId, videoProjectId: task.videoProjectId,
+              shotId: task.shotId, shotVersionId: task.shotVersionId,
+              expectedDurationSeconds: task.controlledInput.durationSeconds
+            }));
+            return cleanupCancellationObject(task, dependencies, storedVideo);
+          }
+          if (result?.status === "CANCELLED") return closeCancellation(task, dependencies);
+        } catch {
+          return retryCancellation(task, dependencies);
+        }
+      }
       if (typeof dependencies.provider.cancelTask !== "function") return retryCancellation(task, dependencies);
       try {
         const result = await dependencies.provider.cancelTask(task.providerTaskId);

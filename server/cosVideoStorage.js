@@ -326,6 +326,9 @@ function createCosVideoStorage({ cosClient, secureRequestImpl, config = {}, medi
       await sdkCall(cosClient, "deleteObject", { Bucket: bucket, Region: region, Key: objectKey });
       return { deleted: true };
     } catch (error) {
+      if (Number(error?.statusCode) === 404 || ["NoSuchKey", "NotFound"].includes(error?.code)) {
+        return { deleted: true };
+      }
       const retryable = Number(error?.statusCode) >= 500 || ["RequestTimeout", "NetworkingError", "SlowDown"].includes(error?.code);
       throw storageError(retryable ? "COS_DELETE_UNAVAILABLE" : "COS_DELETE_REJECTED",
         retryable ? "COS deletion is temporarily unavailable" : "COS object could not be deleted", retryable);

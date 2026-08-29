@@ -190,26 +190,36 @@ test("missing Seedance/COS configuration fails safely without a fallback task", 
   assert.equal(db.videoGenerationTasks.length, 0);
 });
 
-test("storyboard readiness is server-authoritative for runtime, route, operator and current authorization", async (t) => {
+test("storyboard readiness is server-authoritative and independent per current shot", async (t) => {
   const readyServer = await startApi(t);
   const ready = await call(readyServer.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
   assert.equal(ready.status, 200, JSON.stringify(ready.body));
-  assert.deepEqual(ready.body.item.videoGeneration, { ready: true, model: "Seedance 2.0" });
+  assert.deepEqual(ready.body.item.shots[0].videoGeneration, { ready: true, model: "Seedance 2.0" });
 
   const reader = await call(readyServer.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "reader-token");
-  assert.deepEqual(reader.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+  assert.deepEqual(reader.body.item.shots[0].videoGeneration, { ready: false, model: "Seedance 2.0" });
 
   const missingRuntime = await startApi(t, { ready: false });
   const unconfigured = await call(missingRuntime.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
-  assert.deepEqual(unconfigured.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+  assert.deepEqual(unconfigured.body.item.shots[0].videoGeneration, { ready: false, model: "Seedance 2.0" });
 
   const invalidRoute = await startApi(t, { seedMutator: (db) => { db.modelRoutes[0].status = "disabled"; } });
   const unrouted = await call(invalidRoute.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
-  assert.deepEqual(unrouted.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+  assert.deepEqual(unrouted.body.item.shots[0].videoGeneration, { ready: false, model: "Seedance 2.0" });
 
   const invalidCharacter = await startApi(t, { seedMutator: (db) => { db.characters[0].status = "inactive"; } });
   const unauthorized = await call(invalidCharacter.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
-  assert.deepEqual(unauthorized.body.item.videoGeneration, { ready: false, model: "Seedance 2.0" });
+  assert.deepEqual(unauthorized.body.item.shots[0].videoGeneration, { ready: false, model: "Seedance 2.0" });
+
+  const split = await startApi(t, { seedMutator: (db) => {
+    db.shots.push({ id: "shot-b", videoProjectId: "video-a", storyboardId: "board-a", currentVersionId: "version-b", sequence: 2, status: "ACTIVE" });
+    db.shotVersions.push({ id: "version-b", shotId: "shot-b", version: 1, visualType: "ai_video", durationSeconds: 5, scene: "A second gallery", action: "A visitor looks at an exhibit", camera: { movement: "static" }, characterBindings: [] });
+    db.assets.push({ id: "reference-b", projectId: "project-a", status: "inactive", version: 1, contentHash: "reference-b-hash" });
+    db.assetConfirmations.push({ id: "confirmation-b", projectId: "project-a", videoProjectId: "video-a", shotId: "shot-b", shotVersionId: "version-b", assetId: "reference-b", status: "confirmed" });
+  } });
+  const independentlyReady = await call(split.baseUrl, "GET", "/api/projects/project-a/video-projects/video-a/storyboard", "operator-token");
+  assert.equal(independentlyReady.body.item.shots.find((shot) => shot.id === "shot-a").videoGeneration.ready, true);
+  assert.equal(independentlyReady.body.item.shots.find((shot) => shot.id === "shot-b").videoGeneration.ready, false);
 });
 
 test("cancel and regenerate require exact live ownership and immutable version tokens", async (t) => {
