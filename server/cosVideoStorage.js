@@ -352,6 +352,7 @@ function createCosVideoCleanupStorage({ cosClient, config = {} } = {}) {
   }
   const bucket = segment(config.bucket, "COS bucket");
   const region = segment(config.region, "COS region");
+  const deleteTimeoutMs = bounded(config.deleteTimeoutMs, 30_000, 10, 60_000);
   const parseStoredAsset = (asset = {}) => {
     const suppliedBucket = asset.bucket ?? asset.storageBucket;
     const suppliedRegion = asset.region ?? asset.storageRegion;
@@ -372,9 +373,32 @@ function createCosVideoCleanupStorage({ cosClient, config = {} } = {}) {
   const deleteObject = async (asset = {}) => {
     const { objectKey } = parseStoredAsset(asset);
     try {
-      await sdkCall(cosClient, "deleteObject", { Bucket: bucket, Region: region, Key: objectKey });
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        let timedOut = false;
+        let request;
+        let timer;
+        const finish = (error, result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (timedOut) return reject(storageError("COS_DELETE_TIMEOUT", "COS deletion timed out", true));
+          return error ? reject(error) : resolve(result || {});
+        };
+        request = cosClient.deleteObject({ Bucket: bucket, Region: region, Key: objectKey }, finish);
+        if (settled) return;
+        timer = setTimeout(() => {
+          timedOut = true;
+          const cancel = typeof request?.abort === "function" ? request.abort
+            : typeof request?.cancel === "function" ? request.cancel : null;
+          if (!cancel) return;
+          try { cancel.call(request); } catch {}
+        }, deleteTimeoutMs);
+        timer.unref?.();
+      });
       return { deleted: true };
     } catch (error) {
+      if (error?.code === "COS_DELETE_TIMEOUT") throw error;
       if (Number(error?.statusCode) === 404 || ["NoSuchKey", "NotFound"].includes(error?.code)) return { deleted: true };
       const retryable = Number(error?.statusCode) >= 500 || ["RequestTimeout", "NetworkingError", "SlowDown"].includes(error?.code);
       throw storageError(retryable ? "COS_DELETE_UNAVAILABLE" : "COS_DELETE_REJECTED",

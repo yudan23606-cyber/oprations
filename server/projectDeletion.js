@@ -17,7 +17,8 @@ const COS_CLEANUP_STATUSES = new Set(["RETRY_PENDING", "CLAIMED", "DELETED", "MA
 const SAFE_COS_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const COS_HASH = /^[a-f0-9]{64}$/;
 const COS_OBJECT_KEY = /^projects\/([A-Za-z0-9._-]+)\/videos\/([A-Za-z0-9._-]+)\/shots\/([A-Za-z0-9._-]+)\/versions\/([A-Za-z0-9._-]+)\/([a-f0-9]{64})\.mp4$/;
-const COS_CLEANUP_CLAIM_MS = 60_000;
+const COS_CLEANUP_CLAIM_MS = 120_000;
+const COS_CLEANUP_HEARTBEAT_MS = 30_000;
 const SAFE_CLAIM_TOKEN = /^[A-Za-z0-9_-]{16,200}$/;
 
 function isoTime(value) {
@@ -126,6 +127,11 @@ function cosRetryDelay(attempts, random = Math.random) {
 async function retryPendingCosCleanups(options = {}) {
   const now = cleanupNow(options.now);
   const limit = Math.max(1, Math.min(100, Number(options.limit) || 20));
+  const claimLeaseMs = Number.isFinite(Number(options.claimLeaseMs))
+    ? Math.max(20, Math.min(10 * 60_000, Math.floor(Number(options.claimLeaseMs)))) : COS_CLEANUP_CLAIM_MS;
+  const requestedHeartbeatMs = Number.isFinite(Number(options.heartbeatIntervalMs))
+    ? Math.max(5, Math.floor(Number(options.heartbeatIntervalMs))) : COS_CLEANUP_HEARTBEAT_MS;
+  const heartbeatIntervalMs = Math.min(requestedHeartbeatMs, Math.max(5, Math.floor(claimLeaseMs / 3)));
   const randomToken = typeof options.randomToken === "function" ? options.randomToken
     : () => crypto.randomBytes(24).toString("base64url");
   const claimFrom = (db) => {
@@ -138,7 +144,7 @@ async function retryPendingCosCleanups(options = {}) {
       if (!SAFE_CLAIM_TOKEN.test(token)) throw new Error("COS cleanup claim token is invalid");
       task.status = "CLAIMED";
       task.claimToken = token;
-      task.claimExpiresAt = new Date(now.valueOf() + COS_CLEANUP_CLAIM_MS).toISOString();
+      task.claimExpiresAt = new Date(now.valueOf() + claimLeaseMs).toISOString();
       task.updatedAt = now.toISOString();
     }
     return due;
@@ -169,6 +175,23 @@ async function retryPendingCosCleanups(options = {}) {
   const summary = { attempted: 0, deleted: 0, retried: 0, exhausted: 0 };
   for (const task of claimed) {
     summary.attempted += 1;
+    const renew = () => {
+      const renewedAt = cleanupNow(options.now);
+      const mutate = (currentDb) => {
+        const current = (currentDb.cosCleanupTasks || []).find((item) => item.id === task.id);
+        if (!current || current.status !== "CLAIMED" || current.claimToken !== task.claimToken) return false;
+        current.claimExpiresAt = new Date(renewedAt.valueOf() + claimLeaseMs).toISOString();
+        current.updatedAt = renewedAt.toISOString();
+        return true;
+      };
+      try {
+        return durable ? options.transaction(mutate) : mutate(db);
+      } catch {
+        return false;
+      }
+    };
+    const heartbeat = setInterval(renew, heartbeatIntervalMs);
+    heartbeat.unref?.();
     try {
       if (!options.storage || typeof options.storage.deleteObject !== "function") {
         throw Object.assign(new Error("COS deletion unavailable"), { code: "COS_DELETE_UNAVAILABLE", retryable: true });
@@ -189,25 +212,27 @@ async function retryPendingCosCleanups(options = {}) {
           current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
         });
         if (completed !== false) summary.deleted += 1;
-        continue;
-      }
-      task.attempts += 1;
-      if (error?.retryable === false || task.attempts >= task.maxAttempts) {
+      } else {
+        task.attempts += 1;
+        if (error?.retryable === false || task.attempts >= task.maxAttempts) {
         const completed = update(task, (current) => {
           current.attempts = task.attempts; current.status = "MANUAL_REQUIRED"; current.nextAttemptAt = null;
           current.safeErrorCode = error?.retryable === false ? "COS_DELETE_REJECTED" : "COS_DELETE_UNAVAILABLE";
           current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
         });
         if (completed !== false) summary.exhausted += 1;
-      } else {
-        const nextAttemptAt = new Date(now.valueOf() + cosRetryDelay(task.attempts, options.random)).toISOString();
-        const completed = update(task, (current) => {
-          current.attempts = task.attempts; current.status = "RETRY_PENDING"; current.nextAttemptAt = nextAttemptAt;
-          current.safeErrorCode = "COS_DELETE_UNAVAILABLE";
-          current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
-        });
-        if (completed !== false) summary.retried += 1;
+        } else {
+          const nextAttemptAt = new Date(now.valueOf() + cosRetryDelay(task.attempts, options.random)).toISOString();
+          const completed = update(task, (current) => {
+            current.attempts = task.attempts; current.status = "RETRY_PENDING"; current.nextAttemptAt = nextAttemptAt;
+            current.safeErrorCode = "COS_DELETE_UNAVAILABLE";
+            current.lastAttemptAt = now.toISOString(); current.updatedAt = now.toISOString();
+          });
+          if (completed !== false) summary.retried += 1;
+        }
       }
+    } finally {
+      clearInterval(heartbeat);
     }
   }
   return summary;

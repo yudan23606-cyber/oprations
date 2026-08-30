@@ -346,6 +346,44 @@ test("delete-only COS storage fails closed when credentials client or object sco
   }), /invalid/i);
 });
 
+test("delete-only COS storage times out by aborting the SDK request before retrying", async () => {
+  let aborted = false;
+  const storage = createCosVideoCleanupStorage({
+    cosClient: { deleteObject(_params, callback) {
+      return { abort() { aborted = true; callback(Object.assign(new Error("aborted secret"), { code: "RequestAborted" })); } };
+    } },
+    config: { bucket: "bucket-1", region: "ap-guangzhou", deleteTimeoutMs: 10 }
+  });
+  const hash = "a".repeat(64);
+  await assert.rejects(storage.deleteObject({
+    storageBucket: "bucket-1", storageRegion: "ap-guangzhou",
+    storageObjectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/version-a/${hash}.mp4`, contentHash: hash
+  }), (error) => error.code === "COS_DELETE_TIMEOUT" && error.retryable === true && !error.message.includes("secret"));
+  assert.equal(aborted, true);
+});
+
+test("an unabortable timed-out SDK delete keeps its promise active until the callback settles", async () => {
+  let callbackSettled = false;
+  const storage = createCosVideoCleanupStorage({
+    cosClient: { deleteObject(_params, callback) {
+      setTimeout(() => { callbackSettled = true; callback(null, {}); }, 45);
+      return {};
+    } },
+    config: { bucket: "bucket-1", region: "ap-guangzhou", deleteTimeoutMs: 10 }
+  });
+  const hash = "a".repeat(64);
+  let settled = false;
+  const deletion = storage.deleteObject({
+    storageBucket: "bucket-1", storageRegion: "ap-guangzhou",
+    storageObjectKey: `projects/project-a/videos/video-a/shots/shot-a/versions/version-a/${hash}.mp4`, contentHash: hash
+  }).finally(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(settled, false);
+  assert.equal(callbackSettled, false);
+  await assert.rejects(deletion, (error) => error.code === "COS_DELETE_TIMEOUT" && error.retryable === true);
+  assert.equal(callbackSettled, true);
+});
+
 test("unexpected transport and media probe failures redact raw paths and supplier details", async (t) => {
   await t.test("probe", async () => {
     const h = harness({ mediaProbe: async (tempPath) => { throw new Error(`ffprobe failed ${tempPath} secret`); } });

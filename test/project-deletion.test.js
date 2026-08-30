@@ -348,6 +348,61 @@ test("an expired worker claim cannot overwrite a newer cleanup claim", async () 
   assert.equal(persisted.cosCleanupTasks[0].attempts, 1);
 });
 
+test("a long COS delete renews its durable claim across scheduler ticks without duplicate calls", async () => {
+  const persisted = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(persisted, [cosIdentity()], "PROJECT_DELETED");
+  persisted.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const transaction = (mutator) => {
+    const draft = structuredClone(persisted);
+    const result = mutator(draft);
+    persisted.cosCleanupTasks = draft.cosCleanupTasks;
+    return structuredClone(result);
+  };
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  const options = { transaction, now: () => new Date(), claimLeaseMs: 40, heartbeatIntervalMs: 10,
+    storage: { deleteObject: async () => { calls += 1; await blocked; return { deleted: true }; } } };
+  const first = retryPendingCosCleanups(options);
+  const initialExpiry = persisted.cosCleanupTasks[0].claimExpiresAt;
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  const concurrentPromise = retryPendingCosCleanups(options);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  const concurrent = await concurrentPromise;
+  assert.equal(concurrent.attempted, 0);
+  assert.equal(calls, 1);
+  assert.ok(persisted.cosCleanupTasks[0].claimExpiresAt > initialExpiry);
+  await first;
+  const settledExpiry = persisted.cosCleanupTasks[0].claimExpiresAt;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(persisted.cosCleanupTasks[0].claimExpiresAt, settledExpiry, "heartbeat timer stopped after settle");
+});
+
+test("a stale cleanup heartbeat cannot extend a replacement claim token", async () => {
+  const persisted = { cosCleanupTasks: [] };
+  stageCosAssetCleanup(persisted, [cosIdentity()], "PROJECT_DELETED");
+  persisted.cosCleanupTasks[0].nextAttemptAt = new Date(0).toISOString();
+  const transaction = (mutator) => {
+    const draft = structuredClone(persisted);
+    const result = mutator(draft);
+    persisted.cosCleanupTasks = draft.cosCleanupTasks;
+    return structuredClone(result);
+  };
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const first = retryPendingCosCleanups({ transaction, now: () => new Date(), claimLeaseMs: 60,
+    heartbeatIntervalMs: 15, randomToken: () => "token_first_worker_1234",
+    storage: { deleteObject: async () => { await blocked; return { deleted: true }; } } });
+  persisted.cosCleanupTasks[0].claimToken = "token_replacement_12345";
+  persisted.cosCleanupTasks[0].claimExpiresAt = "2099-01-01T00:00:00.000Z";
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(persisted.cosCleanupTasks[0].claimExpiresAt, "2099-01-01T00:00:00.000Z");
+  release();
+  const stale = await first;
+  assert.equal(stale.deleted, 0);
+});
+
 test("missing COS objects are idempotent success and terminal errors retain manual evidence", async () => {
   const missingDb = { cosCleanupTasks: [] };
   stageCosAssetCleanup(missingDb, [cosIdentity()], "PROJECT_DELETED");
