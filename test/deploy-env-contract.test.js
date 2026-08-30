@@ -10,14 +10,15 @@ test("deployment env example keeps required M1, M2, and M3 variables active on s
     "PORT", "DATA_DIR", "AI_PROVIDER", "OPENAI_API_KEY", "OPENAI_MODEL",
     "DEEPSEEK_MODEL", "DOUBAO_MODEL", "AI_API_KEY", "AUDIT_ENABLED", "CORS_ORIGIN",
     "CHARACTER_REFERENCE_MAX_ACTIVE", "CHARACTER_REFERENCE_IMAGE_MAX_BYTES",
-    "CHARACTER_REFERENCE_VIDEO_MAX_BYTES", "STORYBOARD_JOB_CHECK_INTERVAL_MS"
+    "CHARACTER_REFERENCE_VIDEO_MAX_BYTES", "STORYBOARD_JOB_CHECK_INTERVAL_MS",
+    "VIDEO_REFERENCE_PUBLIC_BASE_URL", "VIDEO_REFERENCE_URL_EXPIRES_SECONDS"
   ]) {
     const active = lines.filter((line) => new RegExp(`^${name}=`).test(line));
     assert.equal(active.length, 1, `${name} must be an active standalone assignment`);
   }
   assert.equal(lines.some((line) => /^#.*[A-Z][A-Z0-9_]+=/.test(line)), false, "comments must not swallow assignments");
-  assert.equal(lines.some((line) => /^(?:SEEDANCE|VIDEO|IMAGE|AUDIO|FFMPEG)_[A-Z0-9_]+=/i.test(line)), false,
-    "M3 planning must not introduce media-generation runtime credentials");
+  assert.equal(lines.some((line) => /^(?:SEEDANCE|VIDEO|IMAGE|AUDIO|FFMPEG)_(?:API_KEY|SECRET|TOKEN)=/i.test(line)), false,
+    "deployment example must not contain literal media-generation credentials");
 });
 
 test("systemd deployment loads the protected application environment file", () => {
@@ -78,6 +79,24 @@ test("COS runtime config is bounded and parses the explicit supplier allowlist",
     assert.equal(config.videoSignedUrlExpiresSeconds, 3600);
   } finally {
     for (const name of names) original[name] === undefined ? delete process.env[name] : process.env[name] = original[name];
+    delete require.cache[configPath];
+  }
+});
+
+test("video reference delivery uses only an explicit HTTPS public base URL", () => {
+  const name = "VIDEO_REFERENCE_PUBLIC_BASE_URL";
+  const original = process.env[name];
+  const configPath = require.resolve("../server/config");
+  try {
+    process.env[name] = "https://mypaida.com/operation";
+    delete require.cache[configPath];
+    assert.equal(require("../server/config").config.videoReferencePublicBaseUrl,
+      "https://mypaida.com/operation");
+    process.env[name] = "http://internal.example.test/operation";
+    delete require.cache[configPath];
+    assert.equal(require("../server/config").config.videoReferencePublicBaseUrl, "");
+  } finally {
+    if (original === undefined) delete process.env[name]; else process.env[name] = original;
     delete require.cache[configPath];
   }
 });

@@ -1375,8 +1375,23 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
   db.sessions = [{ id: "workflow-character-session", token, userId, expiresAt: "2999-01-01T00:00:00.000Z" }];
   db.projects = [
     { id: "workflow-owner-project", name: "Owner project", ownerId: userId, status: "active" },
-    { id: "workflow-consumer-project", name: "Consumer project", ownerId: userId, status: "active" }
+    { id: "workflow-consumer-project", name: "Consumer project", ownerId: userId, status: "active" },
+    { id: "workflow-active-project", name: "Active video project", ownerId: userId, status: "active" }
   ];
+  db.videoGenerationTasks = [{
+    id: "owner-active-video-task", projectId: "workflow-active-project",
+    accountId: "workflow-owner-account", videoProjectId: "active-video-project",
+    storyboardId: "active-storyboard", shotId: "active-shot", shotVersionId: "active-shot-version",
+    modelId: "active-seedance-model", actorId: userId, provider: "seedance",
+    controlledInput: { prompt: "controlled" }, controlledInputHash: "a".repeat(64),
+    idempotencyKey: "b".repeat(64), characterSnapshots: [], assetSnapshots: [],
+    status: "GENERATING", providerTaskId: "supplier-owner-active"
+  }];
+  db.jobs ||= [];
+  db.jobs.push({
+    id: "owner-active-video-job", projectId: "workflow-active-project", type: "video.shot.generate",
+    payload: { videoGenerationTaskId: "owner-active-video-task" }, status: "QUEUED"
+  });
   db.platformAccounts = [
     { id: "workflow-owner-account", projectId: "workflow-owner-project", platform: "web", accountName: "Owner Name", status: "active" },
     { id: "workflow-consumer-account", projectId: "workflow-consumer-project", platform: "wechat", accountName: "Consumer One", status: "active" },
@@ -1528,6 +1543,14 @@ test("workflow HTTP API filters selectable characters and owns every persisted s
   });
   assert.equal(deletionWorkflow.status, 201);
   const executionCountBeforeDelete = JSON.parse(fs.readFileSync(path.join(temp.dataDir, "ops-platform-db.json"), "utf8")).aiExecutionLogs.length;
+
+  const activeTaskDbPath = path.join(temp.dataDir, "ops-platform-db.json");
+  const blockedDelete = await apiRequest(baseUrl, "DELETE", "/api/projects/workflow-active-project", token);
+  assert.equal(blockedDelete.status, 409);
+  const afterBlockedDelete = JSON.parse(fs.readFileSync(activeTaskDbPath, "utf8"));
+  assert.equal(afterBlockedDelete.projects.some((item) => item.id === "workflow-active-project"), true);
+  assert.equal(afterBlockedDelete.videoGenerationTasks.some((item) => item.id === "owner-active-video-task"), true);
+  assert.equal(afterBlockedDelete.jobs.some((item) => item.id === "owner-active-video-job"), true);
 
   const deletedOwner = await apiRequest(baseUrl, "DELETE", "/api/projects/workflow-owner-project", token);
   assert.equal(deletedOwner.status, 200);

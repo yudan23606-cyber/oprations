@@ -386,6 +386,29 @@ function collectProjectCosCleanupCandidates(db, projectId) {
   return candidates;
 }
 
+const ACTIVE_VIDEO_GENERATION_STATES = new Set([
+  "SUBMITTING", "GENERATING", "TRANSFERRING", "CANCEL_REQUESTED"
+]);
+const TERMINAL_VIDEO_GENERATION_STATES = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
+
+function assertNoActiveProjectVideoGeneration(db, projectId) {
+  const videoIds = new Set((db.videoProjects || [])
+    .filter((item) => item?.projectId === projectId).map((item) => item.id));
+  const blocking = (db.videoGenerationTasks || []).find((task) => {
+    const owned = task?.projectId === projectId || videoIds.has(task?.videoProjectId);
+    if (!owned) return false;
+    const status = typeof task.status === "string" ? task.status : "";
+    return ACTIVE_VIDEO_GENERATION_STATES.has(status)
+      || (typeof task.providerTaskId === "string" && task.providerTaskId
+        && !TERMINAL_VIDEO_GENERATION_STATES.has(status));
+  });
+  if (!blocking) return;
+  const error = new Error("Project has active video generation tasks; cancel or finish them before deletion");
+  error.statusCode = 409;
+  error.code = "PROJECT_VIDEO_GENERATION_ACTIVE";
+  throw error;
+}
+
 function removeM3ProjectData(db, projectId, accountIds) {
   const videoProjectIds = new Set((db.videoProjects || [])
     .filter((item) => item?.projectId === projectId)
@@ -440,6 +463,7 @@ function removeM3ProjectData(db, projectId, accountIds) {
 function cascadeProjectData(db, projectId) {
   const projectIds = new Set((db.projects || []).map((item) => item.id));
   if (!projectIds.has(projectId)) return false;
+  assertNoActiveProjectVideoGeneration(db, projectId);
   const accountIds = new Set((db.platformAccounts || [])
     .filter((item) => item.projectId === projectId).map((item) => item.id));
   const characterIds = new Set((db.characters || [])
@@ -465,6 +489,7 @@ function cascadeProjectData(db, projectId) {
 }
 
 module.exports = {
+  assertNoActiveProjectVideoGeneration,
   cascadeProjectData,
   collectProjectCosCleanupCandidates,
   compensateProjectAssetCleanup,

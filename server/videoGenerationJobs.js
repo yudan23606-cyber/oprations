@@ -119,6 +119,93 @@ function enabled(item) {
   return item && isEnabledStatus(item.status);
 }
 
+const VISUAL_IDENTITY_FIELDS = [
+  "gender", "age", "appearance", "face", "hair", "clothing", "height", "bodyType",
+  "personalityStyle", "visualStyle", "defaultSceneStyle", "style"
+];
+const PROJECT_VISUAL_FIELDS = [
+  "brandTone", "visualStyle", "defaultSceneStyle", "palette", "colorPalette", "lighting", "composition"
+];
+
+function controlledVisualObject(value, fields) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result = {};
+  for (const field of fields) {
+    const item = value[field];
+    if (typeof item === "string" && item.trim()) result[field] = item.trim().slice(0, 500);
+    else if (Number.isFinite(item)) result[field] = item;
+  }
+  return result;
+}
+
+function characterVisualIdentity(character) {
+  return controlledVisualObject(character?.visualIdentity, VISUAL_IDENTITY_FIELDS);
+}
+
+function projectVisualIdentity(project) {
+  return {
+    ...controlledVisualObject(project, PROJECT_VISUAL_FIELDS),
+    ...controlledVisualObject(project?.visualRules, PROJECT_VISUAL_FIELDS)
+  };
+}
+
+function visualHash(value) {
+  return sha256(stableJson(value));
+}
+
+function liveReferenceAsset(db, task, snapshot) {
+  const confirmation = (db.assetConfirmations || []).find((item) => item.id === snapshot.confirmationId
+    && item.projectId === task.projectId && item.videoProjectId === task.videoProjectId
+    && item.shotId === task.shotId && item.shotVersionId === task.shotVersionId
+    && item.assetId === snapshot.assetId && item.candidateId === snapshot.candidateId
+    && item.status === "confirmed" && item.assetSource === snapshot.assetSource
+    && item.assetVersion === snapshot.version);
+  const candidate = (db.assetCandidates || []).find((item) => item.id === snapshot.candidateId
+    && item.projectId === task.projectId && item.videoProjectId === task.videoProjectId
+    && item.storyboardId === task.storyboardId && item.shotId === task.shotId
+    && item.shotVersionId === task.shotVersionId && item.assetId === snapshot.assetId
+    && item.assetSource === snapshot.assetSource && item.assetVersion === snapshot.version
+    && item.status === "active" && item.confirmationStatus === "confirmed");
+  if (!confirmation || !candidate) throw fail("Asset identity changed");
+  if (snapshot.assetSource === "character_reference") {
+    const authorization = candidate.authorizationSnapshot;
+    const characterId = typeof authorization?.characterId === "string" ? authorization.characterId : "";
+    let access;
+    try {
+      access = resolveCharacterAccess(db, {
+        consumerProjectId: task.projectId, consumerAccountId: task.accountId, characterId
+      });
+    } catch { throw fail("Asset authorization changed"); }
+    const matches = (db.characterReferences || []).filter((item) => item.id === snapshot.assetId
+      && item.characterId === characterId && item.status === "active");
+    const reference = matches.length === 1 ? matches[0] : null;
+    const version = reference?.updatedAt || "1";
+    if (!reference || version !== snapshot.version || reference.sha256 !== snapshot.contentHash
+      || authorization?.referenceId !== reference.id
+      || authorization?.consumerProjectId !== task.projectId
+      || authorization?.consumerAccountId !== task.accountId
+      || (authorization?.grantId || null) !== (access.grant?.id || null)
+      || authorization?.scope !== access.source) throw fail("Asset authorization changed");
+    return {
+      id: reference.id, mimeType: reference.mimeType, relativePath: reference.relativePath,
+      assetSource: "character_reference", contentHash: reference.sha256, version
+    };
+  }
+  const matches = (db.assets || []).filter((item) => item.id === snapshot.assetId);
+  const asset = matches.length === 1 ? matches[0] : null;
+  if (!asset || asset.projectId !== task.projectId || !enabled(asset)
+    || (asset.assetSource || "project_asset") !== snapshot.assetSource
+    || (asset.version ?? null) !== snapshot.version
+    || (asset.contentHash || null) !== snapshot.contentHash
+    || (Array.isArray(asset.allowedAccountIds) && !asset.allowedAccountIds.includes(task.accountId))) {
+    throw fail("Asset identity changed");
+  }
+  return {
+    id: asset.id, mimeType: asset.mimeType, relativePath: asset.relativePath,
+    assetSource: snapshot.assetSource, contentHash: asset.contentHash, version: asset.version
+  };
+}
+
 function findBindings(db, task) {
   const project = (db.projects || []).find((item) => item.id === task.projectId);
   if (!isUsableProject(project)) throw fail("Project is no longer active");
@@ -178,19 +265,13 @@ function findBindings(db, task) {
       throw fail("Character authorization changed");
     }
     if (access.promptVersion.id !== snapshot.promptVersionId
-      || (access.grant?.id || null) !== snapshot.grantId) throw fail("Character authorization changed");
+      || (access.grant?.id || null) !== snapshot.grantId
+      || visualHash(characterVisualIdentity(access.character)) !== snapshot.visualIdentityHash) {
+      throw fail("Character authorization changed");
+    }
   }
-  for (const snapshot of task.assetSnapshots) {
-    const asset = (db.assets || []).find((item) => item.id === snapshot.assetId
-      && item.projectId === task.projectId && enabled(item));
-    const confirmation = (db.assetConfirmations || []).find((item) => item.id === snapshot.confirmationId
-      && item.projectId === task.projectId && item.videoProjectId === task.videoProjectId
-      && item.shotId === task.shotId && item.shotVersionId === task.shotVersionId
-      && item.assetId === snapshot.assetId && item.status === "confirmed");
-    if (!asset || !confirmation || (asset.contentHash || null) !== snapshot.contentHash
-      || (asset.version ?? null) !== snapshot.version) throw fail("Asset identity changed");
-  }
-  return { videoProject, storyboard, shot, shotVersion, model };
+  const referenceAssets = task.assetSnapshots.map((snapshot) => liveReferenceAsset(db, task, snapshot));
+  return { project, videoProject, storyboard, shot, shotVersion, model, referenceAssets };
 }
 
 function snapshotsFor(db, normalized, taskIdentity) {
@@ -208,23 +289,35 @@ function snapshotsFor(db, normalized, taskIdentity) {
     return {
       characterId,
       promptVersionId: access.promptVersion.id,
-      grantId: access.grant?.id || null
+      grantId: access.grant?.id || null,
+      visualIdentityHash: visualHash(characterVisualIdentity(access.character))
     };
   });
   const assetSnapshots = normalized.referenceAssetIds.map((assetId) => {
-    const asset = (db.assets || []).find((item) => item.id === assetId
-      && item.projectId === taskIdentity.projectId && enabled(item));
     const confirmation = (db.assetConfirmations || []).find((item) => item.projectId === taskIdentity.projectId
       && item.videoProjectId === taskIdentity.videoProjectId && item.shotId === taskIdentity.shotId
       && item.shotVersionId === taskIdentity.shotVersionId && item.assetId === assetId
       && item.status === "confirmed");
-    if (!asset || !confirmation) throw fail("Reference asset is not confirmed", 400);
-    return {
+    if (!confirmation) throw fail("Reference asset is not confirmed", 400);
+    const candidate = (db.assetCandidates || []).find((item) => item.id === confirmation.candidateId);
+    const seed = {
       assetId,
       confirmationId: confirmation.id,
-      version: asset.version ?? null,
-      contentHash: asset.contentHash || null
+      candidateId: candidate?.id,
+      assetSource: confirmation.assetSource,
+      version: confirmation.assetVersion,
+      contentHash: null
     };
+    if (!candidate) throw fail("Reference asset candidate is not available", 400);
+    if (seed.assetSource === "character_reference") {
+      const reference = (db.characterReferences || []).find((item) => item.id === assetId);
+      seed.contentHash = reference?.sha256 || null;
+    } else {
+      const asset = (db.assets || []).find((item) => item.id === assetId);
+      seed.contentHash = asset?.contentHash || null;
+    }
+    liveReferenceAsset(db, { ...taskIdentity, storyboardId: taskIdentity.storyboardId }, seed);
+    return seed;
   });
   return { characterSnapshots, assetSnapshots };
 }
@@ -407,15 +500,40 @@ function release(task, dependencies, mutate) {
   return committed.task;
 }
 
-function providerInput(task) {
+function assembledPrompt(db, task, bindings) {
+  const identities = task.characterSnapshots.map((snapshot) => {
+    const access = resolveCharacterAccess(db, {
+      consumerProjectId: task.projectId, consumerAccountId: task.accountId, characterId: snapshot.characterId
+    });
+    return characterVisualIdentity(access.character);
+  }).filter((value) => Object.keys(value).length);
+  const projectRules = projectVisualIdentity(bindings.project);
+  const controlledSections = [
+    identities.length ? `Character visual identities: ${stableJson(identities)}` : "",
+    Object.keys(projectRules).length ? `Project visual rules: ${stableJson(projectRules)}` : ""
+  ].filter(Boolean).join("\n");
+  const authoredLimit = Math.max(1, 12_000 - controlledSections.length - (controlledSections ? 1 : 0));
+  return [task.controlledInput.prompt.slice(0, authoredLimit), controlledSections].filter(Boolean).join("\n");
+}
+
+async function providerInput(task, dependencies) {
+  const db = (dependencies.readDatabase || defaultReadDatabase)();
+  const bindings = findBindings(db, task);
+  let references = { referenceImageUrls: [], referenceVideoUrls: [], referenceAudioUrls: [] };
+  if (bindings.referenceAssets.length) {
+    if (typeof dependencies.resolveReferenceAssets !== "function") {
+      throw fail("Video reference resolver is not configured", 500);
+    }
+    references = await dependencies.resolveReferenceAssets({ bindingId: task.id, assets: bindings.referenceAssets });
+  }
   return {
     shotId: task.shotId,
     shotVersionId: task.shotVersionId,
     controlledUserId: task.actorId,
-    prompt: task.controlledInput.prompt,
-    referenceImageUrls: [],
-    referenceVideoUrls: [],
-    referenceAudioUrls: [],
+    prompt: assembledPrompt(db, task, bindings),
+    referenceImageUrls: references.referenceImageUrls || [],
+    referenceVideoUrls: references.referenceVideoUrls || [],
+    referenceAudioUrls: references.referenceAudioUrls || [],
     aspectRatio: task.controlledInput.aspectRatio,
     durationSeconds: task.controlledInput.durationSeconds,
     resolution: task.controlledInput.resolution,
@@ -722,7 +840,7 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
     }
     if (!task.providerTaskId) {
       if (typeof dependencies.provider.createTask !== "function") throw fail("Video generation provider is invalid", 500);
-      const created = await dependencies.provider.createTask(providerInput(task));
+      const created = await dependencies.provider.createTask(await providerInput(task, dependencies));
       const committed = transact(dependencies, (db) => {
         const stored = (db.videoGenerationTasks || []).find((item) => item.id === task.id);
         if (!stored) throw fail("Video generation task is not available", 404);
@@ -794,6 +912,11 @@ async function processVideoGenerationTask(taskId, suppliedDependencies = {}) {
   } finally {
     stopLeaseHeartbeat();
     ACTIVE_VIDEO_TASKS.delete(task.id);
+    try {
+      const current = (dependencies.readDatabase || defaultReadDatabase)()
+        .videoGenerationTasks?.find((item) => item.id === task.id);
+      if (TERMINAL_STATES.has(current?.status)) dependencies.revokeReferenceAssets?.(task.id);
+    } catch {}
   }
 }
 

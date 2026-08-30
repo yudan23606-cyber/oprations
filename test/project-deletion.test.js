@@ -199,6 +199,40 @@ test("failed project cleanup persists a bounded safe retry record and persistenc
   }), /retry record could not be persisted/i);
 });
 
+test("project cascade refuses active or supplier-owned video tasks without deleting any evidence", () => {
+  for (const task of [
+    { status: "SUBMITTING", providerTaskId: null },
+    { status: "GENERATING", providerTaskId: "supplier-generating" },
+    { status: "TRANSFERRING", providerTaskId: "supplier-transfer" },
+    { status: "CANCEL_REQUESTED", providerTaskId: "supplier-cancel" },
+    { status: "GENERATING", providerTaskId: "supplier-nonterminal" }
+  ]) {
+    const db = fixture();
+    addM3State(db);
+    db.videoGenerationTasks = [{
+      id: `task-${task.status}`, projectId: "owner", videoProjectId: "video-owner",
+      storyboardId: "board-owner", shotId: "shot-owner", shotVersionId: "shot-version-owner",
+      ...task
+    }];
+    db.jobs.push({ id: "provider-job", projectId: "owner", payload: { videoGenerationTaskId: `task-${task.status}` } });
+    const before = structuredClone(db);
+    assert.throws(() => cascadeProjectData(db, "owner"), (error) => error.statusCode === 409);
+    assert.deepEqual(db, before);
+  }
+});
+
+test("project cascade allows terminal supplier evidence to enter normal cleanup", () => {
+  const db = fixture();
+  addM3State(db);
+  db.videoGenerationTasks = [{
+    id: "task-terminal", projectId: "owner", videoProjectId: "video-owner",
+    storyboardId: "board-owner", shotId: "shot-owner", shotVersionId: "shot-version-owner",
+    status: "SUCCEEDED", providerTaskId: "supplier-terminal"
+  }];
+  assert.equal(cascadeProjectData(db, "owner"), true);
+  assert.equal(db.videoGenerationTasks.length, 0);
+});
+
 function cosIdentity(overrides = {}) {
   const contentHash = "a".repeat(64);
   return {

@@ -15,7 +15,10 @@ const actor = { id: "operator-a" };
 function fixture() {
   return {
     users: [{ id: actor.id, role: "运营人员", status: "active" }],
-    projects: [{ id: "project-a", ownerId: actor.id, status: "active" }],
+    projects: [{
+      id: "project-a", ownerId: actor.id, status: "active",
+      brandTone: "natural warm light", visualRules: { palette: "indigo and cream" }
+    }],
     projectMembers: [{ projectId: "project-a", userId: actor.id, role: "operator", permissions: [] }],
     platformAccounts: [{ id: "account-a", projectId: "project-a", status: "active", platform: "douyin" }],
     workflows: [{
@@ -44,10 +47,21 @@ function fixture() {
       action: "demonstrates the product", camera: "slow push in",
       characterBindings: [{ characterId: "character-a" }]
     }],
-    assets: [{ id: "reference-a", projectId: "project-a", status: "active", version: 1, contentHash: "asset-hash" }],
+    assets: [{
+      id: "reference-a", projectId: "project-a", status: "active", version: 1,
+      contentHash: "asset-hash", assetSource: "project_asset", assetType: "image",
+      mimeType: "image/png", relativePath: "assets/projects/project-a/reference-a.png"
+    }],
+    assetCandidates: [{
+      id: "candidate-a", projectId: "project-a", videoProjectId: "video-a",
+      storyboardId: "storyboard-a", shotId: "shot-a", shotVersionId: "shot-v1",
+      assetId: "reference-a", assetVersion: 1, assetSource: "project_asset",
+      status: "active", confirmationStatus: "confirmed"
+    }],
     assetConfirmations: [{
       id: "confirmation-a", projectId: "project-a", videoProjectId: "video-a", shotId: "shot-a",
-      shotVersionId: "shot-v1", assetId: "reference-a", status: "confirmed"
+      shotVersionId: "shot-v1", candidateId: "candidate-a", assetId: "reference-a",
+      assetVersion: 1, assetSource: "project_asset", status: "confirmed"
     }],
     aiModels: [{
       id: "seedance-model", provider: "seedance", modelName: "seedance-2.0", status: "active",
@@ -81,6 +95,10 @@ function deps(db, provider, patch = {}) {
     now: () => new Date(NOW),
     random: () => 0,
     leaseDurationMs: 60_000,
+    resolveReferenceAssets: async () => ({
+      referenceImageUrls: ["https://references.example.test/opaque-image-token"],
+      referenceVideoUrls: [], referenceAudioUrls: []
+    }),
     ...patch
   };
 }
@@ -154,6 +172,38 @@ test("provider creation is committed once and restart recovery reuses supplier t
   db.videoGenerationTasks[0].nextPollAt = NOW;
   await processVideoGenerationTask(task.id, deps(db, provider));
   assert.equal(creates, 1);
+});
+
+test("provider submission composes live visual identity and project rules and keeps resolved URLs memory-only", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  let submitted;
+  await processVideoGenerationTask(task.id, deps(db, {
+    createTask: async (providerInput) => {
+      submitted = providerInput;
+      return { providerTaskId: "supplier-visual", status: "GENERATING", submittedAt: NOW };
+    }
+  }));
+  assert.match(submitted.prompt, /documentary/i);
+  assert.match(submitted.prompt, /natural warm light/i);
+  assert.match(submitted.prompt, /indigo and cream/i);
+  assert.deepEqual(submitted.referenceImageUrls, ["https://references.example.test/opaque-image-token"]);
+  assert.equal(JSON.stringify(db).includes("opaque-image-token"), false);
+});
+
+test("candidate source drift fails closed before resolving or submitting references", async () => {
+  const db = fixture();
+  const task = queueShotVideoGeneration(db, input(), actor, { now: () => new Date(NOW) });
+  db.assetCandidates[0].assetSource = "account_asset";
+  let resolved = 0;
+  let submitted = 0;
+  await assert.rejects(processVideoGenerationTask(task.id, deps(db, {
+    createTask: async () => { submitted += 1; return { providerTaskId: "must-not-submit" }; }
+  }, {
+    resolveReferenceAssets: async () => { resolved += 1; return {}; }
+  })), /asset|input|changed/i);
+  assert.equal(resolved, 0);
+  assert.equal(submitted, 0);
 });
 
 test("a long supplier create remains locally claimed past lease expiry and recovery cannot double-submit", async () => {

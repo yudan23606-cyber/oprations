@@ -16,6 +16,15 @@ function commaSeparatedHosts(value) {
     .filter((item) => /^[a-z0-9.-]+$/.test(item) && !item.includes("..")))];
 }
 
+function explicitHttpsBaseUrl(value) {
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch { return ""; }
+}
+
 const cosSecretId = process.env.TENCENT_COS_SECRET_ID || "";
 const cosSecretKey = process.env.TENCENT_COS_SECRET_KEY || "";
 const cosBucket = process.env.TENCENT_COS_BUCKET || "";
@@ -62,6 +71,10 @@ const config = {
   ),
   videoSignedUrlExpiresSeconds: boundedPositiveInteger(
     process.env.VIDEO_SIGNED_URL_EXPIRES_SECONDS, 600, 3600
+  ),
+  videoReferencePublicBaseUrl: explicitHttpsBaseUrl(process.env.VIDEO_REFERENCE_PUBLIC_BASE_URL),
+  videoReferenceUrlExpiresSeconds: boundedPositiveInteger(
+    process.env.VIDEO_REFERENCE_URL_EXPIRES_SECONDS, 600, 900
   ),
   openaiModel: process.env.OPENAI_MODEL || "gpt-4o-mini",
   deepseekModel: process.env.DEEPSEEK_MODEL || "deepseek-chat",

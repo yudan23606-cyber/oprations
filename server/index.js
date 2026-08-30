@@ -19,6 +19,7 @@ const {
   storyboardJobDto
 } = require("./storyboardJobs");
 const { createSeedanceProvider } = require("./seedanceProvider");
+const { createVideoReferenceAssetResolver, serveVideoReferenceAsset } = require("./videoReferenceAssets");
 const { createCosVideoCleanupStorage, createCosVideoStorage } = require("./cosVideoStorage");
 const {
   recoverDueVideoGenerationTasks,
@@ -195,6 +196,9 @@ const server = http.createServer(async (req, res) => {
 async function route(req, res, cors) {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const pathname = url.pathname;
+
+  if (videoReferenceResolver
+    && await serveVideoReferenceAsset(req, res, videoReferenceResolver, pathname)) return;
 
   if ((req.method === "GET" || req.method === "HEAD") && pathname === "/") {
     sendBackendHome(res, cors);
@@ -1494,7 +1498,20 @@ const cosVideoStorage = config.cosReady && config.videoSupplierHostAllowlist.len
       }
     })
   : null;
-const videoGenerationDependencies = { provider: seedanceProvider, videoStorage: cosVideoStorage };
+const videoReferenceResolver = config.videoReferencePublicBaseUrl
+  ? createVideoReferenceAssetResolver({
+      dataDir: config.dataDir,
+      publicBaseUrl: config.videoReferencePublicBaseUrl,
+      ttlMs: config.videoReferenceUrlExpiresSeconds * 1000,
+      maxBytes: Math.max(config.characterReferenceImageMaxBytes, config.characterReferenceVideoMaxBytes)
+    })
+  : null;
+const videoGenerationDependencies = {
+  provider: seedanceProvider,
+  videoStorage: cosVideoStorage,
+  resolveReferenceAssets: videoReferenceResolver ? (input) => videoReferenceResolver.resolve(input) : undefined,
+  revokeReferenceAssets: videoReferenceResolver ? (bindingId) => videoReferenceResolver.revoke(bindingId) : undefined
+};
 const storyboardVideoDependencies = {
   videoGenerationReady: Boolean(seedanceProvider && cosVideoStorage),
   videoStorage: cosVideoStorage,

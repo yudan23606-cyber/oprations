@@ -11,10 +11,12 @@ cd /home/ubuntu/paida/operation
 set -a
 . ./.env
 set +a
-node -e "const n=['DOUBAO_API_KEY','DEEPSEEK_API_KEY','SEEDANCE_API_KEY','SEEDANCE_MODEL_ID','TENCENT_COS_SECRET_ID','TENCENT_COS_SECRET_KEY','TENCENT_COS_BUCKET','TENCENT_COS_REGION','VIDEO_SUPPLIER_HOST_ALLOWLIST']; console.log(Object.fromEntries(n.map(k=>[k,Boolean(process.env[k])])));"
+node -e "const n=['DOUBAO_API_KEY','DEEPSEEK_API_KEY','SEEDANCE_API_KEY','SEEDANCE_MODEL_ID','TENCENT_COS_SECRET_ID','TENCENT_COS_SECRET_KEY','TENCENT_COS_BUCKET','TENCENT_COS_REGION','VIDEO_SUPPLIER_HOST_ALLOWLIST','VIDEO_REFERENCE_PUBLIC_BASE_URL']; console.log(Object.fromEntries(n.map(k=>[k,Boolean(process.env[k])])));"
 ```
 
 所有值必须为 `true`。供应商 allowlist 只填写实际媒体官方 HTTPS 主机名，不能使用通配符、IP、localhost 或内网域名。
+
+`VIDEO_REFERENCE_PUBLIC_BASE_URL` 必须显式填写本应用对外 HTTPS 地址（生产为 `https://mypaida.com/operation`），服务端绝不从 `Host` 或 `X-Forwarded-*` 推断。角色/项目参考素材只通过服务端内存中的高熵短时授权 URL 提供给 Seedance：授权 URL、token、签名、文件路径均不得写入数据库、DTO 或日志。默认 10 分钟有效期覆盖 Seedance 创建后异步抓取窗口；任务取消或终态会提前撤销，过期授权按访问清理。
 
 CAM 仅授予指定私有 Bucket 的 `projects/*/videos/*/shots/*/versions/*` 前缀所需 PutObject、HeadObject、GetObject、DeleteObject 权限。Bucket 生命周期只清理 1 天前未完成的分块上传，不自动删除正式对象。Secret 只保存在权限 `600` 的服务端 `.env`，轮换后重启单实例。
 
@@ -121,6 +123,8 @@ curl -sS -o /dev/null -w '{"projectDeleteHttp":%{http_code}}\n' -X DELETE -H "Au
 
 应返回 `200`。等待 durable cleanup 后，仅核验该项目清理任务的安全状态计数：
 
+如果项目仍有 `SUBMITTING`、`GENERATING`、`TRANSFERRING`、`CANCEL_REQUESTED`，或持有供应商任务 ID 但尚未终态，删除必须返回 `409`，且不得删除项目行、任务、job 或供应商归属证据。先通过正常取消/恢复流程使任务终态，再重试删除。
+
 ```bash
 cd /home/ubuntu/paida/operation
 set -a; . ./.env; set +a
@@ -134,6 +138,12 @@ PROJECT_ID="$PROJECT_ID" node -e "const fs=require('fs'); const d=JSON.parse(fs.
 回滚先停止新排队和调度，再停止服务，保存故障数据库，恢复第 2 节固定备份和上一版应用，最后只启动一个进程并重新执行健康、登录、模型目录和只读项目检查。
 
 已经提交给 Seedance 的任务不会随应用回滚或数据库恢复自动消失。不得为相同镜头版本重新创建任务：保留故障数据库作为任务归属证据，由兼容版本继续轮询/取消并完成 COS 转存或清理；若旧版本无法恢复，则只按内部安全任务 ID 在受控后台人工处理。已上传但尚未绑定的 COS 对象由确定性 HEAD/持久清理流程接管，不得手工把任务标为 `SUCCEEDED`，也不得删除清理证据。
+
+### Ark 创建任务的已知重复计费窗口（上线需明确接受）
+
+截至本手册版本，Ark 官方 `CreateContentsGenerationsTasks` 没有公开的创建幂等键，也没有可按客户端幂等键反查任务的官方合同。因而存在一个无法由本地代码消除的窄窗口：Ark 已接受创建请求，但进程在把 `providerTaskId` 提交到本地数据库前崩溃；恢复后若重新提交，可能产生第二个供应商任务和重复计费。本地幂等键只能阻止同进程并发创建，不能封闭这个 accept-before-local-commit 窗口。
+
+上线即表示业务负责人接受该残余风险。运维必须监控长期停留在 `SUBMITTING` 的任务、异常重启数和 Ark 账单/任务数；发现创建期间崩溃时立即暂停该镜头自动重提，保留故障数据库，使用 Ark 控制台和内部任务时间/镜头证据人工对账。未确认供应商侧是否已创建前，不得点击重新生成或直接把任务改成失败后重提；对账完成后由负责人决定继续接管已有任务、取消供应商任务，或明确接受可能重复计费后再人工重提。
 
 恢复完成后：
 

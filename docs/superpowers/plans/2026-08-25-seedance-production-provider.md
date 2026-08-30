@@ -99,7 +99,7 @@ test("production migration is idempotent", () => {
 
 - [ ] **Step 2: Run the tests and verify RED**
 
-Run: `node --test test/production-model-migration.test.js test/m1-api.test.js test/admin-subpath.test.js`  
+Run: `node --test test/production-model-migration.test.js test/m1-api.test.js test/admin-subpath.test.js`
 Expected: FAIL because `productionModelMigration` does not exist and current production routes/catalog still accept Mock.
 
 - [ ] **Step 3: Implement the migration and production restrictions**
@@ -124,7 +124,7 @@ Walk only controlled config branches: project/account `defaults`, project/accoun
 
 - [ ] **Step 4: Verify GREEN and migration double-run**
 
-Run: `node --test test/production-model-migration.test.js test/m1-api.test.js test/admin-subpath.test.js test/frontend-contract.test.js`  
+Run: `node --test test/production-model-migration.test.js test/m1-api.test.js test/admin-subpath.test.js test/frontend-contract.test.js`
 Expected: PASS. Run the CLI twice against a copied fixture database; the second JSON summary must contain five zero counts.
 
 - [ ] **Step 5: Commit**
@@ -184,7 +184,7 @@ test("Seedance maps supplier success without exposing the raw response", async (
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/seedance-provider.test.js test/deploy-env-contract.test.js`  
+Run: `node --test test/seedance-provider.test.js test/deploy-env-contract.test.js`
 Expected: FAIL because the provider modules/config fields are missing.
 
 - [ ] **Step 3: Implement closed request/response normalization**
@@ -201,7 +201,7 @@ seedanceBaseUrl: process.env.SEEDANCE_BASE_URL || "https://ark.cn-beijing.volces
 
 - [ ] **Step 4: Verify GREEN**
 
-Run: `node --test test/seedance-provider.test.js test/deploy-env-contract.test.js`  
+Run: `node --test test/seedance-provider.test.js test/deploy-env-contract.test.js`
 Expected: PASS for create/poll/cancel, timeout, rate limit, policy rejection, malformed response, and secret-redaction cases.
 
 - [ ] **Step 5: Commit**
@@ -258,7 +258,7 @@ test("stale shot versions never receive a completed video", async () => {
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/video-generation-jobs.test.js`  
+Run: `node --test test/video-generation-jobs.test.js`
 Expected: FAIL because lifecycle storage and processor do not exist.
 
 - [ ] **Step 3: Implement the state machine and lease ownership**
@@ -279,7 +279,7 @@ Add one generic job type `video.shot.generate`; its handler operates on the stab
 
 - [ ] **Step 5: Verify GREEN**
 
-Run: `node --test test/video-generation-jobs.test.js test/storyboard-jobs.test.js test/m3-api.test.js`  
+Run: `node --test test/video-generation-jobs.test.js test/storyboard-jobs.test.js test/m3-api.test.js`
 Expected: PASS for single submit, concurrent workers, restart recovery, cancellation race, stale model/role/asset/shot, retryable failure, and non-retryable failure.
 
 - [ ] **Step 6: Commit**
@@ -330,7 +330,7 @@ test("download rejects private-network redirects before reading bytes", async ()
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/cos-video-storage.test.js`  
+Run: `node --test test/cos-video-storage.test.js`
 Expected: FAIL because COS storage adapter does not exist.
 
 - [ ] **Step 3: Implement secure streaming transfer**
@@ -345,7 +345,7 @@ When Seedance returns success, keep the temporary URL only in the active worker'
 
 - [ ] **Step 5: Verify GREEN**
 
-Run: `node --test test/cos-video-storage.test.js test/video-generation-jobs.test.js`  
+Run: `node --test test/cos-video-storage.test.js test/video-generation-jobs.test.js`
 Expected: PASS for upload, deduplication, restart recovery, temp cleanup, SSRF, redirects, oversized files, wrong magic/MIME, invalid duration, HEAD mismatch, and secret/path redaction.
 
 - [ ] **Step 6: Commit**
@@ -397,7 +397,7 @@ test("playback signing revalidates access and returns no storage identity", asyn
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/m3-video-api.test.js test/frontend-contract.test.js`  
+Run: `node --test test/m3-video-api.test.js test/frontend-contract.test.js`
 Expected: FAIL because video task routes and controls are missing.
 
 - [ ] **Step 3: Implement routes and closed DTOs**
@@ -410,7 +410,7 @@ Show Seedance model, status, safe progress, generate/cancel/retry/view controls 
 
 - [ ] **Step 5: Verify GREEN**
 
-Run: `node --test test/m3-video-api.test.js test/frontend-contract.test.js test/m3-api.test.js`  
+Run: `node --test test/m3-video-api.test.js test/frontend-contract.test.js test/m3-api.test.js`
 Expected: PASS for authorization, concurrency, single-flight, cancellation, regeneration, expiry, stale access, XSS-safe rendering, and DTO redaction.
 
 - [ ] **Step 6: Commit**
@@ -451,7 +451,7 @@ test("project deletion persists COS retry evidence when object deletion fails", 
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/project-deletion.test.js test/cos-video-storage.test.js`  
+Run: `node --test test/project-deletion.test.js test/cos-video-storage.test.js`
 Expected: FAIL because COS assets are not staged for durable deletion.
 
 - [ ] **Step 3: Implement bounded durable cleanup**
@@ -460,7 +460,7 @@ Collect generated assets by project/video/storyboard/shot/version ownership befo
 
 - [ ] **Step 4: Verify GREEN**
 
-Run: `node --test test/project-deletion.test.js test/cos-video-storage.test.js`  
+Run: `node --test test/project-deletion.test.js test/cos-video-storage.test.js`
 Expected: PASS for success, temporary failure/retry, missing object idempotency, ownership ambiguity fail-closed, and exhausted/manual paths.
 
 - [ ] **Step 5: Commit**
@@ -503,7 +503,7 @@ test("Mock-free workflow persists one Seedance shot to private COS", async () =>
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `node --test test/seedance-production-smoke.test.js`  
+Run: `node --test test/seedance-production-smoke.test.js`
 Expected: FAIL until all earlier task boundaries are wired together.
 
 - [ ] **Step 3: Complete smoke wiring and write exact runbook**
