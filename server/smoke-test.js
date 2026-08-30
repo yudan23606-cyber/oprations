@@ -8,7 +8,11 @@ const { Readable } = require("node:stream");
 const { defaultDatabase } = require("./db");
 const { createSeedanceProvider } = require("./seedanceProvider");
 const { createCosVideoStorage } = require("./cosVideoStorage");
-const { processVideoGenerationTask } = require("./videoGenerationJobs");
+const {
+  VIDEO_GENERATION_JOB_TYPE,
+  recoverDueVideoGenerationTasks,
+  registerVideoGenerationJobHandler
+} = require("./videoGenerationJobs");
 const { stageCosAssetCleanup, retryPendingCosCleanups } = require("./projectDeletion");
 const { handleStoryboardRoutes } = require("./routes/storyboardRoutes");
 
@@ -632,8 +636,8 @@ async function runIsolatedSmoke({
 function productionVideoSmokeSeed() {
   const db = defaultDatabase();
   const now = "2026-08-25T00:00:00.000Z";
-  db.users = [{ id: "smoke-operator", name: "Smoke operator", status: "启用", role: "运营人员" }, { id: "smoke-revoked", name: "Revoked", status: "启用", role: "运营人员" }];
-  db.projects = [{ id: "smoke-project", ownerId: "smoke-operator", name: "Museum", status: "active" }];
+  db.users = [{ id: "smoke-owner", name: "Smoke owner", status: "启用", role: "管理员" }, { id: "smoke-operator", name: "Smoke operator", status: "启用", role: "运营人员" }];
+  db.projects = [{ id: "smoke-project", ownerId: "smoke-owner", name: "Museum", status: "active" }];
   db.projectMembers = [{ id: "smoke-member", projectId: "smoke-project", userId: "smoke-operator", role: "运营人员" }];
   db.platformAccounts = [{ id: "smoke-account", projectId: "smoke-project", platform: "douyin", status: "active", operatorUserIds: ["smoke-operator"] }];
   db.aiModels = [{ id: "seedance-public", provider: "seedance", modelName: "seedance-2.0", displayName: "Seedance 2.0", status: "enabled", capabilities: ["video_generation"] }];
@@ -651,6 +655,56 @@ function productionVideoSmokeSeed() {
   db.assets = [];
   db.cosCleanupTasks = [];
   return { db, now };
+}
+
+function assertClosedVideoDtos(taskDto, shotDto) {
+  const taskFields = [
+    "accountId", "completedAt", "createdAt", "id", "model", "progress", "projectId",
+    "resultAssetId", "safeError", "shotId", "shotVersionId", "status", "storyboardId",
+    "submittedAt", "updatedAt", "videoProjectId"
+  ];
+  assert.deepEqual(Object.keys(taskDto).sort(), taskFields);
+  const shotFields = ["currentVersion", "currentVersionId", "id", "sequence", "status", "storyboardId", "videoProjectId", "videoGeneration", "videoTask"];
+  assert.deepEqual(Object.keys(shotDto).sort(), shotFields.sort());
+  assert.deepEqual(Object.keys(shotDto.currentVersion).sort(), [
+    "action", "camera", "characterIds", "durationSeconds", "id", "scene", "shotId", "version", "visualType"
+  ]);
+  assert.deepEqual(Object.keys(shotDto.videoGeneration).sort(), ["model", "ready"]);
+  assert.deepEqual(Object.keys(shotDto.videoTask).sort(), taskFields);
+  const forbidden = /(providerTaskId|endpoint|modelId|bucket|region|objectKey|hash|temporary|signed|secret|credential|lease|job|raw|path)/i;
+  const visit = (value) => {
+    if (Array.isArray(value)) return value.forEach(visit);
+    if (!value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      assert.doesNotMatch(key, forbidden);
+      visit(child);
+    }
+  };
+  visit({ taskDto, shotDto });
+  assert.doesNotMatch(JSON.stringify({ taskDto, shotDto }), /temporary=|signed=|not-a-real-secret|private-endpoint/i);
+}
+
+function createInMemoryVideoJobRegistry(db) {
+  const handlers = new Map();
+  const consumed = [];
+  return {
+    registerHandler(type, handler) {
+      assert.equal(handlers.has(type), false, `duplicate handler: ${type}`);
+      handlers.set(type, handler);
+    },
+    async consume(job) {
+      const handler = handlers.get(job.type);
+      assert.equal(typeof handler, "function", `missing handler: ${job.type}`);
+      assert.equal(job.status, "QUEUED");
+      job.status = "RUNNING";
+      const result = await handler(structuredClone(job));
+      job.status = "COMPLETED";
+      job.result = result;
+      consumed.push(job.id);
+      return result;
+    },
+    consumed
+  };
 }
 
 async function runIsolatedSeedanceCosSmoke({ createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "seedance-cos-smoke-")) } = {}) {
@@ -712,32 +766,50 @@ async function runIsolatedSeedanceCosSmoke({ createDataDir = () => fs.mkdtempSyn
       setHeader(name, value) { headers[name] = value; },
       end(chunk) { if (chunk) output += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); }
     };
-    await handleStoryboardRoutes(req, res, {}, actor, new URL(pathname, "http://smoke.invalid"), {
-      readDatabase: () => db, transaction, videoGenerationReady: true,
-      videoStorage, videoSignedUrlExpiresSeconds: 600
-    });
+    try {
+      await handleStoryboardRoutes(req, res, {}, actor, new URL(pathname, "http://smoke.invalid"), {
+        readDatabase: () => db, transaction, videoGenerationReady: true,
+        videoStorage, videoSignedUrlExpiresSeconds: 600
+      });
+    } catch (error) {
+      status = Number(error?.statusCode) || 500;
+      output = JSON.stringify({ error: status === 500 ? "Request failed safely." : String(error.message || "Request denied") });
+    }
     return { status, body: output ? JSON.parse(output) : null };
   };
   try {
-    const queuedResponse = await api("POST", "/api/projects/smoke-project/video-projects/smoke-video/shots/smoke-shot/video-tasks", db.users[0], {
+    const queuedResponse = await api("POST", "/api/projects/smoke-project/video-projects/smoke-video/shots/smoke-shot/video-tasks", db.users[1], {
       accountId: "smoke-account", expectedRevision: 1, expectedShotVersionId: "smoke-version"
     });
     assert.equal(queuedResponse.status, 202);
     const queued = queuedResponse.body.task;
     const deps = { provider, videoStorage, readDatabase: () => db, transaction, now: () => current, random: () => 0, leaseDurationMs: 1000 };
-    await processVideoGenerationTask(queued.id, deps);
+    const registry = createInMemoryVideoJobRegistry(db);
+    registerVideoGenerationJobHandler(registry, deps);
+    const queuedJobs = db.jobs.filter((job) => job.type === VIDEO_GENERATION_JOB_TYPE);
+    assert.equal(queuedJobs.length, 1, "HTTP queue must create exactly one video job");
+    assert.deepEqual(queuedJobs[0].payload, { videoGenerationTaskId: queued.id });
+    await registry.consume(queuedJobs[0]);
+    assert.deepEqual(registry.consumed, [queuedJobs[0].id]);
+    assert.equal(queuedJobs[0].status, "COMPLETED");
     for (let attempt = 0; attempt < 3 && db.videoGenerationTasks[0].status !== "SUCCEEDED"; attempt += 1) {
       current = new Date(current.valueOf() + 60_000);
       db.videoGenerationTasks[0].nextPollAt = current.toISOString();
-      await processVideoGenerationTask(queued.id, deps);
+      assert.equal(await recoverDueVideoGenerationTasks(deps), 1);
     }
     assert.equal(db.videoGenerationTasks[0].status, "SUCCEEDED");
     const asset = db.assets.find((item) => item.id === db.shotVersions[0].generatedVideoAssetId);
     assert.ok(asset);
     const playbackPath = `/api/projects/smoke-project/video-assets/${asset.id}/playback`;
-    const authorizedPlayback = await api("GET", playbackPath, db.users[0]);
+    const taskStatus = await api("GET", `/api/projects/smoke-project/video-projects/smoke-video/shots/smoke-shot/video-tasks/${queued.id}?accountId=smoke-account`, db.users[1]);
+    assert.equal(taskStatus.status, 200);
+    const storyboardStatus = await api("GET", "/api/projects/smoke-project/video-projects/smoke-video/storyboard", db.users[1]);
+    assert.equal(storyboardStatus.status, 200);
+    assertClosedVideoDtos(taskStatus.body.task, storyboardStatus.body.item.shots[0]);
+    const authorizedPlayback = await api("GET", playbackPath, db.users[1]);
     assert.equal(authorizedPlayback.status, 200);
     const authorizedUrl = authorizedPlayback.body.url;
+    db.platformAccounts[0].operatorUserIds = [];
     const unauthorizedPlaybackStatus = (await api("GET", playbackPath, db.users[1])).status;
     assert.match(authorizedUrl, /^https:\/\//);
     const persisted = JSON.stringify(db);
