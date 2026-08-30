@@ -1,5 +1,9 @@
 # Phase 6 / M3 分镜生产发布与运维交付手册
 
+Seedance 2.0 与私有腾讯云 COS 的生产迁移、监控、恢复和回滚见
+[`SEEDANCE_COS_OPERATIONS.md`](./SEEDANCE_COS_OPERATIONS.md)。标准验收新增
+`node --test test/seedance-production-smoke.test.js`；该 smoke 完全隔离，不调用真实云服务。
+
 日期：2026-07-29
 适用范围：M3 短视频策划、分镜、审核、镜头路由、素材推荐与 `READY_FOR_VIDEO` 交接
 

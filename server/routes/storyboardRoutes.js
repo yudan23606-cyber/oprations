@@ -361,8 +361,8 @@ function deny(req, res, cors, user, projectId, attempted) {
   sendJson(res, 403, { error: "Forbidden" }, cors);
 }
 
-function projectFirst(req, res, cors, user, projectId) {
-  const db = readDatabase();
+function projectFirst(req, res, cors, user, projectId, suppliedDb) {
+  const db = suppliedDb || readDatabase();
   if (!canAccessProject(user, projectId, db)) {
     deny(req, res, cors, user, projectId, `${req.method.toLowerCase()}:m3`);
     return null;
@@ -1534,11 +1534,13 @@ function shotGenerationInput(db, scope, actor, model) {
 }
 
 async function routeStoryboardRequest(req, res, cors, user, url, dependencies = {}) {
+  const readDatabaseFn = dependencies.readDatabase || readDatabase;
+  const transactionFn = dependencies.transaction || transaction;
   const pathname = url.pathname;
   const scoped = pathname.match(/^\/api\/projects\/([^/]+)\/(?:video-projects|video-assets|shots|accounts)\b/);
   if (!scoped) return false;
   const projectId = scoped[1];
-  let db = projectFirst(req, res, cors, user, projectId);
+  let db = projectFirst(req, res, cors, user, projectId, readDatabaseFn());
   if (!db) return true;
 
   const videoCollection = pathname.match(/^\/api\/projects\/([^/]+)\/video-projects$/);
@@ -1761,7 +1763,7 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
   if (queueVideo && req.method === "POST") {
     if (!dependencies.videoGenerationReady) throw routeError("Seedance and COS video generation are not configured", 503);
     const body = await parseRouteBody(req);
-    const item = transaction((nextDb) => {
+    const item = transactionFn((nextDb) => {
       const scope = currentVideoScope(nextDb, projectId, queueVideo[2], queueVideo[3], body, true);
       const actor = liveOperator(nextDb, user, scope.videoProject);
       const model = effectiveSeedanceModel(nextDb, scope);
@@ -1769,7 +1771,7 @@ async function routeStoryboardRequest(req, res, cors, user, url, dependencies = 
         new Date().toISOString());
       return queueShotVideoGeneration(nextDb, shotGenerationInput(nextDb, scope, actor, model), actor);
     });
-    db = readDatabase();
+    db = readDatabaseFn();
     const stored = collection(db, "videoGenerationTasks").find((candidate) => candidate.id === item.id);
     const model = collection(db, "aiModels").find((candidate) => candidate.id === stored.modelId);
     sendJson(res, 202, { task: videoGenerationTaskDto(stored, model) }, cors);

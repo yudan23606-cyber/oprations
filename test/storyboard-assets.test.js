@@ -80,7 +80,7 @@ function baseDb() {
     characterGrants: [{
       id: "performer-grant", characterId: "performer", ownerProjectId: "owner-project",
       targetProjectId: "consumer-project", allowedAccountIds: ["consumer-account"],
-      status: "active", startsAt: null, expiresAt: "2026-08-29T12:00:00.000Z",
+      status: "active", startsAt: null, expiresAt: "2099-08-29T12:00:00.000Z",
       revokedAt: null, updatedAt: "2026-07-20T00:00:00.000Z"
     }],
     characterReferences: [

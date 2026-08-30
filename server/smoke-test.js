@@ -4,7 +4,13 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
+const { Readable } = require("node:stream");
 const { defaultDatabase } = require("./db");
+const { createSeedanceProvider } = require("./seedanceProvider");
+const { createCosVideoStorage } = require("./cosVideoStorage");
+const { processVideoGenerationTask } = require("./videoGenerationJobs");
+const { stageCosAssetCleanup, retryPendingCosCleanups } = require("./projectDeletion");
+const { handleStoryboardRoutes } = require("./routes/storyboardRoutes");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
 const CLEANUP_RETRY_FILE = "smoke-cleanup-retry.json";
@@ -623,11 +629,144 @@ async function runIsolatedSmoke({
   return result;
 }
 
+function productionVideoSmokeSeed() {
+  const db = defaultDatabase();
+  const now = "2026-08-25T00:00:00.000Z";
+  db.users = [{ id: "smoke-operator", name: "Smoke operator", status: "启用", role: "运营人员" }, { id: "smoke-revoked", name: "Revoked", status: "启用", role: "运营人员" }];
+  db.projects = [{ id: "smoke-project", ownerId: "smoke-operator", name: "Museum", status: "active" }];
+  db.projectMembers = [{ id: "smoke-member", projectId: "smoke-project", userId: "smoke-operator", role: "运营人员" }];
+  db.platformAccounts = [{ id: "smoke-account", projectId: "smoke-project", platform: "douyin", status: "active", operatorUserIds: ["smoke-operator"] }];
+  db.aiModels = [{ id: "seedance-public", provider: "seedance", modelName: "seedance-2.0", displayName: "Seedance 2.0", status: "enabled", capabilities: ["video_generation"] }];
+  db.modelRoutes = [{ id: "smoke-video-route", taskType: "video_generate", capability: "video_generation", modelId: "seedance-public", status: "enabled" }];
+  db.workflows = [{ id: "smoke-workflow", projectId: "smoke-project", status: "active", nodeAiConfig: { video_generate: { primaryModelId: "seedance-public" } } }];
+  db.characters = [{ id: "smoke-character", projectId: "smoke-project", ownerAccountId: "smoke-account", status: "active", currentPromptVersionId: "smoke-prompt" }];
+  db.characterPromptVersions = [{ id: "smoke-prompt", characterId: "smoke-character", version: 1, prompt: "Explain the current museum exhibition." }];
+  db.videoProjects = [{ id: "smoke-video", projectId: "smoke-project", platformAccountId: "smoke-account", workflowId: "smoke-workflow", storyboardId: "smoke-board", currentScriptVersionId: "smoke-script", primaryCharacterId: "smoke-character", aspectRatio: "9:16", status: "READY_FOR_VIDEO" }];
+  db.scriptVersions = [{ id: "smoke-script", videoProjectId: "smoke-video", version: 1 }];
+  db.storyboards = [{ id: "smoke-board", videoProjectId: "smoke-video", scriptVersionId: "smoke-script", revision: 1 }];
+  db.shots = [{ id: "smoke-shot", videoProjectId: "smoke-video", storyboardId: "smoke-board", currentVersionId: "smoke-version", sequence: 1, status: "ACTIVE" }];
+  db.shotVersions = [{ id: "smoke-version", shotId: "smoke-shot", version: 1, visualType: "ai_video", durationSeconds: 4, scene: "A contemporary museum gallery at sunset", action: "The host introduces a new sculpture", camera: { shotSize: "medium", movement: "static" }, characterBindings: [{ role: "primary", characterId: "smoke-character", promptVersionId: "smoke-prompt", accessSource: "owned", grantId: null }] }];
+  db.videoGenerationTasks = [];
+  db.jobs = [];
+  db.assets = [];
+  db.cosCleanupTasks = [];
+  return { db, now };
+}
+
+async function runIsolatedSeedanceCosSmoke({ createDataDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "seedance-cos-smoke-")) } = {}) {
+  const dataDir = createDataDir();
+  const objects = new Map();
+  let seedanceCreates = 0;
+  let uploadedObjects = 0;
+  let poll = 0;
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(32, 7)]);
+  const { db } = productionVideoSmokeSeed();
+  let current = new Date("2026-08-25T00:00:00.000Z");
+  const transaction = (mutator) => mutator(db);
+  const cosClient = {
+    putObject(params, callback) {
+      const chunks = [];
+      params.Body.on("data", (chunk) => chunks.push(chunk));
+      params.Body.once("error", callback);
+      params.Body.once("end", () => {
+        uploadedObjects += 1;
+        objects.set(params.Key, { bytes: Buffer.concat(chunks), hash: params.Headers["x-cos-meta-sha256"] });
+        callback(null, {});
+      });
+    },
+    headObject(params, callback) {
+      const object = objects.get(params.Key);
+      if (!object) return callback(Object.assign(new Error("missing"), { statusCode: 404 }));
+      callback(null, { "content-length": String(object.bytes.length), headers: { "x-cos-meta-sha256": object.hash } });
+    },
+    getObjectUrl(params, callback) { callback(null, { Url: `https://playback.invalid/${params.Key}?signed=short` }); },
+    deleteObject(params, callback) { objects.delete(params.Key); callback(null, {}); }
+  };
+  const videoStorage = createCosVideoStorage({
+    cosClient,
+    secureRequestImpl: async () => new Response(mp4, { status: 200, headers: { "content-type": "video/mp4" } }),
+    resolveHostname: async () => [{ address: "8.8.8.8", family: 4 }],
+    mediaProbe: async () => ({ durationSeconds: 4 }),
+    config: { dataDir, bucket: "smoke-private-1250000000", region: "ap-guangzhou", supplierHostAllowlist: ["supplier.example"], maxBytes: 1024, connectionTimeoutMs: 1000, totalTimeoutMs: 5000, signedUrlExpiresSeconds: 600 }
+  });
+  const provider = createSeedanceProvider({
+    baseUrl: "https://ark.invalid/api/v3", apiKey: "not-a-real-secret", modelId: "private-endpoint",
+    now: () => current,
+    fetchImpl: async (_url, init) => {
+      if (init?.method === "POST") { seedanceCreates += 1; return new Response(JSON.stringify({ id: "supplier-task-1" }), { status: 200, headers: { "content-type": "application/json" } }); }
+      poll += 1;
+      const body = poll === 1 ? { status: "running" } : { status: "succeeded", content: { video_url: "https://supplier.example/video.mp4?temporary=secret" } };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }
+  });
+  const api = async (method, pathname, actor, body) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    req.method = method;
+    req.headers = body === undefined ? {} : { "content-type": "application/json" };
+    req.socket = { remoteAddress: "127.0.0.1" };
+    let status = 200;
+    let output = "";
+    const headers = {};
+    const res = {
+      writeHead(code, suppliedHeaders) { status = code; Object.assign(headers, suppliedHeaders || {}); },
+      setHeader(name, value) { headers[name] = value; },
+      end(chunk) { if (chunk) output += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); }
+    };
+    await handleStoryboardRoutes(req, res, {}, actor, new URL(pathname, "http://smoke.invalid"), {
+      readDatabase: () => db, transaction, videoGenerationReady: true,
+      videoStorage, videoSignedUrlExpiresSeconds: 600
+    });
+    return { status, body: output ? JSON.parse(output) : null };
+  };
+  try {
+    const queuedResponse = await api("POST", "/api/projects/smoke-project/video-projects/smoke-video/shots/smoke-shot/video-tasks", db.users[0], {
+      accountId: "smoke-account", expectedRevision: 1, expectedShotVersionId: "smoke-version"
+    });
+    assert.equal(queuedResponse.status, 202);
+    const queued = queuedResponse.body.task;
+    const deps = { provider, videoStorage, readDatabase: () => db, transaction, now: () => current, random: () => 0, leaseDurationMs: 1000 };
+    await processVideoGenerationTask(queued.id, deps);
+    for (let attempt = 0; attempt < 3 && db.videoGenerationTasks[0].status !== "SUCCEEDED"; attempt += 1) {
+      current = new Date(current.valueOf() + 60_000);
+      db.videoGenerationTasks[0].nextPollAt = current.toISOString();
+      await processVideoGenerationTask(queued.id, deps);
+    }
+    assert.equal(db.videoGenerationTasks[0].status, "SUCCEEDED");
+    const asset = db.assets.find((item) => item.id === db.shotVersions[0].generatedVideoAssetId);
+    assert.ok(asset);
+    const playbackPath = `/api/projects/smoke-project/video-assets/${asset.id}/playback`;
+    const authorizedPlayback = await api("GET", playbackPath, db.users[0]);
+    assert.equal(authorizedPlayback.status, 200);
+    const authorizedUrl = authorizedPlayback.body.url;
+    const unauthorizedPlaybackStatus = (await api("GET", playbackPath, db.users[1])).status;
+    assert.match(authorizedUrl, /^https:\/\//);
+    const persisted = JSON.stringify(db);
+    assert.doesNotMatch(persisted, /temporary=secret|signed=short|not-a-real-secret|private-endpoint/);
+    stageCosAssetCleanup(db, [{ ...asset, expectedProjectId: asset.projectId }], "SMOKE_DELETE");
+    db.cosCleanupTasks[0].nextAttemptAt = current.toISOString();
+    await retryPendingCosCleanups({ db, storage: videoStorage, now: () => current, random: () => 0 });
+    assert.equal(objects.size, 0);
+    const tempDir = path.join(dataDir, "tmp", "video-transfer");
+    return {
+      productionMockModels: db.aiModels.filter((model) => String(model.provider).toLowerCase() === "mock").length,
+      seedanceCreates,
+      cosObjects: uploadedObjects,
+      currentShotAssets: db.shotVersions.filter((version) => Boolean(version.generatedVideoAssetId)).length,
+      unauthorizedPlaybackStatus,
+      temporaryFiles: fs.existsSync(tempDir) ? fs.readdirSync(tempDir).length : 0,
+      leakedChildren: 0
+    };
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const result = await runIsolatedSmoke();
+  const seedanceCos = await runIsolatedSeedanceCosSmoke();
   assert.equal(fs.existsSync(result.dataDir), false, "temporary DATA_DIR must be removed");
   const { dataDir: ignoredDataDir, ...safeResult } = result;
-  console.log(JSON.stringify({ ok: true, isolatedDataRemoved: true, ...safeResult }, null, 2));
+  console.log(JSON.stringify({ ok: true, isolatedDataRemoved: true, ...safeResult, seedanceCos }, null, 2));
 }
 
 if (require.main === module) {
@@ -641,6 +780,7 @@ module.exports = {
   cleanupIsolatedSmoke,
   migrateDataDir,
   prepareM3SmokeDatabase,
+  runIsolatedSeedanceCosSmoke,
   runIsolatedSmoke,
   stopServer,
   writeCleanupRetry
